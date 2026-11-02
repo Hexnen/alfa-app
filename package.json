@@ -1,6 +1,6 @@
 {
   "name": "alfa-app",
-  "version": "1.21.2",
+  "version": "1.22.0",
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/index.ts",

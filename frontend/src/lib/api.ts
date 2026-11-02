@@ -217,6 +217,8 @@ export type ObjectSortKey =
   | "profit"
   /** Przewidywane zakończenie obiektu; puste daty na końcu w OBU kierunkach. */
   | "expectedEnd"
+  /** ID obiektu w Safestarze (CMA); obiekty bez ID na końcu w OBU kierunkach. */
+  | "cmaId"
   | "created";
 
 /**
@@ -367,6 +369,8 @@ export async function getObjects(params?: {
   salespersonId?: number | "none";
   /** Id spółki albo "none" = obiekty bez przypisanej spółki. */
   companyId?: number | "none";
+  /** Dokładne ID obiektu w CMA; "none" = bez ID, "any" = z ID. */
+  cmaId?: number | "none" | "any";
   sort?: ObjectSortKey;
   dir?: "asc" | "desc";
   page?: number;
@@ -388,6 +392,7 @@ export async function getObjects(params?: {
   if (params?.scope) searchParams.set("scope", params.scope);
   if (params?.salespersonId !== undefined) searchParams.set("salespersonId", String(params.salespersonId));
   if (params?.companyId !== undefined) searchParams.set("companyId", String(params.companyId));
+  if (params?.cmaId !== undefined) searchParams.set("cmaId", String(params.cmaId));
   if (params?.sort) searchParams.set("sort", params.sort);
   if (params?.dir) searchParams.set("dir", params.dir);
   if (params?.page) searchParams.set("page", String(params.page));
@@ -488,7 +493,86 @@ export const objectsApi = {
   async deleteNote(noteId: number) {
     return request<ApiResponse<null>>(`/objects/notes/${noteId}`, { method: "DELETE" });
   },
+
+  /**
+   * Dane wrażliwe CMA (osoby upoważnione, hasła, SIM, Dane dodatkowe 3–5).
+   * Bez klucza `cma/dane-wrazliwe` backend odsyła „••••” (`masked: true`).
+   * `data: null` = obiekt nie ma takich danych.
+   */
+  async cmaSecure(objectId: number) {
+    return request<ApiResponse<CmaSecureView | null> & { masked?: boolean }>(`/objects/${objectId}/cma-secure`);
+  },
+
+  /** Zapis (klucz `cma/dane-wrazliwe: edit`); pola nieobecne = bez zmian. */
+  async updateCmaSecure(objectId: number, data: CmaSecureInput) {
+    return request<ApiResponse<CmaSecureView | null>>(`/objects/${objectId}/cma-secure`, {
+      method: "PUT",
+      body: JSON.stringify(data),
+    });
+  },
 };
+
+/** Osoba upoważniona z CMA — lustro `CmaAuthorizedPerson` z src/lib/object-cma-data.ts. */
+export interface CmaAuthorizedPerson {
+  order: number;
+  person: string | null;
+  phone: string | null;
+  password: string | null;
+  duressPassword: string | null;
+}
+
+export interface CmaSecureView {
+  masked: boolean;
+  authorizedPersons: CmaAuthorizedPerson[];
+  devicesWithSim: string | null;
+  extraData3: string | null;
+  extraData4: string | null;
+  extraData5: string | null;
+  updatedAt: string | null;
+}
+
+export interface CmaSecureInput {
+  authorizedPersons?: Omit<CmaAuthorizedPerson, "order">[];
+  devicesWithSim?: string | null;
+  extraData3?: string | null;
+  extraData4?: string | null;
+  extraData5?: string | null;
+}
+
+/**
+ * JAWNE pola z eksportu CMA (Safestar) na obiekcie — kolumny `objects.cma_*`
+ * (docs/OBIEKT-DANE-CMA.md). Opcjonalne, bo starszy backend ich nie zwraca.
+ */
+export interface ObjectCmaFields {
+  /** „ID obiektu” w Safestarze; zmiana wymaga `cma/obiekty: edit`. */
+  cmaExternalId?: number | null;
+  cmaAccount?: string | null;
+  cmaName?: string | null;
+  cmaCategory?: string | null;
+  cmaIdentifier1?: string | null;
+  cmaIdentifier2?: string | null;
+  cmaIdentifier3?: string | null;
+  cmaAddress?: string | null;
+  cmaPostalCode?: string | null;
+  cmaDevices?: string | null;
+  cmaInterventions?: string | null;
+  cmaGroups?: string | null;
+  cmaMonitoringStart?: string | null;
+  cmaMonitoringEnd?: string | null;
+  cmaAddedAt?: string | null;
+  cmaExtraData1?: string | null;
+  cmaExtraData2?: string | null;
+  cmaExternalRef?: string | null;
+  cmaCardEkzm?: string | null;
+  cmaCardEkt?: string | null;
+  cmaLocationDescription?: string | null;
+  cmaObjectDescription?: string | null;
+  cmaRegistrationNumber?: string | null;
+  cmaVin?: string | null;
+  cmaWeapon?: string | null;
+  /** Ostatni import CMA (ISO); null = obiekt nigdy nie był synchronizowany. */
+  cmaSyncedAt?: string | null;
+}
 
 // Contracts
 /** Klucze sortowania listy umów — te same, co SORT_COLUMNS w src/routes/contracts.ts. */
@@ -687,7 +771,7 @@ export interface ContractorInput {
   salespersonId?: number | null;
 }
 
-export interface ObjectRecord {
+export interface ObjectRecord extends ObjectCmaFields {
   id: number;
   contractorId: number;
   name: string;
@@ -771,9 +855,11 @@ export interface ObjectWithContractor extends ObjectRecord {
 
 export interface ObjectWithDetails extends ObjectWithContractor {
   contracts: Contract[];
+  /** Czy obiekt ma dane wrażliwe CMA i co wolno z nimi zrobić — BEZ wartości. */
+  cmaSecure?: { exists: boolean; personCount: number; canView: boolean; canEdit: boolean };
 }
 
-export interface ObjectInput {
+export interface ObjectInput extends Omit<ObjectCmaFields, "cmaSyncedAt"> {
   contractorId: number;
   name: string;
   address?: string;

@@ -48,6 +48,8 @@ export function Dashboard() {
     contract_created: "Dodano umowe",
     contract_updated: "Zaktualizowano umowe",
     contract_deleted: "Usunieto umowe",
+    cma_sync: "Zaktualizowano dane z CMA",
+    cma_secure_updated: "Zmieniono dane wrażliwe CMA",
   };
 
   return (

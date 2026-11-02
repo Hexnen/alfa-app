@@ -110,6 +110,7 @@ import { cn } from "@/lib/utils";
 import { ReadOnlyBanner } from "@/components/ReadOnlyBanner";
 import { ObjectForm } from "@/components/ObjectForm";
 import { ObjectNotes } from "@/components/ObjectNotes";
+import { ObjectCmaSection } from "@/components/ObjectCmaSection";
 import { usePerms } from "@/auth/permissions";
 import { fmtKm, travelSourceLabel, useTravel } from "@/lib/travel";
 import { toMapsUrl } from "@/lib/maps-url";
@@ -541,6 +542,8 @@ export function ObjectDetails() {
     contract_created: "Dodano umowę",
     contract_updated: "Zaktualizowano umowę",
     contract_deleted: "Usunięto umowę",
+    cma_sync: "Zaktualizowano dane z CMA",
+    cma_secure_updated: "Zmieniono dane wrażliwe CMA",
   };
 
   return (
@@ -1037,6 +1040,16 @@ export function ObjectDetails() {
           <ObjectNotes objectId={object.id} canEdit={editable} reloadKey={notesNonce} />
         )}
       </div>
+
+      {/* --- Dane z CMA (Safestar): pola jawne + zwijany blok wrażliwy ---
+          Blok „Osoby upoważnione i hasła” tylko z kluczem `cma/dane-wrazliwe`
+          (decyduje backend: `object.cmaSecure.canView`). docs/OBIEKT-DANE-CMA.md. */}
+      <ObjectCmaSection
+        object={object}
+        editable={editable}
+        canEditCmaId={canEdit("cma/obiekty")}
+        onSaved={() => void reload(object.id)}
+      />
 
       {/* --- Lejek handlowy: szanse i osoby kontaktowe tego obiektu ---
           Każda sekcja za własnym kluczem (`handlowy/leady`, `handlowy/kontakty`);

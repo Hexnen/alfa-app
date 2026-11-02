@@ -65,6 +65,16 @@ export const TABS: TabDef[] = [
   // src/lib/auth/permissions.ts; „Utwórz rozliczenie” dopisuje do Grup interwencyjnych.
   { key: "cma/podjazdy", label: "Podjazdy", group: "CMA" },
   { key: "cma/ustawienia", label: "Ustawienia", group: "CMA" },
+  /*
+   * WYJĄTEK OD REGUŁY „klucz == ścieżka SPA” (jak `technical/oferty-koszty`):
+   * przełącznik widoczności DANYCH WRAŻLIWYCH z CMA na karcie obiektu — osoby
+   * upoważnione z telefonami, hasła i hasła pod przymusem, urządzenia z kartami
+   * SIM, Dane dodatkowe 3–5 (tabela `object_cma_secure`). view = odczyt jawnym
+   * tekstem, edit = zapis; bez klucza API zwraca „••••”. Nie ma trasy ani wpisu
+   * w API_TAB_MAP — czytają go `GET/PUT /objects/:id/cma-secure`.
+   * docs/OBIEKT-DANE-CMA.md.
+   */
+  { key: "cma/dane-wrazliwe", label: "Osoby upoważnione i hasła obiektów", group: "CMA" },
   { key: "cma/godziny", label: "Godziny działu", group: "CMA" },
   { key: "technical/realizacje", label: "Realizacje", group: "Techniczny" },
   { key: "technical/protokoly", label: "Protokoły", group: "Techniczny" },
@@ -101,7 +111,7 @@ const TAB_KEY_SET = new Set(TABS.map((t) => t.key));
  * danych wewnątrz innej zakładki. Nie wolno po nich nawigować ani ich
  * dopasowywać do adresu, bo `AccessGuard` odesłałby użytkownika donikąd.
  */
-const NON_NAVIGABLE_KEYS = new Set(["technical/oferty-koszty"]);
+const NON_NAVIGABLE_KEYS = new Set(["technical/oferty-koszty", "cma/dane-wrazliwe"]);
 
 /**
  * Mapuje ścieżkę SPA na klucz zakładki. Ścieżki szczegółowe bez własnego

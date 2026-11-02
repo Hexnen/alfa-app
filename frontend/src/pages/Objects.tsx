@@ -95,6 +95,7 @@ const DEFAULT_DIR: Record<ObjectSortKey, "asc" | "desc"> = {
   department: "asc",
   salesperson: "asc",
   company: "asc",
+  cmaId: "asc",
   value: "desc",
   cost: "desc",
   profit: "desc",
@@ -490,7 +491,7 @@ export function Objects() {
         <div className="relative flex-1 min-w-[200px] max-w-sm">
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
           <Input
-            placeholder="Szukaj obiektu..."
+            placeholder="Szukaj obiektu lub ID CMA..."
             value={searchInput}
             onChange={(e) => setSearchInput(e.target.value)}
             className="pl-10"
@@ -724,6 +725,8 @@ export function Objects() {
                     <SortHeader label="Nazwa" sortKey="name" />
                     <SortHeader label="Kontrahent" sortKey="contractor" />
                     <SortHeader label="Miasto" sortKey="city" />
+                    {/* ID obiektu w Safestarze (CMA) — obiekty bez ID na końcu w OBU kierunkach. */}
+                    <SortHeader label="ID CMA" sortKey="cmaId" />
                     {/* Usługi to zbiór, a nie jedna wartość — nie ma po czym
                         sortować, więc nagłówek jest zwykły (klucz `type`
                         zniknął też z SORT_COLUMNS na backendzie). */}
@@ -769,6 +772,9 @@ export function Objects() {
                         )}
                       </td>
                       <td className="py-3 px-2">{obj.city || "-"}</td>
+                      <td className="py-3 px-2 tabular-nums text-muted-foreground" data-testid={`object-cma-id-${obj.id}`}>
+                        {obj.cmaExternalId ?? "—"}
+                      </td>
                       {/* „Kamery (ilość?)” = usługa jest, ale kamer nikt nie
                           policzył; brak liczby ma być widać tak samo, jak kreska
                           przy nieuzupełnionym koszcie. */}

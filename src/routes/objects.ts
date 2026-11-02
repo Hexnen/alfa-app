@@ -25,7 +25,7 @@ import {
 } from "../lib/object-services.js";
 import { parseObjectServices } from "../lib/object-services-validate.js";
 import { parseMapsUrlInput } from "../lib/maps-url.js";
-import { isValidationError, parseDate } from "../lib/validate.js";
+import { isValidationError, parseDate, parseString, ValidationError } from "../lib/validate.js";
 import {
   HAS_ANY_REVENUE_SQL,
   MONTHLY_REVENUE_SQL,
@@ -41,6 +41,20 @@ import {
 import { ApiError } from "../lib/calendar-labels.js";
 import { getUser } from "../middleware/auth.js";
 import { fetchObjectPickCatalog } from "../lib/object-catalog.js";
+import { canEdit, canView } from "../lib/auth/permissions.js";
+import type { DbOrTx } from "../lib/activity-log.js";
+import {
+  CMA_ID_PERMISSION,
+  CMA_PUBLIC_TEXT_FIELDS,
+  CMA_SECURE_PERMISSION,
+  CmaInputError,
+  cmaSecureSummary,
+  parseCmaSecureInput,
+  readObjectCmaSecure,
+  stripCmaInternal,
+  writeObjectCmaSecure,
+  type CmaPublicTextField,
+} from "../lib/object-cma-data.js";
 
 const app = new Hono();
 
@@ -101,6 +115,8 @@ const SORT_COLUMNS = {
   // Przewidywane zakończenie obsługi obiektu; puste = „bezterminowo” i zawsze
   // ląduje na końcu listy (NULLS_LAST), niezależnie od kierunku sortowania.
   expectedEnd: sql`${schema.objects.expectedEndDate}`,
+  // ID obiektu w Safestarze (CMA); obiekty bez ID — na końcu (NULLS_LAST).
+  cmaId: sql`${schema.objects.cmaExternalId}`,
   created: sql`${schema.objects.createdAt}`,
 } as const;
 
@@ -115,6 +131,73 @@ function numberParam(raw: string | undefined): number | undefined {
   if (raw === undefined || raw.trim() === "") return undefined;
   const n = Number(raw.replace(",", "."));
   return Number.isFinite(n) ? n : undefined;
+}
+
+/*
+ * DANE Z CMA (Safestar) — docs/OBIEKT-DANE-CMA.md.
+ * Jawne `cma_*` idą zwykłą ścieżką obiektu (uprawnienie `objects`), z dwoma
+ * wyjątkami: `cmaExternalId` zmienia tylko `cma/obiekty: edit` (to mapowanie na
+ * rejestr CMA — pomyłka przepina raporty i podjazdy na cudzy obiekt), a pola
+ * techniczne (`cmaImportHashes`, `cmaSyncedAt`) ustawia wyłącznie import.
+ */
+const CMA_TEXT_MAX: Partial<Record<CmaPublicTextField, number>> = {
+  cmaObjectDescription: 50000,
+  cmaLocationDescription: 5000,
+  cmaDevices: 5000,
+};
+
+/** Jawne pola CMA z body (tylko obecne klucze); rzuca ValidationError. */
+function parseCmaPublicFields(body: Record<string, unknown>): Partial<Record<CmaPublicTextField, string | null>> & {
+  cmaExternalId?: number | null;
+} {
+  const out: Partial<Record<CmaPublicTextField, string | null>> & { cmaExternalId?: number | null } = {};
+  for (const f of CMA_PUBLIC_TEXT_FIELDS) {
+    if (body[f] === undefined) continue;
+    const v = parseString(body[f], { label: f, max: CMA_TEXT_MAX[f] ?? 2000 });
+    out[f] = v === undefined ? null : v;
+  }
+  if (body.cmaExternalId !== undefined) {
+    const raw = body.cmaExternalId;
+    if (raw === null || raw === "") out.cmaExternalId = null;
+    else {
+      const n = typeof raw === "number" ? raw : typeof raw === "string" && /^\d{1,12}$/.test(raw.trim()) ? Number(raw.trim()) : NaN;
+      if (!Number.isSafeInteger(n) || n <= 0) throw new ValidationError("ID obiektu w CMA musi być dodatnią liczbą całkowitą");
+      out.cmaExternalId = n;
+    }
+  }
+  return out;
+}
+
+/**
+ * Zmiana `cmaExternalId` — uprawnienie i unikalność. Zwraca komunikat błędu
+ * (z kodem) albo null. `current` = wartość w bazie (undefined przy tworzeniu).
+ */
+function checkCmaExternalId(
+  c: Context,
+  tx: DbOrTx,
+  objectId: number | null,
+  next: number | null | undefined,
+  current: number | null | undefined
+): { status: 403 | 409; error: string } | null {
+  if (next === undefined || next === (current ?? null)) return null;
+  if (!canEdit(getUser(c), CMA_ID_PERMISSION)) {
+    return { status: 403, error: "Zmiana ID obiektu w CMA wymaga uprawnienia „CMA → Obiekty” (edycja)" };
+  }
+  if (next !== null) {
+    const taken = tx
+      .select({ id: schema.objects.id, name: schema.objects.name })
+      .from(schema.objects)
+      .where(objectId === null ? eq(schema.objects.cmaExternalId, next) : and(eq(schema.objects.cmaExternalId, next), ne(schema.objects.id, objectId)))
+      .get();
+    if (taken) return { status: 409, error: `ID CMA ${next} ma już obiekt #${taken.id} „${taken.name}”` };
+  }
+  return null;
+}
+
+class CmaIdError extends Error {
+  constructor(readonly status: 403 | 409, message: string) {
+    super(message);
+  }
 }
 
 /**
@@ -199,9 +282,22 @@ app.get("/", async (c) => {
         // trafia na ekran, nigdy do powiązania dokumentu z obiektem.
         like(schema.objects.name, `%${search}%`), // identity-ok
         like(schema.objects.address, `%${search}%`),
-        like(schema.objects.city, `%${search}%`)
+        like(schema.objects.city, `%${search}%`),
+        // Szukajka po ID obiektu w Safestarze (CMA): sama liczba = dokładne ID.
+        ...(/^\d{1,12}$/.test(search.trim()) ? [eq(schema.objects.cmaExternalId, Number(search.trim()))] : [])
       )
     );
+  }
+
+  // Dokładne ID obiektu w CMA (`?cmaId=123`); `?cmaId=none` = obiekty bez ID,
+  // `?cmaId=any` = tylko z ID. Śmieci nie nakładają filtru (jak nieznany sort).
+  const cmaIdParam = c.req.query("cmaId")?.trim();
+  if (cmaIdParam === "none") {
+    conditions.push(sql`${schema.objects.cmaExternalId} is null`);
+  } else if (cmaIdParam === "any") {
+    conditions.push(sql`${schema.objects.cmaExternalId} is not null`);
+  } else if (cmaIdParam && /^\d{1,12}$/.test(cmaIdParam)) {
+    conditions.push(eq(schema.objects.cmaExternalId, Number(cmaIdParam)));
   }
 
   if (status) {
@@ -314,6 +410,7 @@ app.get("/", async (c) => {
     // „Bezterminowo” to nie jest najwcześniejsza data — obiekty bez planowanego
     // końca idą na koniec także przy sortowaniu rosnąco.
     expectedEnd: sql`case when objects.expected_end_date is null then 1 else 0 end`,
+    cmaId: sql`case when objects.cma_external_id is null then 1 else 0 end`,
   };
   const column = SORT_COLUMNS[sort];
   const direction = dir === "desc" ? desc : asc;
@@ -426,7 +523,9 @@ app.get("/", async (c) => {
   return c.json({
     success: true,
     data: objects.map((o) => ({
-      ...o.object,
+      // Bez pól technicznych importu CMA; dane WRAŻLIWE CMA nie są w tym wierszu
+      // w ogóle (osobna tabela `object_cma_secure`).
+      ...stripCmaInternal(o.object),
       services: servicesByObject.get(o.object.id) ?? [],
       // `monthlyValue` jest WYLICZANE z rozbicia (kolumna `monthly_value` jest
       // @deprecated i nie jest już źródłem prawdy) — czytający po staremu wciąż
@@ -533,6 +632,48 @@ app.post("/:id/notes", async (c) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// DANE WRAŻLIWE CMA — GET/PUT /:id/cma-secure (docs/OBIEKT-DANE-CMA.md)
+//
+// `tabPermissionGuard` wymaga już `objects` (view / edit). Tu dochodzi klucz
+// `cma/dane-wrazliwe`: view = wartości jawnym tekstem, edit = zapis. Bez klucza
+// GET zwraca tę samą strukturę z „••••” w miejscu każdej niepustej wartości,
+// a PUT — 403. Wartości nie trafiają do logów ani do historii (tylko nazwy pól).
+// ---------------------------------------------------------------------------
+app.get("/:id/cma-secure", (c) => {
+  const id = Number(c.req.param("id"));
+  if (!Number.isInteger(id)) return c.json({ success: false, error: "Nieprawidłowe id" }, 400);
+  const exists = db.select({ id: schema.objects.id }).from(schema.objects).where(eq(schema.objects.id, id)).get();
+  if (!exists) return c.json({ success: false, error: "Object not found" }, 404);
+  const user = getUser(c);
+  const reveal = !!user && canView(user, CMA_SECURE_PERMISSION);
+  const data = readObjectCmaSecure(db, id, reveal);
+  // Odpowiedź z hasłami nie może zostać w cache przeglądarki ani proxy.
+  c.header("Cache-Control", "no-store");
+  return c.json({ success: true, data, masked: !reveal });
+});
+
+app.put("/:id/cma-secure", async (c) => {
+  const id = Number(c.req.param("id"));
+  if (!Number.isInteger(id)) return c.json({ success: false, error: "Nieprawidłowe id" }, 400);
+  const user = getUser(c);
+  if (!user || !canEdit(user, CMA_SECURE_PERMISSION)) {
+    return c.json({ success: false, error: "Brak uprawnienia do danych wrażliwych CMA" }, 403);
+  }
+  const exists = db.select({ id: schema.objects.id }).from(schema.objects).where(eq(schema.objects.id, id)).get();
+  if (!exists) return c.json({ success: false, error: "Object not found" }, 404);
+  let input: ReturnType<typeof parseCmaSecureInput>;
+  try {
+    input = parseCmaSecureInput(await c.req.json().catch(() => null));
+  } catch (err) {
+    if (err instanceof CmaInputError) return c.json({ success: false, error: err.message }, 400);
+    throw err;
+  }
+  const changed = db.transaction((tx) => writeObjectCmaSecure(tx, id, input, user));
+  c.header("Cache-Control", "no-store");
+  return c.json({ success: true, data: readObjectCmaSecure(db, id, true), changed });
+});
+
 app.get("/:id", async (c) => {
   const id = parseInt(c.req.param("id"));
 
@@ -578,10 +719,18 @@ app.get("/:id", async (c) => {
     .from(schema.contracts)
     .where(eq(schema.contracts.objectId, id));
 
+  const user = getUser(c);
   return c.json({
     success: true,
     data: {
-      ...result[0].object,
+      ...stripCmaInternal(result[0].object),
+      // Dane wrażliwe CMA NIE jadą z kartą — tylko czy są i czy wolno je pobrać
+      // (`GET /objects/:id/cma-secure`). Bez wartości, także dla uprawnionych.
+      cmaSecure: {
+        ...cmaSecureSummary(db, id),
+        canView: !!user && canView(user, CMA_SECURE_PERMISSION),
+        canEdit: !!user && canEdit(user, CMA_SECURE_PERMISSION),
+      },
       // Wyliczane z rozbicia — patrz komentarz na liście obiektów.
       monthlyValue: monthlyValueOf(result[0].object.monthlyZdw, result[0].object.monthlyOfi),
       // Pełna historia usług, także okresy zakończone: karta obiektu pokazuje je
@@ -647,6 +796,16 @@ app.post("/", async (c) => {
   }
   const { services, expectedEndDate, mapsUrl } = parsed;
 
+  let cmaFields: ReturnType<typeof parseCmaPublicFields>;
+  try {
+    cmaFields = parseCmaPublicFields(body as unknown as Record<string, unknown>);
+  } catch (err) {
+    if (isValidationError(err)) {
+      return c.json<ApiResponse<null>>({ success: false, error: err.message }, 400);
+    }
+    throw err;
+  }
+
   // Gdy w body są okresy, flagi i liczba kamer są POLAMI WYLICZANYMI (jak
   // `monthlyValue` z rozbicia abonamentu) — przysłane `hasX` jest ignorowane.
   const flags = flagsFor(services, {
@@ -670,6 +829,9 @@ app.post("/", async (c) => {
       .get();
 
     if (!contractor) return null;
+
+    const idErr = checkCmaExternalId(c, tx, null, cmaFields.cmaExternalId, undefined);
+    if (idErr) throw new CmaIdError(idErr.status, idErr.error);
 
     const inserted = tx
       .insert(schema.objects)
@@ -711,6 +873,8 @@ app.post("/", async (c) => {
         notes: body.notes,
         companyId: body.companyId ?? null,
         salespersonId: body.salespersonId ?? null,
+        // Jawne dane z CMA (tylko przysłane klucze; walidacja wyżej).
+        ...cmaFields,
       })
       .returning()
       .all();
@@ -742,6 +906,9 @@ app.post("/", async (c) => {
     return [{ ...saved, services: periods }];
     });
   } catch (err) {
+    if (err instanceof CmaIdError) {
+      return c.json<ApiResponse<null>>({ success: false, error: err.message }, err.status);
+    }
     // `ValidationError` z okresów leci z wnętrza transakcji (wycofuje ją) —
     // klient ma dostać 400 z polskim komunikatem, a nie 500.
     if (isValidationError(err)) {
@@ -757,10 +924,10 @@ app.post("/", async (c) => {
     );
   }
 
-  return c.json<ApiResponse<typeof result[0]>>(
+  return c.json(
     {
       success: true,
-      data: result[0],
+      data: stripCmaInternal(result[0]),
       message: "Object created successfully",
     },
     201
@@ -783,6 +950,16 @@ app.put("/:id", async (c) => {
   }
   const { services, expectedEndDate, mapsUrl } = parsed;
 
+  let cmaFields: ReturnType<typeof parseCmaPublicFields>;
+  try {
+    cmaFields = parseCmaPublicFields(body as unknown as Record<string, unknown>);
+  } catch (err) {
+    if (isValidationError(err)) {
+      return c.json<ApiResponse<null>>({ success: false, error: err.message }, 400);
+    }
+    throw err;
+  }
+
   // Odczyt, zapis i wpis historii w jednej synchronicznej transakcji —
   // serializuje równoległe edycje (drugi PUT widzi zapis pierwszego) i buduje
   // oldValue z tego samego odczytu, więc audyt nie kłamie o przejściu.
@@ -796,6 +973,11 @@ app.put("/:id", async (c) => {
         .get();
 
       if (!existing) return null;
+
+      // Formularz odsyła cały obiekt — ta sama wartość ID CMA nie wymaga uprawnienia,
+      // zmiana już tak (i musi być wolna).
+      const idErr = checkCmaExternalId(c, tx, id, cmaFields.cmaExternalId, existing.cmaExternalId);
+      if (idErr) throw new CmaIdError(idErr.status, idErr.error);
 
       const before = services ? readObjectServices(tx, id) : [];
 
@@ -831,12 +1013,21 @@ app.put("/:id", async (c) => {
         hasVideoreception: _hasVideoreception,
         hasOfi: _hasOfi,
         cameraCount: _cameraCount,
-        ...rest
-      } = body;
+        // Pola CMA: tekstowe i ID idą zwalidowane (`cmaFields`), techniczne —
+        // wyłącznie z importu (upsertObjectCmaData), nigdy z formularza.
+        cmaImportHashes: _cmaImportHashes,
+        cmaSyncedAt: _cmaSyncedAt,
+        cmaSecure: _cmaSecure,
+        ...restRaw
+      } = body as Partial<ObjectInput> & Record<string, unknown>;
+      const rest = Object.fromEntries(
+        Object.entries(restRaw).filter(([k]) => k !== "cmaExternalId" && !(CMA_PUBLIC_TEXT_FIELDS as readonly string[]).includes(k))
+      ) as Partial<ObjectInput>;
 
       tx.update(schema.objects)
         .set({
           ...rest,
+          ...cmaFields,
           ...abonamentPatch(body, flags),
           // Okresy w body = flagi WYLICZANE (sync niżej). Bez nich zostaje stara
           // ścieżka flagowa: skrypty i starsi klienci API dalej działają (D5).
@@ -899,6 +1090,9 @@ app.put("/:id", async (c) => {
       return [{ ...saved, services: periods }];
     });
   } catch (err) {
+    if (err instanceof CmaIdError) {
+      return c.json<ApiResponse<null>>({ success: false, error: err.message }, err.status);
+    }
     if (isValidationError(err)) {
       return c.json<ApiResponse<null>>({ success: false, error: err.message }, 400);
     }
@@ -912,9 +1106,9 @@ app.put("/:id", async (c) => {
     );
   }
 
-  return c.json<ApiResponse<typeof result[0]>>({
+  return c.json({
     success: true,
-    data: result[0],
+    data: stripCmaInternal(result[0]),
     message: "Object updated successfully",
   });
 });

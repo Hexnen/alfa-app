@@ -197,6 +197,99 @@ export const objects = sqliteTable("objects", {
   salespersonId: integer("salesperson_id").references(() => salespeople.id, {
     onDelete: "set null",
   }),
+  /*
+   * DANE Z CMA (Safestar) — JAWNE pola eksportu obiektów, które kartoteka dotąd
+   * gubiła (migracja 0121, docs/OBIEKT-DANE-CMA.md). Wszystkie NULL-owalne:
+   * obiekt założony ręcznie nie ma ich wcale, a „---” z eksportu znaczy brak.
+   * Pola WRAŻLIWE (osoby upoważnione z telefonami, hasła, hasła pod przymusem,
+   * urządzenia z numerami kart SIM, Dane dodatkowe 3–5 z loginami/hasłami)
+   * leżą OSOBNO w `object_cma_secure` — NIGDY tutaj: ten wiersz trafia w całości
+   * do listy obiektów, do `object_history` i do asystenta AI.
+   * Zapis z importu: `upsertObjectCmaData` (src/lib/object-cma-data.ts).
+   */
+  /** „ID obiektu” w Safestarze. Unikalne, gdy nie NULL (indeks częściowy). */
+  cmaExternalId: integer("cma_external_id"),
+  /** „Konto” (np. „ALFA Group”, „Hobus sp. z o.o.”). */
+  cmaAccount: text("cma_account"),
+  /** „Nazwa obiektu” w CMA — bywa inna niż nazwa w kartotece. */
+  cmaName: text("cma_name"),
+  cmaCategory: text("cma_category"),
+  cmaIdentifier1: text("cma_identifier1"),
+  cmaIdentifier2: text("cma_identifier2"),
+  cmaIdentifier3: text("cma_identifier3"),
+  /** Pełny adres w zapisie CMA (z kodem pocztowym). */
+  cmaAddress: text("cma_address"),
+  cmaPostalCode: text("cma_postal_code"),
+  /** „Urządzenia” — identyfikatory z sufiksem typu (`0776@visonic`), BEZ numerów SIM. */
+  cmaDevices: text("cma_devices"),
+  cmaInterventions: text("cma_interventions"),
+  cmaGroups: text("cma_groups"),
+  /** YYYY-MM-DD (albo surowy tekst, gdy data nieczytelna) — tak jak w eksporcie. */
+  cmaMonitoringStart: text("cma_monitoring_start"),
+  cmaMonitoringEnd: text("cma_monitoring_end"),
+  /** „Data dodania” w CMA, „YYYY-MM-DD HH:MM:SS”. */
+  cmaAddedAt: text("cma_added_at"),
+  cmaExtraData1: text("cma_extra_data1"),
+  cmaExtraData2: text("cma_extra_data2"),
+  /** „ID zewnętrzny” z eksportu (inne niż `cma_external_id`). */
+  cmaExternalRef: text("cma_external_ref"),
+  cmaCardEkzm: text("cma_card_ekzm"),
+  cmaCardEkt: text("cma_card_ekt"),
+  cmaLocationDescription: text("cma_location_description"),
+  /** PEŁNY „Opis obiektu” (bez ucinania do 300 znaków jak w notatce). */
+  cmaObjectDescription: text("cma_object_description"),
+  cmaRegistrationNumber: text("cma_registration_number"),
+  cmaVin: text("cma_vin"),
+  cmaWeapon: text("cma_weapon"),
+  /**
+   * Odcisk (sha256, 16 zn.) wartości JAWNYCH pól z ostatniego importu, JSON
+   * `{pole: hash}`. Po nim `upsertObjectCmaData` odróżnia „wartość z importu”
+   * od „ręcznej zmiany” (tej nie nadpisuje). Pole techniczne — API go nie zwraca.
+   */
+  cmaImportHashes: text("cma_import_hashes"),
+  /** Kiedy ostatnio import CMA dotknął tego obiektu (ISO). */
+  cmaSyncedAt: text("cma_synced_at"),
+  createdAt: text("created_at")
+    .default(sql`(datetime('now'))`)
+    .notNull(),
+  updatedAt: text("updated_at")
+    .default(sql`(datetime('now'))`)
+    .notNull(),
+}, (t) => ({
+  cmaExternalIdIdx: uniqueIndex("objects_cma_external_id_unique")
+    .on(t.cmaExternalId)
+    .where(sql`cma_external_id IS NOT NULL`),
+}));
+
+/**
+ * DANE WRAŻLIWE Z CMA (Safestar) — 1:1 z obiektem (migracja 0121).
+ *
+ * Osobna tabela, a nie kolumny `objects`, bo wiersz obiektu rozchodzi się
+ * szeroko (lista, historia zmian, asystent AI, eksporty). Te dane czyta
+ * WYŁĄCZNIE `GET /objects/:id/cma-secure` z kluczem `cma/dane-wrazliwe`;
+ * reszta dostaje „••••”. Nigdy do notes, activity_log ani object_history
+ * (tam idzie tylko „zmieniono” bez wartości). docs/OBIEKT-DANE-CMA.md.
+ */
+export const objectCmaSecure = sqliteTable("object_cma_secure", {
+  objectId: integer("object_id")
+    .primaryKey()
+    .references(() => objects.id, { onDelete: "cascade" }),
+  /**
+   * Osoby upoważnione jako JSON `CmaAuthorizedPerson[]`
+   * (`{order, person, phone, password, duressPassword}`) — złożone z czterech
+   * numerowanych list eksportu po numerze pozycji.
+   */
+  authorizedPersons: text("authorized_persons"),
+  /** „Urządzenia wraz z kartą SIM” — identyfikatory + numery SIM. */
+  devicesWithSim: text("devices_with_sim"),
+  /** Dane dodatkowe 3–5 — w eksporcie loginy, hasła, adresy rejestratorów. */
+  extraData3: text("extra_data3"),
+  extraData4: text("extra_data4"),
+  extraData5: text("extra_data5"),
+  /** Jak `objects.cma_import_hashes`, dla pól wrażliwych. */
+  importHashes: text("import_hashes"),
+  /** Kto ostatnio zmienił RĘCZNIE (FK users w migracji; NULL = import). */
+  updatedBy: integer("updated_by"),
   createdAt: text("created_at")
     .default(sql`(datetime('now'))`)
     .notNull(),

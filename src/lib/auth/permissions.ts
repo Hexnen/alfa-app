@@ -78,6 +78,16 @@ export const TABS: TabDef[] = [
   // Raporty z podjazdów z systemu monitoringu (/cma/podjazdy), docs/PODJAZDY-RAPORTY.md.
   { key: "cma/podjazdy", label: "Podjazdy", group: "CMA" },
   { key: "cma/ustawienia", label: "Ustawienia", group: "CMA" },
+  /*
+   * WYJĄTEK OD REGUŁY „klucz == ścieżka SPA” (jak `technical/oferty-koszty`):
+   * przełącznik widoczności DANYCH WRAŻLIWYCH z CMA na karcie obiektu — osoby
+   * upoważnione z telefonami, hasła i hasła pod przymusem, urządzenia z kartami
+   * SIM, Dane dodatkowe 3–5 (tabela `object_cma_secure`). view = odczyt jawnym
+   * tekstem, edit = zapis; bez klucza API zwraca „••••”. Nie ma trasy ani wpisu
+   * w API_TAB_MAP — czytają go `GET/PUT /objects/:id/cma-secure`.
+   * docs/OBIEKT-DANE-CMA.md.
+   */
+  { key: "cma/dane-wrazliwe", label: "Osoby upoważnione i hasła obiektów", group: "CMA" },
   // Mini-Kadry sekcji CMA — patrz komentarz przy „handlowy/godziny”.
   { key: "cma/godziny", label: "Godziny działu", group: "CMA" },
   // Techniczny

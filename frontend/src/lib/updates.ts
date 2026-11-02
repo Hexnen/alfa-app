@@ -63,7 +63,7 @@ export interface VersionUpdate {
  */
 export const UPDATES_CURRENT: VersionUpdate[] = [
   {
-    version: "1.21.0–1.21.2",
+    version: "1.21.0–1.22.0",
     date: "2026-11-02",
     title: "Prace serwisowe i kopia bazy",
     entries: [
@@ -76,6 +76,11 @@ export const UPDATES_CURRENT: VersionUpdate[] = [
         text: "Kopię bazy można pobrać i przywrócić z poziomu administracji, a przed każdym przywróceniem aplikacja sama robi kopię zapasową",
         type: "feat",
         module: "ogolne",
+      },
+      {
+        text: "Karta obiektu pokazuje dane z Safestara, w tym ID, urządzenia, grupy i pełny opis, a osoby upoważnione z hasłami widzą tylko osoby z uprawnieniem",
+        type: "feat",
+        module: "cma",
       },
       {
         text: "Usprawnienia pod maską",

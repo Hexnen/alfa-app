@@ -65,3 +65,6 @@ data/tmp/
 
 # Logi wdrożeń Dokploy
 depl.txt
+
+# Kopie bazy pobrane z Konserwacji (hashe haseł i sesje)
+alfa-*.db
