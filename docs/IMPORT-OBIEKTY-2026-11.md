@@ -182,10 +182,10 @@ bez źródła; 22 posterunki kadr niedowiązane (brak `hr_objects`); 3 obiekty p
 - **Wrześniowe decyzje płatnika są z lipca, dane z listopada.** 246 pozycji ma inną nazwę; część wież zmieniła klienta: obiekty powstają z nową nazwą
   i starym płatnikiem, np. 390639 „DK61 (były PBDiM…)” → ASILI, 390284 „GLOK Wieża Głuchołazy” → GTE, 407231 „AHH01” → Dussmann. Do przejrzenia
   (lista: zmiana nazwy w `cma-*.json` vs eksport).
-- **3 pozycje review to obiekty, które prod już ma**: 422543 Eko Prime Trześń = #4, 423916 Eko Prime Jurki = #11, 423988 Fundacja Gawra Relaksowa 10A = #7
+- ~~**3 pozycje review to obiekty, które prod już ma**~~ — **rozwiązane 2026-11-02 (decyzje użytkownika, sekcja niżej)**: 422543 Eko Prime Trześń = #4, 423916 Eko Prime Jurki = #11, 423988 Fundacja Gawra Relaksowa 10A = #7
   (Gawra spoza KONTRAHENCI). Zatwierdzać przez powiązanie w module CMA (`object_id`), NIE przez `decision: nip` — nazwy się różnią, więc powstałyby duplikaty.
 - 420805 „Victoria - Miasteczko Julianów” (Piaseczno, 52.089/21.060) zaimportowany obok prod #9 „VICTORIA Miasteczko Julianów 2” (Warszawa, 52.206/20.969) —
-  uznane za różne obiekty (13 km); sprawdzić.
+  uznane za różne obiekty (13 km); sprawdzić. **Rozwiązane 2026-11-02:** użytkownik — to jeden obiekt; powiązanie 420805→#9 (sekcja niżej).
 - Prod #3 „EKO PRIME Trzcianka Osiek” (inactive) to poprzednia lokalizacja wieży z #8.
 - ~~25 obiektów ma zdublowany numer budynku w adresie („ul. Hoserów 15C 15 C”)~~ — **naprawione 2026-11-02 (faza 2)**: wspólny `streetFrom`
   (eksport z `import-obiekty-2026-11.ts`, używa go też `import-baza-obiektowa.ts`) dokleja „Numer budynku” tylko, gdy KOŃCÓWKA „Ulicy” go
@@ -217,3 +217,42 @@ test, sekrety, integrity, `VACUUM INTO`, `validateUploadedDb`. Raporty wrześnio
 - `integrity_check` ok, `foreign_key_check` pusty; 0 trafień tokenów haseł/extra 3–5 w notatkach; `test-baza-obiektowa` 52 OK / 6 BŁĄD —
   oczekiwane przy prod (418254 spoza eksportu; płatnik #2/#10; 423903 bez linii „ID CMA” = #5; 6 obiektów bez źródła; 22 posterunki kadr;
   3 abonamenty bez rozbicia), wszystkie nowe asercje CMA i adresów OK. Na kopii dev po obu importach: 57 OK / 1 BŁĄD (wyciek #1405, patrz OBIEKT-DANE-CMA.md).
+
+### Decyzje użytkownika 2026-11-02 i przeliczenie 3 (świeża kopia `alfa-2026-11-02-1432.db`)
+
+Decyzje:
+1. **Powiązania w rejestrze CMA** (krok 3, przed skryptami) — poza 5 dotychczasowymi także **422543→#4** (Eko Prime Trześń = „EKO PRIME
+   Trześń-Gorzyce”), **423988→#7** (Fundacja Gawra Relaksowa 10A = „Relaksowa 10a”; płatnik zostaje FUNDACJA GAWRA, nie STB z grupy CMA),
+   **423916→#11** (Eko Prime Jurki = „Ekoprime Jurki”), **420805→#9** (Julianów to jeden obiekt mimo Piaseczno/Warszawa — ręczny adres prod zostaje).
+2. 421937 Asili Farma Fotowoltaiczna Nowy Pawłów: `review` → **`nip`** 7252078330 („ASILI” SP. Z O.O.).
+3. Telefony w jawnym „Opisie obiektu” (`objects.cma_object_description`) zostają jawne — bez zmian w kodzie.
+4. 367361 „Repiter - Batuty 7” zostaje zwykłym obiektem klienta Hobus — bez zmian.
+5. Bez decyzji (zostają): review 422066, 422779, 423917; missing 422243, 423679, 423733.
+
+**Nowa decyzja `linked` w `2026-11-nowe.json`** (422543, 423916, 423988): „obiekt jest już w kartotece pod inną nazwą/adresem”. Skrypt
+`import-obiekty-2026-11.ts` NIGDY nie tworzy dla niej obiektu: gdy pozycja jest powiązana (`cma_external_id` / `monitored_objects.object_id` /
+„ID CMA” w notatce) — odświeża ten obiekt (tylko puste pola i dane CMA; ręczne nazwy/adresy/statusy/płatnik zostają, trafiają do „Pola NIE
+nadpisane”); bez powiązania — „Do uzupełnienia” z prośbą o powiązanie w module CMA. `nip`/`contractorName` = płatnik istniejącego obiektu
+(informacyjnie). Raport ma sekcję „Powiązane z istniejącymi obiektami” i wiersz w podsumowaniu. `test-baza-obiektowa` 4b: nowa asercja
+„pozycje „linked” powiązane z obiektem właściwego płatnika”, a „test/review/missing/linked nie mają własnego obiektu” pilnuje braku duplikatu.
+
+Wynik: **`alfa-po-imporcie-2026-11-02.db`** nadpisany (sha256 `19512703…a066`, 9,8 MB, `VACUUM INTO`, `journal_mode=DELETE`; `validateUploadedDb`:
+122 migracje, 0 oczekujących, 94 tabele). Źródło nieruszone (sha256 `e26f1e14…9b74`). Raporty w `obiekty/RAPORT-*-prod-2026-11-02*.md` podmienione.
+- Skrypt wrześniowy: +619 kontrahentów, **+376 obiektów** (5 istniejących = linki #2/#6/#8/#9/#10), 375 nowych powiązań CMA, 24 „do uzupełnienia”;
+  #9 dostał tylko puste `company_id` → ALFA i dane CMA (adres „Architektów”, Warszawa — bez zmian).
+- Import 2026-11: **189 nowych** (Hobus 174, ALFA Group 15 — w tym Asili 421937), 1 „już w kartotece” (#5), **3 „linked”** (#4/#7/#11),
+  3 obiekty odświeżone, 32 pola nienadpisane w 9 obiektach (ręczne adresy/miasta/współrzędne/statusy prod), **3 review + 3 missing** NIE zaimportowane,
+  16 testowych pominiętych.
+- Kartoteka: **625 kontrahentów** (184 aktywnych), **575 obiektów** (413 active, 157 inactive, 4 pending, 1 in_progress) — liczba ta sama co wcześniej:
+  Julianów nie powstaje drugi raz (−1), Asili dochodzi (+1). 849 okresów (622 trwające, 151 szacowanych), `monitored_objects` 617 (**384 powiązane**).
+  0 duplikatów obiektów (nazwa+adres+miasto).
+- **Dane CMA: 573/575 obiektów z `cma_external_id`, 573 `object_cma_secure`**, 573 wpisy `cma_sync`. Bez CMA tylko prod #3 (poprzednia lokalizacja
+  wieży #8) i posterunek „Toyota Impreza”. **Obiekty prod z `cma_external_id`: 9 z 10** (#2 420900, #4 422543, #5 423903, #6 344651, #7 423988,
+  #8 418928, #9 420805, #10 370917, #11 423916).
+- Prod #2–#11 / kontrahenci #2–#7: tylko dozwolone uzupełnienia — puste `cma_*` w 9 obiektach (+ `updated_at`), `company_id` NULL→1 w #2 i #9,
+  okresy szacowane → daty z CMA: #4 kamery 2026-09-09 → 2026-08-01, #5 (×2) → 2026-09-15, #6 → 2022-09-01. Wydarzenia/notatki/zlecenia/userzy/
+  sesje/protokoły/wyceny — hash identyczny (99/2/8/6).
+- Drugi `--apply` obu skryptów = identyczny hash każdej tabeli. `integrity_check` ok, `foreign_key_check` pusty, 0 tokenów haseł w notatkach.
+- `test-baza-obiektowa`: **52 OK / 7 BŁĄD** — 6 oczekiwanych jak wyżej (lista „bez źródła” skurczyła się do #3 + „Toyota Impreza”) + nowy, też
+  oczekiwany: **#11 kamery start 2026-10-02 > rejestr CMA 2026-10-01** — prawdziwa (nieszacowana) data ręczna prod; skrypt jej nie cofa
+  (raport: „eksport podaje wcześniejszy start”). Do ewentualnej ręcznej korekty. `test-object-cma-data` — wszystkie asercje OK (73).

@@ -2144,11 +2144,11 @@
         "why": "SPV farm Asili (alias „ASILI GÓRKA 1,2”) — farmy fotowoltaiczne Asili bywają rozliczane przez SPV"
       }
     ],
-    "decision": "review",
+    "decision": "nip",
     "nip": "7252078330",
     "contractorName": "\"ASILI\" SPÓŁKA Z OGRANICZONĄ ODPOWIEDZIALNOŚCIĄ",
-    "confidence": "medium",
-    "note": "Farma fotowoltaiczna — płatnikiem może być SPV, nie ASILI."
+    "confidence": "high",
+    "note": "Decyzja użytkownika 2026-11-02: płatnik ASILI SP. Z O.O. (NIP 7252078330). Wcześniej: farma fotowoltaiczna — płatnikiem mogło być SPV."
   },
   {
     "externalId": 422066,
@@ -2200,11 +2200,11 @@
         "why": "„Eko Prime Żdżary” zmapowano na PBDiM Mińsk Maz. (high) — wykonawca jako płatnik"
       }
     ],
-    "decision": "review",
+    "decision": "linked",
     "nip": "7732478147",
     "contractorName": "EKO PRIME INWESTYCJE SPÓŁKA Z OGRANICZONĄ ODPOWIEDZIALNOŚCIĄ",
-    "confidence": "medium",
-    "note": "Grupa „Dussmann+ EKO PRIME” — płatnik niejednoznaczny."
+    "confidence": "high",
+    "note": "Decyzja użytkownika 2026-11-02: to obiekt prod #4 „EKO PRIME Trześń-Gorzyce” — powiązanie w rejestrze CMA (monitored_objects.object_id), nowy obiekt NIE powstaje; płatnik z obiektu w kartotece."
   },
   {
     "externalId": 422584,
@@ -2378,11 +2378,11 @@
         "why": "„Eko Prime Żdżary” → PBDiM"
       }
     ],
-    "decision": "review",
+    "decision": "linked",
     "nip": "7732478147",
     "contractorName": "EKO PRIME INWESTYCJE SPÓŁKA Z OGRANICZONĄ ODPOWIEDZIALNOŚCIĄ",
-    "confidence": "medium",
-    "note": "Brak grupy płatnika; tylko nazwa."
+    "confidence": "high",
+    "note": "Decyzja użytkownika 2026-11-02: to obiekt prod #11 „Ekoprime Jurki” — powiązanie w rejestrze CMA (monitored_objects.object_id), nowy obiekt NIE powstaje; płatnik z obiektu w kartotece."
   },
   {
     "externalId": 423917,
@@ -2416,11 +2416,11 @@
         "why": "grupa CMA „STB” (wykonawca)"
       }
     ],
-    "decision": "review",
-    "nip": "5252536688",
-    "contractorName": "STB BUDOWNICTWO SPÓŁKA Z OGRANICZONĄ ODPOWIEDZIALNOŚCIĄ",
-    "confidence": "low",
-    "note": "Nazwa wskazuje Fundację Gawra (brak w KONTRAHENCI), grupa — STB BUDOWNICTWO. Relaksowa 10A ≠ adresy Chrzanowscy/Movimento (Relaksowa w aliasach)."
+    "decision": "linked",
+    "nip": "7011130218",
+    "contractorName": "FUNDACJA GAWRA",
+    "confidence": "high",
+    "note": "Decyzja użytkownika 2026-11-02: to obiekt prod #7 „Relaksowa 10a” — powiązanie w rejestrze CMA (monitored_objects.object_id), nowy obiekt NIE powstaje; płatnik zostaje Fundacja Gawra (nie STB z grupy CMA)."
   },
   {
     "externalId": 424295,

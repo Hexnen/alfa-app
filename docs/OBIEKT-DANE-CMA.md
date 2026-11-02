@@ -133,6 +133,8 @@ w całości), `syncObjectCma(tx, objectId, parsed, stats)` (= `upsertObjectCmaDa
   adresy, miasta, statusy) dla wszystkich 569 obiektów; drugi przebieg obu = identyczny hash każdej tabeli.
 - Linia `ID CMA:` w notatkach zostaje (idempotencja i stare bazy), ale źródłem prawdy jest kolumna.
 - Obiekty bez danych CMA: ręczne obiekty produkcji bez odpowiednika w eksporcie (#3, #4, #7, #9, #11) i posterunek OFI z kadr.
+  **Od decyzji użytkownika 2026-11-02** (powiązania 422543→#4, 423988→#7, 423916→#11, 420805→#9) bez danych CMA zostają tylko #3 i posterunek
+  OFI — 573/575 obiektów z `cma_external_id` (szczegóły: docs/IMPORT-OBIEKTY-2026-11.md, „Decyzje użytkownika 2026-11-02”).
 
 Testy integracji w `scripts/test-baza-obiektowa.ts` (sekcja 15, wykonywana gdy baza przeszła synchronizację i jest plik eksportu):
 `cma_external_id` unikalne; każdy obiekt z eksportu (znacznik w notatce / powiązanie w rejestrze) ma ID w kolumnie; komplet pól

@@ -149,7 +149,7 @@ console.log(`Kontrahentów ${contractors.length}, obiektów ${objects.length}, p
   check(`pozycje wewnętrzne CMA nie mają obiektu (${internal.length})`, linked.length === 0, sample(linked.map((d) => `${d.externalId} ${d.cmaName}`)));
 }
 
-// 4b. Eksport CMA 2026-11: decyzje „nip” mają obiekt właściwego płatnika, „test”/„review”/„missing” — nie.
+// 4b. Eksport CMA 2026-11: decyzje „nip” mają obiekt właściwego płatnika, „test”/„review”/„missing”/„linked” — nie (własnego).
 //     (Sprawdzane tylko, gdy import 2026-11 był uruchomiony — inaczej baza sprzed importu też przechodzi.)
 const novImported = nov.some((d) => objectByCmaNote.has(d.externalId));
 if (novImported) {
@@ -163,9 +163,22 @@ if (novImported) {
   check("eksport 2026-11: płatnik obiektu zgodny z 2026-11-nowe.json", wrong.length === 0, sample(wrong.map((d) => `${d.externalId} ${d.cmaName}`)));
   const notImported = nov.filter((d) => d.decision !== "nip" && objectByCmaNote.has(d.externalId));
   check(
-    "eksport 2026-11: pozycje test/review/missing nie mają obiektu",
+    "eksport 2026-11: pozycje test/review/missing/linked nie mają własnego obiektu",
     notImported.length === 0,
     sample(notImported.map((d) => `${d.externalId} ${d.cmaName} (${d.decision})`))
+  );
+  // „linked” = ten sam obiekt co istniejący w kartotece (decyzja użytkownika): powiązany w rejestrze CMA
+  // obiekt ma płatnika z decyzji (płatnik istniejącego obiektu), a duplikatu z „ID CMA” brak (sprawdzone wyżej).
+  const linkedDecisions = nov.filter((d) => d.decision === "linked");
+  const linkedWrong = linkedDecisions.filter((d) => {
+    const objectId = moByExternal.get(d.externalId)?.objectId;
+    const o = objectId != null ? objectById.get(objectId) : undefined;
+    return o !== undefined && normalizeNIP(contractorById.get(o.contractorId)?.nip ?? "") !== normalizeNIP(d.nip ?? "");
+  });
+  check(
+    `eksport 2026-11: pozycje „linked” powiązane z obiektem właściwego płatnika (${linkedDecisions.length})`,
+    linkedWrong.length === 0,
+    sample(linkedWrong.map((d) => `${d.externalId} ${d.cmaName}`))
   );
 }
 

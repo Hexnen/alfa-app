@@ -23,7 +23,12 @@
  *  2. Wiersze bez wrześniowej decyzji (202) — decyzje płatnika czyta z
  *     scripts/data/mapowanie-obiektow/2026-11-nowe.json. Obiekt powstaje tylko dla decyzji „nip”
  *     (pewne dopasowanie albo zatwierdzone przez użytkownika). „review” = do zatwierdzenia,
- *     „missing” = brak płatnika (do uzupełnienia), „test” = wiersz testowy (pomijany).
+ *     „missing” = brak płatnika (do uzupełnienia), „test” = wiersz testowy (pomijany),
+ *     „linked” = obiekt JUŻ jest w kartotece (decyzja użytkownika: ten sam obiekt pod inną nazwą/
+ *     adresem) — nigdy nie tworzy nowego; odświeża obiekt wskazany powiązaniem w rejestrze CMA
+ *     (`monitored_objects.object_id`) lub `cma_external_id`, a bez powiązania trafia do
+ *     „Do uzupełnienia” z prośbą o powiązanie w module CMA. `nip` = płatnik istniejącego obiektu
+ *     (tylko informacyjnie — płatnika obiektu import nie zmienia).
  *     Żeby zatwierdzić propozycję: w JSON zmień `decision` z „review” na „nip” (ew. popraw `nip`)
  *     i uruchom ponownie z --apply.
  *
@@ -94,7 +99,7 @@ interface CmaDecision {
   contractorName: string | null;
 }
 
-type ProposalDecision = "nip" | "review" | "missing" | "test";
+type ProposalDecision = "nip" | "review" | "missing" | "test" | "linked";
 interface ProposalCandidate {
   nip: string;
   name: string;
@@ -816,6 +821,8 @@ function main() {
   const mappedWithoutObject: Array<{ row: ExportRow; d: CmaDecision }> = [];
   /** Nowe z decyzją „nip”, których obiekt powstał już we wcześniejszym przebiegu. */
   const alreadyImported: Array<{ row: ExportRow; p: Proposal; nip: string }> = [];
+  /** Decyzja „linked”: ten sam obiekt co istniejący w kartotece — tylko odświeżenie, nigdy tworzenie. */
+  const linkedExisting: Array<{ row: ExportRow; p: Proposal; objectId: number }> = [];
   /** Kilka wierszy eksportu wskazuje ten sam obiekt — żaden nie jest stosowany (N4). */
   const duplicateTargets: Array<{ objectId: number; rows: ExportRow[] }> = [];
   let refreshUnchanged = 0;
@@ -1026,6 +1033,16 @@ function main() {
     }
     if (p.decision === "missing") {
       toComplete.push({ row, why: p.note ?? "brak płatnika", p });
+      continue;
+    }
+    if (p.decision === "linked") {
+      const objectId = findExistingObject(row.externalId);
+      if (objectId === null) {
+        toComplete.push({ row, why: "decyzja „linked” (obiekt jest już w kartotece), ale brak powiązania — powiąż pozycję z obiektem w module CMA (monitored_objects.object_id)", p });
+        continue;
+      }
+      linkedExisting.push({ row, p, objectId });
+      refreshTargets.push({ row, objectId });
       continue;
     }
     const nip = normalizeNIP(p.nip ?? "");
@@ -1292,6 +1309,7 @@ function main() {
     `| Otwarte okresy usług z datą końca w eksporcie | ${withEnds.reduce((n, p) => n + p.periods.ends.length, 0)} okresów w ${withEnds.length} obiektach — ${closePeriods ? "domknięte" : "NIE domknięte (wymaga --close-periods)"}; zablokowane ręcznym statusem: ${refreshPlans.filter((p) => p.endsBlocked).length} obiektów |`
   );
   md.push(`| Wiersze wskazujące ten sam obiekt (pominięte) | ${duplicateTargets.reduce((n, d) => n + d.rows.length, 0)} |`);
+  md.push(`| Powiązane z obiektami już w kartotece (decyzja „linked”, bez tworzenia) | ${linkedExisting.length} |`);
   md.push(`| Do zatwierdzenia (niska/średnia pewność płatnika) | **${toReview.length}** |`);
   md.push(`| Do uzupełnienia (brak płatnika / NIP-u) | **${toComplete.length}** |`);
   md.push(`| Wrześniowe pozycje bez obiektu w kartotece (bez zmian) | ${mappedWithoutObject.length} |`);
@@ -1325,6 +1343,15 @@ function main() {
   for (const c of certain.filter((c) => c.row.account !== HOBUS_ACCOUNT)) byPayer.set(c.nip, [...(byPayer.get(c.nip) ?? []), c]);
   for (const [nip, list] of byPayer) {
     md.push(`- **${esc(list[0].p.contractorName)}** (NIP ${nip}): ${list.map((c) => `${esc(c.row.name)} [${c.row.externalId}]`).join(", ")} — ${esc(list[0].p.note)}`);
+  }
+  md.push("");
+  md.push(`### Powiązane z istniejącymi obiektami — ${linkedExisting.length} (decyzja „linked”, obiekt NIE powstaje)`);
+  md.push("");
+  md.push("Ten sam obiekt jest już w kartotece pod inną nazwą/adresem (decyzja użytkownika). Import tylko uzupełnia puste pola i dane CMA; ręczne nazwy, adresy i płatnik zostają.");
+  md.push("");
+  for (const { row, p, objectId } of linkedExisting) {
+    const o = objectById.get(objectId);
+    md.push(`- ${row.externalId} ${esc(row.name)} → obiekt #${objectId}${o ? ` „${esc(o.name)}”` : ""}${p.contractorName ? ` (płatnik ${esc(p.contractorName)})` : ""}`);
   }
   md.push("");
   md.push(`### Niepewne — ${toReview.length} (NIE importowane, do zatwierdzenia)`);
@@ -1421,7 +1448,7 @@ function main() {
 
   console.log(`\nTryb: ${apply ? "ZAPIS" : "suchy przebieg"}${closePeriods ? " + --close-periods" : ""}`);
   console.log(
-    `Nowe: ${createPlans.length} (już w kartotece ${alreadyImported.length}; Hobus ${createdHobus.length}, inne ${createdOther.length}); do zatwierdzenia ${toReview.length}; do uzupełnienia ${toComplete.length}; testowe/wewnętrzne ${skippedTests.length}`
+    `Nowe: ${createPlans.length} (już w kartotece ${alreadyImported.length}, powiązane „linked” ${linkedExisting.length}; Hobus ${createdHobus.length}, inne ${createdOther.length}); do zatwierdzenia ${toReview.length}; do uzupełnienia ${toComplete.length}; testowe/wewnętrzne ${skippedTests.length}`
   );
   console.log(
     `Odświeżenie: ze zmianami ${withChanges.length}, bez zmian ${refreshUnchanged}, z polami nienadpisanymi ${withKept.length}; okresy do domknięcia ${withEnds.length}; wrześniowe bez obiektu ${mappedWithoutObject.length}; duplikaty celu ${duplicateTargets.length}`
