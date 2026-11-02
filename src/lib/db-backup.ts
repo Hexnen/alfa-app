@@ -23,9 +23,11 @@
  */
 import Database from "better-sqlite3";
 import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, rmSync, statSync, statfsSync } from "node:fs";
 import { createWriteStream } from "node:fs";
 import { join } from "node:path";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { DATA_DIR, DB_PATH, sqliteRaw } from "../db/index.js";
 import { runMigrations } from "../db/migrate.js";
 
@@ -70,25 +72,79 @@ export function downloadFileName(d = new Date()): string {
   return `alfa-${stamp(d)}.db`;
 }
 
-/** Losowa ścieżka w data/tmp — jedyne miejsce, gdzie lądują pliki pośrednie. */
+/**
+ * Losowa ścieżka w data/tmp — jedyne miejsce, gdzie lądują pliki pośrednie.
+ * PID w nazwie: sprzątanie przy starcie (cleanupTmp) odróżnia resztki po martwym
+ * procesie od plików, które właśnie pisze inny żywy proces na tym samym katalogu.
+ */
 export function tempPath(prefix: "download" | "restore"): string {
   ensureDir(TMP_DIR);
-  return join(TMP_DIR, `${prefix}-${Date.now()}-${randomBytes(8).toString("hex")}.db`);
+  return join(TMP_DIR, `${prefix}-p${process.pid}-${Date.now()}-${randomBytes(8).toString("hex")}.db`);
 }
 
-/** Usuwa pliki pośrednie starsze niż `maxAgeMs` (przerwane pobrania/wgrania). */
-export function cleanupTmp(maxAgeMs = 60 * 60 * 1000): void {
-  if (!existsSync(TMP_DIR)) return;
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/**
+ * Usuwa pliki pośrednie (przerwane pobrania/wgrania, także `-wal/-shm/-journal`).
+ *  - `startup: true` (start procesu): kasuje WSZYSTKO poza plikami innego ŻYWEGO
+ *    procesu młodszymi niż `maxAgeMs` — po restarcie kontenera nic z poprzedniego
+ *    procesu nie jest już pisane (PID bywa ten sam po restarcie, więc „własne”
+ *    pliki przy starcie też są resztkami). Wcześniej kasowane były tylko pliki
+ *    starsze niż 1 h, więc częściowy upload po ENOSPC dalej zapychał dysk
+ *    (bughunt 2026-11-A #1).
+ *  - bez `startup`: tylko pliki starsze niż `maxAgeMs`.
+ */
+export function cleanupTmp(opts: { startup?: boolean; maxAgeMs?: number } = {}): number {
+  const maxAgeMs = opts.maxAgeMs ?? 60 * 60 * 1000;
+  if (!existsSync(TMP_DIR)) return 0;
   const now = Date.now();
+  let removed = 0;
   for (const name of readdirSync(TMP_DIR)) {
     if (!/^(download|restore)-/.test(name)) continue;
     const p = join(TMP_DIR, name);
     try {
-      if (now - statSync(p).mtimeMs > maxAgeMs) rmSync(p, { force: true });
+      const age = now - statSync(p).mtimeMs;
+      let remove = age > maxAgeMs;
+      if (!remove && opts.startup) {
+        const pid = Number(/^(?:download|restore)-p(\d+)-/.exec(name)?.[1] ?? NaN);
+        remove = !(Number.isFinite(pid) && pid !== process.pid && pidAlive(pid));
+      }
+      if (remove) {
+        rmSync(p, { force: true });
+        removed++;
+      }
     } catch {
       /* plik zniknął w międzyczasie */
     }
   }
+  return removed;
+}
+
+/** Wolne miejsce (bajty) na systemie plików katalogu; null, gdy nie da się sprawdzić. */
+export function freeBytes(dir: string = DATA_DIR): number | null {
+  try {
+    const st = statfsSync(dir);
+    return Number(st.bavail) * Number(st.bsize);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Minimum miejsca na przywrócenie pliku o rozmiarze `uploadBytes`: plik roboczy
+ * + kopia „przed przywróceniem” bieżącej bazy + WAL żywej bazy w trakcie podmiany
+ * (~ rozmiar nowej). VACUUM przy innym page_size potrzebuje jeszcze trochę — to
+ * ostrzeżenie zawczasu, nie gwarancja; błąd zapisu i tak jest obsłużony.
+ */
+export function requiredRestoreBytes(uploadBytes: number, liveBytes: number): number {
+  return 2 * uploadBytes + liveBytes;
 }
 
 export function removeQuiet(path: string): void {
@@ -234,27 +290,29 @@ export function validateUploadedDb(path: string): ValidationResult {
   }
 }
 
-/** Zapis strumienia (ciało żądania) do pliku z twardym limitem bajtów. */
+/**
+ * Zapis strumienia (ciało żądania) do pliku z twardym limitem bajtów.
+ *
+ * `pipeline` zamiast ręcznej pętli write/drain: błąd zapisu (ENOSPC przy pełnym
+ * volume, EACCES, ENOENT) odrzuca obietnicę zamiast emitować nieobsłużony `error`
+ * na WriteStream, który kładł cały proces (bughunt 2026-11-A #1). Przy błędzie
+ * pipeline niszczy wszystkie strumienie (także anuluje ciało żądania). Częściowy
+ * plik sprząta wołający (`removeQuiet`).
+ */
 export async function streamToFile(body: ReadableStream<Uint8Array>, dest: string, maxBytes: number): Promise<number> {
-  const out = createWriteStream(dest, { mode: 0o600 });
   let total = 0;
-  const reader = body.getReader();
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new RestoreValidationError([`Plik przekracza limit ${Math.round(maxBytes / MB)} MB.`]);
-      }
-      if (!out.write(value)) await new Promise<void>((r) => out.once("drain", () => r()));
-    }
-  } finally {
-    await new Promise<void>((resolve, reject) => {
-      out.end((err?: Error | null) => (err ? reject(err) : resolve()));
-    });
-  }
+  const limiter = new Transform({
+    transform(chunk: Buffer, _enc, cb) {
+      total += chunk.length;
+      if (total > maxBytes) cb(new RestoreValidationError([`Plik przekracza limit ${Math.round(maxBytes / MB)} MB.`]));
+      else cb(null, chunk);
+    },
+  });
+  await pipeline(
+    Readable.fromWeb(body as import("node:stream/web").ReadableStream<Uint8Array>),
+    limiter,
+    createWriteStream(dest, { mode: 0o600 })
+  );
   return total;
 }
 
@@ -318,8 +376,21 @@ export function carryAdminSession(
   }
 }
 
-/** Podmiana zawartości żywej bazy na kopię roboczą (patrz komentarz na górze pliku). */
-export async function swapIntoLive(preparedPath: string): Promise<void> {
+/**
+ * Haki WYŁĄCZNIE dla scripts/test-maintenance.ts — symulacja awarii tuż przed / tuż
+ * po commicie podmiany (inaczej nie do wywołania bez psucia pliku na dysku).
+ */
+export const restoreTestHooks: { beforeSwap?: () => void; afterSwap?: () => void } = {};
+
+/**
+ * Podmiana zawartości żywej bazy na kopię roboczą (patrz komentarz na górze pliku).
+ * Rzuca TYLKO, gdy podmiana się nie odbyła (backup do celu to jedna transakcja —
+ * przy błędzie żywa baza zostaje bez zmian). Wynik `quick_check` po podmianie jest
+ * ZWRACANY, nie rzucany: baza jest już wtedy podmieniona, a wołający musi to wiedzieć,
+ * żeby nie mówić adminowi „bieżąca baza bez zmian” (bughunt 2026-11-A #7).
+ */
+export async function swapIntoLive(preparedPath: string): Promise<{ quickCheck: string }> {
+  restoreTestHooks.beforeSwap?.();
   const src = new Database(preparedPath, { readonly: true, fileMustExist: true });
   try {
     // Duży krok = cała kopia w możliwie małej liczbie kroków (krótsze okno blokady zapisu).
@@ -332,6 +403,12 @@ export async function swapIntoLive(preparedPath: string): Promise<void> {
   } catch (e) {
     console.warn("[db-restore] checkpoint po podmianie nie przeszedł (niegroźne):", e);
   }
-  const check = sqliteRaw.pragma("quick_check", { simple: true });
-  if (check !== "ok") throw new Error(`Po podmianie quick_check zwrócił: ${String(check)}`);
+  let quickCheck: string;
+  try {
+    restoreTestHooks.afterSwap?.();
+    quickCheck = String(sqliteRaw.pragma("quick_check", { simple: true }));
+  } catch (e) {
+    quickCheck = `błąd kontroli: ${(e as Error).message}`;
+  }
+  return { quickCheck };
 }

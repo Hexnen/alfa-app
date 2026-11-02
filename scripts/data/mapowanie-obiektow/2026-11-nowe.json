@@ -713,11 +713,11 @@
     "account": "Hobus sp. z o.o.",
     "address": null,
     "groups": "Wszystkie obiekty, MONITOROWANE Hobus",
-    "decision": "nip",
-    "nip": "5213462106",
-    "contractorName": "HOBUS SPÓŁKA Z OGRANICZONĄ ODPOWIEDZIALNOŚCIĄ",
-    "confidence": "high",
-    "note": "Konto CMA „Hobus sp. z o.o.” — decyzja użytkownika: jeden płatnik HOBUS (NIP z KONTRAHENCI, zweryfikowany w MF 2026-09-07)."
+    "decision": "test",
+    "nip": null,
+    "contractorName": null,
+    "confidence": null,
+    "note": "Konto aplikacji pracownika Hobus (jedyne „urządzenie” to e-mail arkadiusz.lipski@hobus.pl@sgo, bez adresu i miasta) — nie obiekt klienta (bughunt 2026-11 B, S3)."
   },
   {
     "externalId": 366754,

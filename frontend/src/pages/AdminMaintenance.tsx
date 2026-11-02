@@ -105,6 +105,11 @@ export function AdminMaintenance() {
       await load().catch(() => {});
     } catch (e) {
       setRestoreError(errMsg(e, "Przywracanie nie powiodło się"));
+      // Stan trybu mógł się zmienić także przy błędzie (auto-włączony i cofnięty albo —
+      // po błędzie PO podmianie — zostawiony włączony): panel i baner mają pokazać
+      // to, co jest na serwerze, a nie stan sprzed próby (bughunt 2026-11-A #2).
+      notifyMaintenanceChanged();
+      await load().catch(() => {});
     } finally {
       setRestoring(false);
       setProgress(null);

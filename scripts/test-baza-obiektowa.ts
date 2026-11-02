@@ -12,7 +12,22 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { db, schema } from "../src/db/index.js";
+import { zonedToday } from "../src/lib/tz.js";
 import { normalizeNIP, validateNIP } from "../src/utils/nip.js";
+import {
+  exportStatus,
+  findDuplicateTargets,
+  localDate,
+  newObjectPeriod,
+  parseExportDate,
+  PHONE_RE,
+  planServicePeriods,
+  reportPathFor,
+  sanitize,
+  SECRET_RE as IMPORT_SECRET_RE,
+  servicesFor,
+  type PeriodLike,
+} from "./import-obiekty-2026-11.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const MAP = join(ROOT, "scripts", "data", "mapowanie-obiektow");
@@ -291,7 +306,7 @@ if (novImported) {
 
   // Liczba kamer na obiekcie to SUMA po aktywnych okresach kamer (a NULL, gdy
   // któryś okres jej nie zna) — rozjazd znaczy, że ktoś zapisał kolumnę z pominięciem synca.
-  const today = new Date().toISOString().slice(0, 10);
+  const today = zonedToday();
   const cameraMismatch = objects.filter((o) => {
     const active = (servicesByObject.get(o.id) ?? []).filter(
       (s) => s.service === "kamery" && (s.endDate === null || s.endDate >= today)
@@ -313,6 +328,242 @@ if (novImported) {
 {
   const demo = contractors.filter((c) => (c.notes ?? "").includes("Umowa monitoringu na dwa magazyny") || c.name === "Nowak Logistyka Sp. z o.o.");
   check("po przebudowie nie ma kontrahentów z seed-demo-data", demo.length === 0, sample(demo.map((c) => c.name)));
+}
+
+// 11. Okresy usług — spójność, której pilnuje API (bughunt 2026-11 B: S1, W1, S2).
+{
+  const today = zonedToday();
+  // S1/N8: okres z końcem przed startem — walidator API (object-services-validate) odrzuca cały formularz obiektu.
+  const reversed = services.filter((s) => s.endDate !== null && s.endDate < s.startDate);
+  check(
+    "okresy usług: koniec nie wcześniejszy niż start",
+    reversed.length === 0,
+    sample(reversed.map((s) => `#${s.objectId} ${s.service} ${s.startDate}…${s.endDate}`))
+  );
+  // Wznowienie usługi = nowy okres; dwa okresy tej samej usługi nie mogą na siebie zachodzić.
+  const overlaps: string[] = [];
+  for (const [objectId, list] of servicesByObject) {
+    const by = new Map<string, typeof list>();
+    for (const s of list) by.set(s.service, [...(by.get(s.service) ?? []), s]);
+    for (const [service, rows] of by) {
+      const sorted = [...rows].sort((a, b) => a.startDate.localeCompare(b.startDate));
+      for (let i = 1; i < sorted.length; i++) {
+        const prevEnd = sorted[i - 1].endDate;
+        if (prevEnd === null || prevEnd >= sorted[i].startDate) overlaps.push(`#${objectId} ${service} ${sorted[i - 1].startDate}/${sorted[i].startDate}`);
+      }
+    }
+  }
+  check("okresy tej samej usługi nie nachodzą na siebie", overlaps.length === 0, sample(overlaps));
+
+  // W1: prawdziwa (nieszacowana) historia usług nie może zaczynać się PÓŹNIEJ niż start z rejestru CMA —
+  // odświeżenie z eksportu przesuwało start w przód i kasowało lata usług (#1389, #1252).
+  const lostHistory: string[] = [];
+  for (const m of monitored) {
+    const ms = parseExportDate(m.monitoringStart).date;
+    if (m.objectId === null || !ms) continue;
+    const by = new Map<string, string>();
+    for (const s of servicesByObject.get(m.objectId) ?? []) {
+      if (s.startEstimated) continue;
+      const cur = by.get(s.service);
+      if (!cur || s.startDate < cur) by.set(s.service, s.startDate);
+    }
+    for (const [service, min] of by) if (min > ms) lostHistory.push(`#${m.objectId} ${service}: najwcześniejszy ${min} > rejestr ${ms}`);
+  }
+  check("historia usług nie zaczyna się później niż start z rejestru CMA", lostHistory.length === 0, sample(lostHistory));
+
+  // S2: obiekt aktywny, który ma okresy, ma co najmniej jeden trwający — --close-periods nie gasi usług
+  // obiektowi, któremu ktoś ręcznie przywrócił status.
+  const activeNoService = objects.filter((o) => {
+    const rows = servicesByObject.get(o.id) ?? [];
+    return o.status === "active" && rows.length > 0 && !rows.some((s) => s.endDate === null || s.endDate >= today);
+  });
+  check(
+    "obiekt aktywny z okresami ma co najmniej jedną trwającą usługę",
+    activeNoService.length === 0,
+    sample(activeNoService.map((o) => `${o.id} ${o.name}`))
+  );
+}
+
+// 12. Notatki obiektów z eksportu 2026-11: pełny filtr sekretów importu (N8 — wcześniej test był węższy) i bez telefonów (N1).
+//     Stare notatki sprzed importu mają znane kody (docs/IMPORT-OBIEKTY-2026-11.md) — ich pilnuje test 6.
+{
+  const fromExport = objects.filter((o) => (o.notes ?? "").includes("Źródło: eksport CMA 2026-11-02"));
+  const leaking = fromExport.filter((o) => IMPORT_SECRET_RE.test(o.notes ?? ""));
+  check(
+    `eksport 2026-11: notatki bez kodów/PIN-ów/haseł (${fromExport.length})`,
+    leaking.length === 0,
+    sample(leaking.map((o) => `${o.id} ${o.name}: ${(o.notes ?? "").match(IMPORT_SECRET_RE)?.[0]}`))
+  );
+  const phones = fromExport.filter((o) => PHONE_RE.test(o.notes ?? ""));
+  check("eksport 2026-11: notatki bez numerów telefonów", phones.length === 0, sample(phones.map((o) => `${o.id} ${o.name}: ${(o.notes ?? "").match(PHONE_RE)?.[0]}`)));
+}
+
+// 13. Logika importu 2026-11 (czyste funkcje, bez bazy) — każdy bug z docs/BUGHUNT-2026-11-B.md jako asercja.
+{
+  const eq = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+  const P = (id: number, service: string, startDate: string, endDate: string | null, startEstimated = false): PeriodLike => ({
+    id,
+    service,
+    startDate,
+    endDate,
+    startEstimated,
+    cameraCount: service === "kamery" ? 1 : null,
+  });
+
+  // W1 #1389: wieża przestawiona, prawdziwy start 2023-12-13, eksport 2026-10-02, brak końca → nic się nie zmienia.
+  {
+    const svc = [P(146, "kamery", "2023-12-13", null), P(443, "sswin", "2023-12-13", null)];
+    const plan = planServicePeriods(svc, { oldStart: "2023-12-13", oldEnd: null, newStart: "2026-10-02", newEnd: null, allowEnds: true });
+    check(
+      "W1: późniejszy start z eksportu nie przesuwa prawdziwej daty (#1389)",
+      plan.starts.length === 0 && plan.inserts.length === 0 && plan.closes.length === 0 && plan.kept.length === 2,
+      JSON.stringify(plan)
+    );
+  }
+  // W1 #1252: zakończony w rejestrze 2026-03-12, wznowiony 2026-08-06 → stary domknięty + nowy okres; drugi przebieg = nic.
+  {
+    const ctx = { oldStart: "2024-06-24", oldEnd: "2026-03-12", newStart: "2026-08-06", newEnd: null, allowEnds: true };
+    const plan = planServicePeriods([P(32, "kamery", "2024-06-24", null)], ctx);
+    check(
+      "W1: wznowiona usługa zachowuje wcześniejszy okres (#1252)",
+      eq(plan.closes, [{ serviceId: 32, service: "kamery", to: "2026-03-12" }]) &&
+        eq(plan.inserts, [{ service: "kamery", startDate: "2026-08-06", cameraCount: 1 }]) &&
+        plan.starts.length === 0,
+      JSON.stringify(plan)
+    );
+    const again = planServicePeriods([P(32, "kamery", "2024-06-24", "2026-03-12"), P(99, "kamery", "2026-08-06", null)], ctx);
+    check("W1: wznowienie idempotentne (drugi przebieg bez zmian)", again.starts.length + again.closes.length + again.inserts.length + again.kept.length === 0, JSON.stringify(again));
+  }
+  // W1 — okres zakończony przed nowym startem → nowy okres, stary nietknięty.
+  {
+    const plan = planServicePeriods([P(1, "sswin", "2020-01-01", "2024-01-01")], { oldStart: "2020-01-01", oldEnd: "2024-01-01", newStart: "2025-05-05", newEnd: null, allowEnds: true });
+    check("W1: start po zakończonym okresie = nowy okres", plan.starts.length === 0 && plan.inserts.length === 1 && plan.closes.length === 0, JSON.stringify(plan));
+  }
+  // Szacowany start nadal dostaje prawdziwą datę (także późniejszą); doprecyzowanie wstecz tylko gdy data = rejestr.
+  {
+    const est = planServicePeriods([P(1, "kamery", "2026-09-07", null, true)], { oldStart: null, oldEnd: null, newStart: "2026-10-02", newEnd: null, allowEnds: true });
+    check("szacowany start → data z eksportu", est.starts.length === 1 && est.starts[0].to === "2026-10-02" && est.starts[0].wasEstimated, JSON.stringify(est));
+    const back = planServicePeriods([P(1, "kamery", "2024-05-01", null)], { oldStart: "2024-05-01", oldEnd: null, newStart: "2024-03-01", newEnd: null, allowEnds: true });
+    check("prawdziwy start z rejestru doprecyzowany wstecz", back.starts.length === 1 && back.starts[0].to === "2024-03-01", JSON.stringify(back));
+    const manual = planServicePeriods([P(1, "kamery", "2024-05-02", null)], { oldStart: "2024-05-01", oldEnd: null, newStart: "2024-03-01", newEnd: null, allowEnds: true });
+    check("ręcznie zmieniony start nie jest nadpisywany (także wstecz)", manual.starts.length === 0 && manual.kept.length === 1, JSON.stringify(manual));
+  }
+  // S2: obiekt z ręcznym statusem „active” — allowEnds=false → zero okresów do domknięcia.
+  {
+    const svc = [P(618, "ofi", "2023-06-26", null)];
+    const blocked = planServicePeriods(svc, { oldStart: "2023-06-26", oldEnd: "2024-01-01", newStart: "2023-06-26", newEnd: "2024-01-01", allowEnds: false });
+    const allowed = planServicePeriods(svc, { oldStart: "2023-06-26", oldEnd: "2024-01-01", newStart: "2023-06-26", newEnd: "2024-01-01", allowEnds: true });
+    check("S2: okresy obiektu z ręcznym statusem nie są domykane (#1553 Direx)", blocked.ends.length === 0 && allowed.ends.length === 1, JSON.stringify({ blocked, allowed }));
+  }
+  // S1: brak startu + koniec → start ≤ koniec (szacowany); oba, ale odwrócone → start = koniec.
+  {
+    const a = newObjectPeriod(null, "2026-10-13", "2026-08-01", "2026-11-02");
+    const b = newObjectPeriod(null, "2026-10-13", null, "2026-11-02");
+    const c = newObjectPeriod("2026-11-01", "2026-10-13", null, "2026-11-02");
+    check(
+      "S1: okres nowego obiektu bez startu, z końcem — koniec nie przed startem (CMA 425455)",
+      a.start === "2026-08-01" && a.estimated && b.start === "2026-10-13" && b.end === "2026-10-13" && c.start <= (c.end ?? c.start) && c.warning !== null,
+      JSON.stringify({ a, b, c })
+    );
+  }
+  // S3: e-mail konta aplikacji (@hobus.pl@sgo, @arimax.pl@sgo) to nie centrala; prawdziwe sufiksy nadal działają.
+  {
+    const arek = servicesFor({ devices: "arkadiusz.lipski@hobus.pl@sgo", groups: "Wszystkie obiekty, MONITOROWANE Hobus", identifier1: null });
+    const eloe = servicesFor({ devices: "eloe@arimax.pl@sgo", groups: null, identifier1: null });
+    const panel = servicesFor({ devices: "0776@visonic, 12@pulson\n55@satel", groups: null, identifier1: null });
+    const cam = servicesFor({ devices: "x@dahua, y@hikvision", groups: null, identifier1: null });
+    check(
+      "S3: urządzenia rozpoznawane po sufiksie, e-mail @sgo nie daje SSWiN (CMA 366743)",
+      !arek.hasSswin && !eloe.hasSswin && panel.hasSswin && cam.hasCameras && cam.cameraCount === 2,
+      JSON.stringify({ arek, eloe, panel, cam })
+    );
+    const p = nov.find((d) => d.externalId === 366743);
+    check("S3: CMA 366743 „Arkadiusz” (konto aplikacji Hobus) ma decyzję „test”", p?.decision === "test", JSON.stringify(p));
+  }
+  // N1: telefon w polu opisowym → pole wypada.
+  check(
+    "N1: pola z numerem telefonu nie trafiają do notatki",
+    ["kierownik Marcin X, tel. 660 757 093", "dyżurka: 535615984", "tel. +48 600-061-516", "biuro (22) 123 45 67"].every((v) => sanitize(v) === null) &&
+      sanitize("GPS: 50.909699, 18.341478, wjazd od ul. Komorowskiego 12") !== null &&
+      sanitize("NIP 5213462106") !== null
+  );
+  // N2: przyszła data końca = nadal aktywny.
+  check(
+    "N2: przyszła data końca nie wygasza obiektu",
+    exportStatus({ monitoringEnd: "2027-03-31", monitoringEndUnreadable: false }, "2026-11-02") === "active" &&
+      exportStatus({ monitoringEnd: "2026-10-13", monitoringEndUnreadable: false }, "2026-11-02") === "inactive" &&
+      exportStatus({ monitoringEnd: null, monitoringEndUnreadable: false }, "2026-11-02") === "active" &&
+      exportStatus({ monitoringEnd: null, monitoringEndUnreadable: true }, "2026-11-02") === null
+  );
+  // N3: dziury w filtrze sekretów (każdy przykład z raportu łowcy) + brak fałszywych trafień na typowym opisie.
+  {
+    const secrets = [
+      "Kod na bramę 1234#",
+      "kod klatki 4321",
+      "Kod drzwi 4455",
+      "kod otwierający bramę: 99",
+      "Kłódka: 1234",
+      "furtka 5678#",
+      "Brama: 1234*",
+      "Domofon 12*3456",
+      "Pinem 1234 rozbrajamy",
+      "Alarm 4321 uzbrojenie",
+      "konto root AlfaGroup2025#",
+    ];
+    const leaked = secrets.filter((s) => sanitize(s) !== null);
+    check("N3: filtr sekretów łapie kody bram/klatek/kłódek/PIN-y", leaked.length === 0, sample(leaked));
+    const harmless = ["Wspólnota mieszkaniowa, 4 klatki, brama wjazdowa od ul. Lekkiej", "kod pocztowy 05-850 Ożarów", "Budowa DK61, maszt z kamerami", "Salon samochodowy z serwisem"];
+    const false_ = harmless.filter((s) => sanitize(s) === null);
+    check("N3: filtr sekretów nie wycina zwykłych opisów", false_.length === 0, sample(false_));
+  }
+  // N4: dwa wiersze eksportu → ten sam obiekt.
+  {
+    const d = findDuplicateTargets([
+      { externalId: 390639, objectId: 1233 },
+      { externalId: 376590, objectId: 1233 },
+      { externalId: 1, objectId: 7 },
+    ]);
+    check("N4: dwa wiersze eksportu na jeden obiekt są wykrywane", d.size === 1 && eq(d.get(1233), [390639, 376590]), JSON.stringify([...d]));
+  }
+  // N5: „dziś” w Europe/Warsaw, nie w UTC.
+  check(
+    "N5: data lokalna (00:30 czasu PL to już nowy dzień)",
+    localDate(new Date("2026-11-03T00:30:00+01:00")) === "2026-11-03" && localDate(new Date("2026-07-01T23:30:00Z")) === "2026-07-02"
+  );
+  // N6: daty w innych formatach nie giną po cichu.
+  {
+    const cases: Array<[unknown, string | null, boolean]> = [
+      ["2018-10-26", "2018-10-26", false],
+      ["2018-10-26 14:19:42", "2018-10-26", false],
+      ["02.10.2025", "2025-10-02", false],
+      [new Date(2018, 9, 26), "2018-10-26", false],
+      [43399, "2018-10-26", false],
+      ["10/26/18", null, true],
+      ["31.02.2025", null, true],
+      ["", null, false],
+      [null, null, false],
+    ];
+    const bad = cases.filter(([v, date, isBad]) => {
+      const r = parseExportDate(v);
+      return r.date !== date || r.bad !== isBad;
+    });
+    check("N6: daty ISO/DD.MM.RRRR/komórka-data/numer seryjny parsowane, nieczytelne zgłaszane", bad.length === 0, sample(bad.map(([v]) => String(v))));
+  }
+  // N7: przebieg na kopii / suchy nie nadpisuje raportu w repo.
+  {
+    const root = "/repo";
+    const repoReport = "/repo/obiekty/RAPORT-import-2026-11.md";
+    const copyDry = reportPathFor({ reportArg: null, dbPathEnv: "/tmp/x/kopia.db", apply: false, root, cwd: root });
+    const copyApply = reportPathFor({ reportArg: null, dbPathEnv: "/tmp/x/kopia.db", apply: true, root, cwd: root });
+    const prodDry = reportPathFor({ reportArg: null, dbPathEnv: undefined, apply: false, root, cwd: root });
+    const prodApply = reportPathFor({ reportArg: null, dbPathEnv: undefined, apply: true, root, cwd: root });
+    const flag = reportPathFor({ reportArg: "/tmp/r.md", dbPathEnv: "/tmp/x/kopia.db", apply: true, root, cwd: root });
+    check(
+      "N7: raport w repo tylko przy --apply na bazie domyślnej (kopia → obok kopii, --report → wskazana ścieżka)",
+      copyDry !== repoReport && copyApply !== repoReport && copyApply.startsWith("/tmp/x/") && prodDry !== repoReport && prodApply === repoReport && flag === "/tmp/r.md",
+      JSON.stringify({ copyDry, copyApply, prodDry, prodApply, flag })
+    );
+  }
 }
 
 console.log(`\nZaliczone: ${passed}, nieudane: ${failed}`);

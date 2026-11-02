@@ -14,6 +14,7 @@ Administracja → **Konserwacja** (`/admin/konserwacja`, tylko admin). Dodane 20
 | Front: wykrywanie 503 + stan | `frontend/src/lib/maintenance.ts` (owinięty `window.fetch`, instalowany w `main.tsx`) |
 | Front: strona serwisowa + baner | `frontend/src/components/MaintenanceGate.tsx` (w `App.tsx`, wewnątrz `BrowserRouter`) |
 | Front: panel | `frontend/src/pages/AdminMaintenance.tsx` |
+| Front: designer monitoringu | `frontend/public/monitoring/maintenance-gate.js` (ładowany w `<head>` `designer.html` — osobna strona bez `main.tsx`) |
 | Test | `npx tsx scripts/test-on-copy.ts scripts/test-maintenance.ts` (skrypt odmawia pracy na `data/alfa.db`) |
 
 ## Tryb maintenance
@@ -47,6 +48,12 @@ Administracja → **Konserwacja** (`/admin/konserwacja`, tylko admin). Dodane 20
 - `bypass` w statusie = to żądanie przechodzi blokadę (admin) → baner-pigułka na dole ekranu
   (link do panelu). Pigułka, nie pasek u góry — pasek rozpychałby układy liczone od `100dvh`.
 - Upload z panelu idzie przez XHR (postęp wysyłania); jego chwilowe 503 nie przełączają okna admina.
+  Po błędzie przywracania panel też przeładowuje stan (`load()` + `notifyMaintenanceChanged()`) —
+  tryb mógł zostać cofnięty albo (błąd po podmianie) zostawiony włączony.
+- **Designer monitoringu** (`/monitoring/designer.html`) to osobna strona: bramę daje
+  `maintenance-gate.js` (owinięty `fetch` + status co 15 s) — nakładka „Prace serwisowe” na cały
+  ekran blokuje edycję, po wyłączeniu trybu strona się przeładowuje. Gdy blokadę wykrył zapis
+  (nie-GET), nakładka ostrzega, że ostatnia zmiana mogła nie trafić na serwer.
 
 ### Zadania w tle
 
@@ -56,6 +63,24 @@ Administracja → **Konserwacja** (`/admin/konserwacja`, tylko admin). Dodane 20
 - Retencja czatów asystenta i sync flag usług obiektów (co 24 h) pomijają przebieg tylko w trakcie
   samej podmiany bazy.
 
+### Operacje w toku (opróżnianie przed podmianą)
+
+- Strażnik rejestruje KAŻDE przepuszczone żądanie API jako „operację w toku”
+  (`beginWork` w `src/lib/maintenance.ts`) aż do zamknięcia odpowiedzi Node (`outgoing` 'close');
+  strumienie SSE — do końca strumienia (np. asystent). Wyjątki: `/maintenance/status` i
+  `/admin/maintenance/*` (panel/restore; pobranie rejestruje samą fazę snapshotu).
+- Strumienie „na żywo” (`GET …/live`: kalendarz, technik, kadry) są tylko do odczytu i nie kończą
+  się same — nie blokują restore, tylko są przez niego **zamykane** (`closeLiveFeeds`); przeglądarka
+  łączy się ponownie i dostaje 503.
+- Tick IMAP i tick harmonogramu wysyłki rejestrują się jako praca w tle (`trackBackgroundWork` /
+  `beginWork(…, "background")`).
+- Restore po włączeniu `restoreInProgress` (nowe żądania = 503 dla wszystkich) czeka do
+  `ALFA_RESTORE_DRAIN_MS` (domyślnie 60 000 ms), aż rejestr będzie pusty. Nie zdąży → **409**
+  z listą operacji (`pending`), baza bez zmian, auto-włączony tryb cofnięty.
+- Znana luka: tura asystenta działa niezależnie od żądania HTTP (`src/lib/ai/turnRunner.ts`) —
+  jest liczona tylko dopóki klient trzyma strumień odpowiedzi. Tura porzucona przez klienta
+  (zamknięta karta) może zapisać odpowiedź po podmianie (maks. `TURN_TIMEOUT_MS` = 180 s).
+
 ## Pobranie bazy
 
 `GET /api/admin/maintenance/download` → `sqliteRaw.backup()` (online backup API, krokowo, nie blokuje
@@ -64,20 +89,40 @@ pętli zdarzeń jak `VACUUM INTO`) do `data/tmp/download-<losowe>.db` → strumi
 `activity_log` (`entity_type = "database"`). **Plik zawiera skróty haseł, sesje (tokeny w jawnej
 postaci!) i tokeny wtyczki** — traktować jak hasło.
 
+- **Najwyżej jedna kopia naraz** — druga równoległa dostaje 409 (każda to pełny plik w `data/tmp`).
+- **Ochrona przed obcą stroną** (cały `/api/admin/maintenance/*`): cookie ma `SameSite=Lax`, więc
+  nawigacja z obcej strony niesie sesję admina. Odrzucamy (403) `Sec-Fetch-Site` inne niż
+  `same-origin`/`none`; bez tego nagłówka — `Origin`/`Referer` z innym hostem niż `Host` /
+  `X-Forwarded-Host`. Klienci bez żadnego z nagłówków (curl) przechodzą.
+
 ## Przywrócenie bazy
 
 `POST /api/admin/maintenance/restore?confirm=PRZYWRÓĆ`, ciało = surowy plik
 (`application/octet-stream`, bez multipartu). Limit `ALFA_DB_UPLOAD_MAX_MB` (domyślnie 1024 MB;
 ten sam limit w `bodyLimitFor`). Kolejność:
 
-1. Zapis strumieniowy do `data/tmp/restore-<losowe>.db` (nazwa NIE pochodzi od użytkownika → brak
-   path traversal; katalog poza `frontend/dist`, tryb 0600/0700).
+0. Gdy znany `Content-Length`: sprawdzenie wolnego miejsca (`statfs`) — potrzeba ok.
+   2 × plik + rozmiar bieżącej bazy (plik roboczy, WAL podmiany, kopia „przed przywróceniem”),
+   inaczej **507**.
+1. Zapis strumieniowy (`stream.pipeline`) do `data/tmp/restore-p<PID>-<losowe>.db` (nazwa NIE
+   pochodzi od użytkownika → brak path traversal; katalog poza `frontend/dist`, tryb 0600/0700).
+   Błąd zapisu (ENOSPC/EACCES) = odrzucona obietnica → 507/500, plik usunięty — nie wyjątek
+   kładący proces. Chunked ponad limit → **413** (błąd `BodyLimitError` z `bodyLimit`).
+   Na czas wgrywania `requestTimeout` serwera Node jest **wyłączany** (domyślne 300 s ucinały
+   upload przy wolnym łączu; licznik dla równoległych uploadów, potem stara wartość wraca;
+   `headersTimeout` działa dalej). Proxy przed aplikacją (Traefik/nginx w Dokploy) musi mieć
+   własne timeouty odczytu ciała ≥ czasu uploadu — to poza repo.
 2. Walidacja (zanim cokolwiek zablokujemy): nagłówek `SQLite format 3\0`, `integrity_check`,
    tabele `__drizzle_migrations, users, sessions, objects, contractors, orders, activity_log,
    app_settings`, każda migracja w bazie znana journalowi kodu i żadna nowsza niż najnowsza w kodzie.
    Błąd → 400 z listą problemów, baza i tryb bez zmian.
 3. Gdy tryb wyłączony — **włącza go** (i zostawia włączonym po przywróceniu: admin sprawdza dane,
    potem sam wyłącza). Flaga `restoreInProgress`: 503 dla wszystkich (także admina) poza statusem.
+   Potem zamknięcie strumieni „na żywo” i oczekiwanie na operacje w toku (sekcja wyżej) — 409,
+   gdy się nie skończą.
+   **Gdy do podmiany nie dojdzie** (409, błąd migracji kopii, pełny dysk przy kopii „przed”,
+   awaria przed commitem): automatycznie włączony tryb jest **cofany** (wpis w dzienniku),
+   odpowiedź ma `maintenanceEnabled` i `swapped:false`. Ręcznie włączony tryb zostaje.
 4. Kopia robocza: `journal_mode=DELETE`, `page_size` wyrównany do żywej bazy (backup do bazy w WAL
    wymaga tego samego rozmiaru strony), `runMigrations(tempPath)` — brakujące migracje + FK check.
 5. Sesja bieżącego admina dopisywana do kopii, jeśli to samo konto (id + login, rola admin) w niej
@@ -88,11 +133,24 @@ ten sam limit w `bodyLimitFor`). Kolejność:
    stronie celu: połączenie aplikacji do commitu widzi starą zawartość, po commicie nową (SQLite sam
    przygotowuje zapytania od nowa po zmianie schematu). Bez restartu procesu i bez ponownego
    otwierania `db` (importowanego w pół aplikacji; w dev `tsx watch` po `exit` nie wstaje sam).
-   Potem `wal_checkpoint(TRUNCATE)` + `quick_check`.
+   Potem `wal_checkpoint(TRUNCATE)` + `quick_check`. Błąd PO commicie (np. `quick_check` ≠ ok)
+   NIE jest zgłaszany jako „bieżąca baza bez zmian”: odpowiedź 500 z `swapped:true`, nazwą kopii
+   „przed przywróceniem” do ręcznego cofnięcia (tym samym panelem), tryb zostaje włączony.
 8. Po podmianie: `ensureMasterAdmin()` (env `ADMIN_LOGIN/ADMIN_PASSWORD`), restart pollera poczty
    z ustawieniami nowej bazy, wpis `restored` w `activity_log` nowej bazy.
 
 ## Pułapki
+
+- **Sprzątanie `data/tmp`**: przy starcie procesu (`cleanupTmp({ startup: true })`) znika wszystko
+  poza plikami innego ŻYWEGO procesu (PID w nazwie) młodszymi niż 1 h — także częściowy upload
+  po ENOSPC, który wcześniej zapychał volume aż do upływu godziny.
+- Restore „wskrzesza” sesje i tokeny wtyczki z kopii — wylogowania i odebrane tokeny po dacie
+  kopii przestają obowiązywać (naturalna cecha przywracania).
+- Test (`scripts/test-maintenance.ts`) zeruje hasło IMAP i włączniki poczty w kopii na starcie —
+  restore restartuje poller z ustawieniami bazy.
+- `test-on-copy.ts` z `TMPDIR` w scratchpadzie bywa wywracany przez IPC tsx (`EADDRINUSE …pipe`) —
+  wtedy kopia ręcznie: `backup()` do pliku + `ALFA_DB_PATH=… npx tsx src/db/migrate.ts` +
+  `ALFA_DB_PATH=… npx tsx scripts/test-maintenance.ts`.
 
 - **Załączniki nie są w bazie** (`data/attachments`, zdjęcia notatek, manuale) — przywrócenie bazy
   ich nie cofa. Starsza baza = pliki-sieroty na dysku; nowsze pliki bez wierszy są niegroźne,

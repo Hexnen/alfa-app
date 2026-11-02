@@ -18,17 +18,37 @@
  *   • upload poprawnej STARSZEJ bazy: kopia w data/backups, dociągnięta migracja,
  *     marker widoczny przez żywe połączenie `db`, sesja admina zachowana,
  *     maintenance włączony automatycznie, wpis „restored” w activity_log.
+ *   • regresje bughuntu 2026-11-A (docs/BUGHUNT-2026-11-A.md), sekcje „BUG #n”:
+ *     #1 błąd zapisu w streamToFile nie kładzie procesu + sprzątanie data/tmp przy starcie,
+ *     #2 nieudany restore cofa auto-włączony maintenance, #3 restore czeka na żądania
+ *     w toku / tick w tle i zamyka SSE, #4 requestTimeout nie ucina wolnego uploadu
+ *     (prawdziwy serve()), #5 chunked ponad limit → 413, #6 download cross-site → 403
+ *     i jedna kopia naraz, #7 błąd po commicie podmiany ≠ „bez zmian”, #8 designer
+ *     ładuje bramę maintenance.
  */
 import { Hono } from "hono";
 import Database from "better-sqlite3";
-import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import type { AddressInfo } from "node:net";
+import { request as httpRequest } from "node:http";
+import { serve } from "@hono/node-server";
 import { join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import { eq, like } from "drizzle-orm";
 import { db, schema, DB_PATH, DATA_DIR } from "../src/db/index.js";
 import api from "../src/routes/index.js";
-import { maintenanceFilePath, resetMaintenanceForTests, setMaintenance, getMaintenance } from "../src/lib/maintenance.js";
-import { BACKUPS_DIR, TMP_DIR } from "../src/lib/db-backup.js";
+import {
+  activeWork,
+  beginWork,
+  getMaintenance,
+  isRestoreInProgress,
+  maintenanceFilePath,
+  resetMaintenanceForTests,
+  setMaintenance,
+  trackBackgroundWork,
+} from "../src/lib/maintenance.js";
+import { BACKUPS_DIR, TMP_DIR, cleanupTmp, restoreTestHooks, streamToFile } from "../src/lib/db-backup.js";
+import { crossSiteReason } from "../src/routes/admin-maintenance.js";
 
 if (resolve(DB_PATH) === resolve("./data/alfa.db")) {
   console.error("Ten test podmienia bazę — uruchom go przez scripts/test-on-copy.ts (ALFA_DB_PATH na kopię).");
@@ -65,6 +85,11 @@ db.insert(schema.sessions).values([
   { token: adminTok, userId: adminUser.id, expiresAt: exp },
   { token: userTok, userId: plainUser.id, expiresAt: exp },
 ]).run();
+
+// Kopia nie może odebrać prawdziwej poczty (restore restartuje poller z ustawieniami bazy).
+db.$client
+  .prepare("UPDATE cma_mail_settings SET password = '', import_enabled = 0, patrol_enabled = 0, send_enabled = 0")
+  .run();
 
 const asAdmin = { cookie: `alfa_session=${adminTok}` };
 const asUser = { cookie: `alfa_session=${userTok}` };
@@ -232,6 +257,343 @@ try {
     ok("po odrzuceniach baza bez zmian", db.select().from(schema.users).all().length === usersBefore);
     const left = existsSync(TMP_DIR) ? readdirSync(TMP_DIR).filter((n) => n.startsWith("restore-")) : [];
     ok("pliki pośrednie uploadu sprzątnięte", left.length === 0, left);
+  }
+
+  // ======================= REGRESJE BUGHUNT 2026-11-A =======================
+  const CONFIRM = encodeURIComponent("PRZYWRÓĆ");
+  const restorePost = (body: BodyInit, headers: Record<string, string> = {}) =>
+    req(`/admin/maintenance/restore?confirm=${CONFIRM}`, {
+      method: "POST",
+      headers: { ...asAdmin, "Content-Type": "application/octet-stream", ...headers },
+      body,
+    });
+  const objId = (db.$client.prepare("SELECT id FROM objects ORDER BY id LIMIT 1").get() as { id: number }).id;
+  /** Żądanie z ciałem strumieniowym, które domykamy ręcznie (wolny klient). */
+  function slowNote(text: string) {
+    let push!: (s: string) => void;
+    let end!: () => void;
+    const body = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        push = (x) => ctrl.enqueue(new TextEncoder().encode(x));
+        end = () => ctrl.close();
+      },
+    });
+    push(`{"text":"${text}`);
+    const pending = app.request(`/api/objects/${objId}/notes`, {
+      method: "POST",
+      headers: { ...asUser, "Content-Type": "application/json" },
+      body,
+      duplex: "half",
+    } as RequestInit);
+    return {
+      finish: async () => {
+        push('"}');
+        end();
+        return pending;
+      },
+    };
+  }
+  const noteRows = (text: string) => db.$client.prepare("SELECT id FROM object_notes WHERE text = ?").all(text) as { id: number }[];
+
+  // --- BUG #1: błąd zapisu przy uploadzie nie kładzie procesu ---
+  {
+    const big = () =>
+      new ReadableStream<Uint8Array>({
+        start(ctrl) {
+          for (let i = 0; i < 64; i++) ctrl.enqueue(new Uint8Array(256 * 1024));
+          ctrl.close();
+        },
+      });
+    let err: NodeJS.ErrnoException | null = null;
+    if (existsSync("/dev/full")) {
+      try {
+        await streamToFile(big(), "/dev/full", 1024 * 1024 * 1024);
+      } catch (e) {
+        err = e as NodeJS.ErrnoException;
+      }
+      ok("BUG #1: streamToFile na /dev/full → odrzucona obietnica ENOSPC (proces żyje)", err?.code === "ENOSPC", err?.message);
+    }
+    err = null;
+    try {
+      await streamToFile(big(), join(DATA_DIR, "nie-ma-takiego-katalogu", "x.db"), 1024 * 1024 * 1024);
+    } catch (e) {
+      err = e as NodeJS.ErrnoException;
+    }
+    ok("BUG #1: streamToFile do nieistniejącego katalogu → odrzucona obietnica ENOENT", err?.code === "ENOENT", err?.message);
+
+    // Sprzątanie przy starcie: resztki po martwym/tym samym procesie i stary format znikają,
+    // plik innego ŻYWEGO procesu zostaje.
+    const deadPid = 4_194_000 + Math.floor(Math.random() * 300);
+    const mk = (name: string) => {
+      writeFileSync(join(TMP_DIR, name), "x");
+      return name;
+    };
+    const fDead = mk(`restore-p${deadPid}-${Date.now()}-aa.db`);
+    const fDeadWal = mk(`restore-p${deadPid}-${Date.now()}-aa.db-wal`);
+    const fOwn = mk(`restore-p${process.pid}-${Date.now()}-bb.db`);
+    const fOld = mk(`download-${Date.now()}-cc.db`);
+    const fAlive = mk(`restore-p${process.ppid}-${Date.now()}-dd.db`);
+    cleanupTmp({ startup: true });
+    const after = readdirSync(TMP_DIR);
+    ok(
+      "BUG #1: cleanupTmp przy starcie kasuje świeże resztki (martwy PID, własny PID, stary format, -wal)",
+      ![fDead, fDeadWal, fOwn, fOld].some((n) => after.includes(n)),
+      after
+    );
+    ok("BUG #1: cleanupTmp zostawia plik innego żywego procesu", after.includes(fAlive), after);
+    rmSync(join(TMP_DIR, fAlive), { force: true });
+    cleanupTmp();
+  }
+
+  // --- BUG #2: nieudany restore po walidacji cofa auto-włączony maintenance ---
+  {
+    const brokenPath = join(DATA_DIR, "test-maint-broken.db");
+    writeFileSync(brokenPath, downloaded);
+    const b = new Database(brokenPath);
+    // Migracja „do dociągnięcia”, której kolumna już istnieje → runMigrations padnie na kopii.
+    const last = b.prepare("SELECT created_at FROM __drizzle_migrations ORDER BY created_at DESC LIMIT 1").get() as { created_at: number };
+    b.prepare("DELETE FROM __drizzle_migrations WHERE created_at = ?").run(last.created_at);
+    b.close();
+    ok("BUG #2: przed próbą maintenance wyłączony", getMaintenance().enabled === false);
+    const r = await restorePost(readFileSync(brokenPath));
+    ok("BUG #2: nieudana migracja na kopii → 500 „bez zmian”", r.res.status === 500 && /bez zmian/.test(String(r.json.error)), r.json);
+    ok("BUG #2: auto-włączony maintenance cofnięty", getMaintenance().enabled === false && r.json.maintenanceEnabled === false, r.json);
+    ok("BUG #2: flaga restoreInProgress zgaszona", !isRestoreInProgress());
+    const st = await req("/stats", { headers: asUser });
+    ok("BUG #2: zwykły user pracuje po nieudanym restore", st.res.status === 200, st.json);
+
+    // To samo, gdy awaria jest tuż przed commitem podmiany (np. pełny dysk przy backup()).
+    restoreTestHooks.beforeSwap = () => {
+      throw new Error("symulowana awaria przed podmianą");
+    };
+    const r2 = await restorePost(Buffer.from(downloaded));
+    restoreTestHooks.beforeSwap = undefined;
+    ok(
+      "BUG #2: awaria przed commitem podmiany → 500 „bez zmian”, maintenance wyłączony",
+      r2.res.status === 500 && /bez zmian/.test(String(r2.json.error)) && r2.json.swapped === false && !getMaintenance().enabled,
+      r2.json
+    );
+
+    // Tryb włączony RĘCZNIE przed próbą — nieudany restore go nie wyłącza.
+    setMaintenance({ enabled: true, by: "test" });
+    const r3 = await restorePost(readFileSync(brokenPath));
+    ok("BUG #2: ręcznie włączony tryb zostaje po nieudanym restore", r3.res.status === 500 && getMaintenance().enabled, r3.json);
+    setMaintenance({ enabled: false, by: "test" });
+  }
+
+  // --- BUG #3: restore czeka na żądania w toku i pracę w tle ---
+  {
+    process.env.ALFA_RESTORE_DRAIN_MS = "400";
+    // (a) żądanie w toku nie kończy się w limicie → 409, baza i tryb bez zmian
+    const t1 = `${PREFIX}-NOTATKA-A-${Date.now()}`;
+    const slow = slowNote(t1);
+    await new Promise((r) => setTimeout(r, 30));
+    ok("BUG #3: żądanie w toku zarejestrowane", activeWork().some((w) => /\/objects\/\d+\/notes/.test(w.label)), activeWork());
+    const r = await restorePost(Buffer.from(downloaded));
+    ok("BUG #3: restore przy żądaniu w toku → 409", r.res.status === 409 && Array.isArray(r.json.pending), r.json);
+    ok("BUG #3: po 409 maintenance cofnięty i brak restoreInProgress", !getMaintenance().enabled && !isRestoreInProgress());
+    const sr = await slow.finish();
+    ok("BUG #3: żądanie usera kończy się normalnie (201) w niezmienionej bazie", sr.status === 201 && noteRows(t1).length === 1, sr.status);
+
+    // (b) praca w tle (tick IMAP) blokuje podmianę do swojego końca
+    const tickDone = beginWork("tick poczty IMAP (test)", "background");
+    const rb = await restorePost(Buffer.from(downloaded));
+    tickDone();
+    ok(
+      "BUG #3: restore w trakcie ticku w tle → 409 z nazwą operacji",
+      rb.res.status === 409 && JSON.stringify(rb.json.pending).includes("tick poczty"),
+      rb.json
+    );
+    let inside = 0;
+    await trackBackgroundWork("x", async () => {
+      inside = activeWork().filter((w) => w.kind === "background").length;
+    });
+    ok("BUG #3: trackBackgroundWork rejestruje i zwalnia", inside === 1 && activeWork().length === 0, activeWork());
+
+    // (c) żądanie kończy się W TRAKCIE oczekiwania → restore przechodzi, zapis NIE trafia
+    //     do przywróconej bazy (był przed podmianą — jest w kopii „przed przywróceniem”),
+    //     a strumień SSE „na żywo” zostaje zamknięty.
+    process.env.ALFA_RESTORE_DRAIN_MS = "10000";
+    const live = await app.request("/api/calendar/live", { headers: asAdmin });
+    const liveReader = live.body!.getReader();
+    const first = await liveReader.read();
+    ok("BUG #3: SSE /calendar/live otwarty (ramka ready)", live.status === 200 && !first.done, live.status);
+    ok("BUG #3: SSE „na żywo” nie jest liczony jako operacja w toku", activeWork().length === 0, activeWork());
+    const t2 = `${PREFIX}-NOTATKA-C-${Date.now()}`;
+    const slow2 = slowNote(t2);
+    await new Promise((r) => setTimeout(r, 30));
+    const restoreP = restorePost(Buffer.from(downloaded));
+    await new Promise((r) => setTimeout(r, 150));
+    const userDuring = await req("/stats", { headers: asUser });
+    ok("BUG #3: w trakcie oczekiwania nowe żądania dostają 503", userDuring.res.status === 503, userDuring.json);
+    const sr2 = await slow2.finish();
+    const rc = await restoreP;
+    ok("BUG #3: restore po opróżnieniu → 200", rc.res.status === 200, rc.json);
+    ok("BUG #3: żądanie z okna oczekiwania zakończone przed podmianą (201)", sr2.status === 201, sr2.status);
+    ok("BUG #3: zapis z okna oczekiwania NIE trafił do przywróconej bazy", noteRows(t2).length === 0, noteRows(t2));
+    const bk = new Database(join(BACKUPS_DIR, String((rc.json.data as { backupFile: string }).backupFile)), { readonly: true });
+    ok(
+      "BUG #3: zapis jest w kopii „przed przywróceniem”",
+      !!bk.prepare("SELECT 1 FROM object_notes WHERE text = ?").get(t2)
+    );
+    bk.close();
+    const endOfFeed = await Promise.race([
+      liveReader.read().then((x) => x.done),
+      new Promise<boolean>((r) => setTimeout(() => r(false), 2000)),
+    ]);
+    ok("BUG #3: strumień SSE „na żywo” zamknięty przy restore", endOfFeed === true);
+    delete process.env.ALFA_RESTORE_DRAIN_MS;
+    setMaintenance({ enabled: false, by: "test" });
+  }
+
+  // --- BUG #4: requestTimeout serwera nie ucina wolnego uploadu (prawdziwy serve()) ---
+  {
+    const server = serve({
+      fetch: app.fetch,
+      port: 0,
+      hostname: "127.0.0.1",
+      serverOptions: { requestTimeout: 1500, headersTimeout: 1000, connectionsCheckingInterval: 200 },
+    }) as unknown as import("node:http").Server;
+    await new Promise<void>((r) => (server.listening ? r() : server.once("listening", () => r())));
+    const port = (server.address() as AddressInfo).port;
+    const slowUpload = () =>
+      new Promise<{ status: number; body: string; ms: number }>((resolve, reject) => {
+        const t0 = Date.now();
+        const rq = httpRequest(
+          {
+            host: "127.0.0.1",
+            port,
+            method: "POST",
+            path: `/api/admin/maintenance/restore?confirm=${CONFIRM}`,
+            headers: { ...asAdmin, "Content-Type": "application/octet-stream", "Transfer-Encoding": "chunked" },
+          },
+          (res) => {
+            let b = "";
+            res.on("data", (d) => (b += d));
+            res.on("end", () => resolve({ status: res.statusCode ?? 0, body: b, ms: Date.now() - t0 }));
+          }
+        );
+        rq.on("error", reject);
+        let i = 0;
+        const iv = setInterval(() => {
+          rq.write("to nie jest baza ".repeat(10));
+          if (++i === 15) {
+            clearInterval(iv);
+            rq.end();
+          }
+        }, 200);
+      });
+    const up = await slowUpload();
+    ok(
+      "BUG #4: upload dłuższy niż requestTimeout serwera dochodzi do walidacji (400, nie 408)",
+      up.status === 400 && /nagłówek/.test(up.body) && up.ms > 1500,
+      up
+    );
+    ok("BUG #4: requestTimeout serwera przywrócony po uploadzie", server.requestTimeout === 1500, server.requestTimeout);
+    // Rejestr żądań w toku na prawdziwym serwerze zwalnia się po zamknięciu odpowiedzi.
+    await new Promise<void>((resolve) => {
+      httpRequest({ host: "127.0.0.1", port, path: "/api/stats", headers: asUser }, (res) => {
+        res.resume();
+        res.on("end", () => resolve());
+      }).end();
+    });
+    await new Promise((r) => setTimeout(r, 50));
+    ok("BUG #3: serve() — żądanie zwolnione z rejestru po wysłaniu odpowiedzi", activeWork().length === 0, activeWork());
+    server.closeAllConnections?.();
+    await new Promise<void>((r) => server.close(() => r()));
+  }
+
+  // --- BUG #5: chunked ponad limit → 413 ---
+  {
+    process.env.ALFA_DB_UPLOAD_MAX_MB = "1";
+    const body = new ReadableStream<Uint8Array>({
+      start(ctrl) {
+        for (let i = 0; i < 12; i++) ctrl.enqueue(new Uint8Array(256 * 1024));
+        ctrl.close();
+      },
+    });
+    const r = await app.request(`/api/admin/maintenance/restore?confirm=${CONFIRM}`, {
+      method: "POST",
+      headers: { ...asAdmin, "Content-Type": "application/octet-stream" },
+      body,
+      duplex: "half",
+    } as RequestInit);
+    const j = (await r.json().catch(() => ({}))) as Record<string, unknown>;
+    delete process.env.ALFA_DB_UPLOAD_MAX_MB;
+    ok("BUG #5: chunked ponad limit → 413 z limitem", r.status === 413 && /limit 1 MB/.test(String(j.error)), { status: r.status, j });
+    const left = readdirSync(TMP_DIR).filter((n) => n.startsWith("restore-"));
+    ok("BUG #5: brak resztek uploadu w data/tmp", left.length === 0, left);
+  }
+
+  // --- BUG #6: download z obcej strony i równoległe kopie ---
+  {
+    const logCount = () => db.select().from(schema.activityLog).where(eq(schema.activityLog.entityType, "database")).all().length;
+    const before = logCount();
+    const cross = await req("/admin/maintenance/download", {
+      headers: { ...asAdmin, "Sec-Fetch-Site": "cross-site", Referer: "https://evil.example/" },
+    });
+    ok("BUG #6: download z Sec-Fetch-Site: cross-site → 403", cross.res.status === 403, cross.json);
+    const sameSite = await req("/admin/maintenance/download", { headers: { ...asAdmin, "Sec-Fetch-Site": "same-site" } });
+    ok("BUG #6: download z Sec-Fetch-Site: same-site → 403", sameSite.res.status === 403, sameSite.json);
+    const ref = await req("/admin/maintenance/download", {
+      headers: { ...asAdmin, Host: "alfa.example", Referer: "https://evil.example/x" },
+    });
+    ok("BUG #6: download z obcym Referer (bez Sec-Fetch-Site) → 403", ref.res.status === 403, ref.json);
+    const restoreCross = await restorePost(Buffer.from("x"), { "Sec-Fetch-Site": "cross-site" });
+    ok("BUG #6: restore z obcej strony → 403", restoreCross.res.status === 403, restoreCross.json);
+    ok("BUG #6: odrzucone pobrania bez kopii na dysku i bez wpisów w dzienniku", logCount() === before && readdirSync(TMP_DIR).filter((n) => n.startsWith("download-")).length === 0);
+    ok(
+      "BUG #6: crossSiteReason przepuszcza same-origin / none / własny Origin",
+      crossSiteReason(new Headers({ "sec-fetch-site": "same-origin" })) === null &&
+        crossSiteReason(new Headers({ "sec-fetch-site": "none" })) === null &&
+        crossSiteReason(new Headers({ host: "alfa.example", origin: "https://alfa.example" })) === null &&
+        crossSiteReason(new Headers({})) === null
+    );
+
+    // Najwyżej jedna kopia naraz.
+    const first = await app.request("/api/admin/maintenance/download", { headers: { ...asAdmin, "Sec-Fetch-Site": "same-origin" } });
+    const second = await req("/admin/maintenance/download", { headers: asAdmin });
+    ok("BUG #6: druga równoległa kopia → 409", first.status === 200 && second.res.status === 409, second.json);
+    await first.arrayBuffer();
+    await new Promise((r) => setTimeout(r, 100));
+    const third = await req("/admin/maintenance/download", { headers: asAdmin });
+    ok("BUG #6: po zakończeniu pobrania kolejna kopia → 200", third.res.status === 200, third.json);
+    await new Promise((r) => setTimeout(r, 100));
+  }
+
+  // --- BUG #7: błąd PO commicie podmiany nie jest „bieżąca baza bez zmian” ---
+  {
+    restoreTestHooks.afterSwap = () => {
+      throw new Error("symulowane uszkodzenie po podmianie");
+    };
+    db.insert(schema.appSettings).values({ key: `${PREFIX}.przed-7`, value: "1" }).run();
+    const r = await restorePost(Buffer.from(downloaded));
+    restoreTestHooks.afterSwap = undefined;
+    ok(
+      "BUG #7: błąd po podmianie → 500 „ZOSTAŁA podmieniona”, z plikiem kopii",
+      r.res.status === 500 && r.json.swapped === true && /ZOSTAŁA podmieniona/.test(String(r.json.error)) && !/bez zmian/.test(String(r.json.error)) && typeof r.json.backupFile === "string",
+      r.json
+    );
+    ok("BUG #7: baza faktycznie podmieniona (ślad sprzed restore zniknął)", !db.select().from(schema.appSettings).where(eq(schema.appSettings.key, `${PREFIX}.przed-7`)).get());
+    ok("BUG #7: maintenance zostaje włączony po podmianie", getMaintenance().enabled && r.json.maintenanceEnabled === true, r.json);
+    ok("BUG #7: restoreInProgress zgaszony", !isRestoreInProgress());
+    setMaintenance({ enabled: false, by: "test" });
+  }
+
+  // --- BUG #8: designer ładuje bramę maintenance ---
+  {
+    const html = readFileSync("frontend/public/monitoring/designer.html", "utf8");
+    const gate = readFileSync("frontend/public/monitoring/maintenance-gate.js", "utf8");
+    const gateIdx = html.indexOf('<script src="maintenance-gate.js"></script>');
+    const firstInline = html.indexOf("<script>");
+    ok("BUG #8: designer.html ładuje maintenance-gate.js przed własnymi skryptami", gateIdx > 0 && gateIdx < firstInline);
+    let parses = true;
+    try {
+      new Function(gate);
+    } catch {
+      parses = false;
+    }
+    ok("BUG #8: maintenance-gate.js reaguje na 503 + X-Alfa-Maintenance i status", parses && gate.includes("X-Alfa-Maintenance") && gate.includes("/api/maintenance/status"));
   }
 
   // --- upload: poprawna, starsza baza ---

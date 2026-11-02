@@ -1,5 +1,5 @@
 import { ImapFlow } from "imapflow";
-import { isMaintenanceActive } from "../lib/maintenance.js";
+import { beginWork, isMaintenanceActive, trackBackgroundWork } from "../lib/maintenance.js";
 import { simpleParser } from "mailparser";
 import nodemailer from "nodemailer";
 import Database from "better-sqlite3";
@@ -1841,7 +1841,10 @@ async function runPollTick(): Promise<void> {
   try {
     // Funnel through the shared single-flight guard so a poll tick and a
     // manual /check-now cannot run overlapping IMAP scans.
-    const summary = await checkMailboxShared();
+    // trackBackgroundWork: przywracanie bazy czeka na koniec ticku, zanim podmieni
+    // bazę — inaczej import kończący się po podmianie zapisałby do nowej bazy id ze
+    // starej (bughunt 2026-11-A #3, docs/MAINTENANCE-I-BACKUP.md).
+    const summary = await trackBackgroundWork("tick poczty IMAP", () => checkMailboxShared());
     console.log(
       `[cma-mail] Sprawdzono skrzynkę: sprawdzone=${summary.checked}, dopasowane=${summary.matched}, zaimportowane=${summary.imported}, pominięte=${summary.skipped}, błędy=${summary.errors}`
     );
@@ -1872,6 +1875,8 @@ async function runSchedulerTick(): Promise<void> {
   // warunki slotu sprawdzane są przy każdym ticku, więc po wyłączeniu trybu harmonogram rusza dalej.
   if (isMaintenanceActive()) return;
   state.schedulerRunning = true;
+  // Jak tick IMAP: przywracanie bazy poczeka na koniec wysyłki planowej.
+  const workDone = beginWork("harmonogram wysyłki raportów", "background");
   try {
     const settings = await getSettings();
     if (!settings.sendEnabled || settings.sendMode !== "scheduled") return;
@@ -1932,6 +1937,7 @@ async function runSchedulerTick(): Promise<void> {
       error instanceof Error ? error.message : error
     );
   } finally {
+    workDone();
     state.schedulerRunning = false;
   }
 }

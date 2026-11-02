@@ -117,5 +117,92 @@ export function setRestoreInProgress(v: boolean): void {
   restoreInProgress = v;
 }
 
+// ---------------------------------------------------------------------------
+// Operacje w toku (bughunt 2026-11-A #3)
+// ---------------------------------------------------------------------------
+//
+// Strażnik sprawdza blokadę tylko NA WEJŚCIU żądania. Żądanie przepuszczone tuż
+// przed włączeniem trybu (wolny upload zdjęć notatki, tick IMAP z załącznikami)
+// skończyłoby się PO podmianie bazy i zapisało do przywróconej kopii id wzięte ze
+// starej. Dlatego każde żądanie API (src/middleware/maintenance.ts) i każdy tick
+// pracy w tle rejestruje się tutaj, a restore — po włączeniu `restoreInProgress`
+// (nowe żądania dostają już 503) — czeka, aż licznik spadnie do zera.
+//
+// Wyjątek: strumienie „na żywo” (SSE /calendar/live, /technik/live, /hr/live) są
+// tylko do odczytu i nigdy same się nie kończą — rejestrują funkcję zamknięcia,
+// restore je zamyka (przeglądarka połączy się ponownie i dostanie 503).
+
+interface WorkEntry {
+  label: string;
+  kind: "request" | "background";
+  startedAt: number;
+}
+
+let workSeq = 0;
+const work = new Map<number, WorkEntry>();
+const liveFeeds = new Map<number, () => void>();
+
+/** Rejestruje operację w toku; zwraca funkcję zwolnienia (idempotentną). */
+export function beginWork(label: string, kind: WorkEntry["kind"] = "request"): () => void {
+  const id = ++workSeq;
+  work.set(id, { label, kind, startedAt: Date.now() });
+  return () => {
+    work.delete(id);
+  };
+}
+
+/** Owija pracę w tle (tick pollera itp.) — restore poczeka na jej koniec. */
+export async function trackBackgroundWork<T>(label: string, fn: () => Promise<T>): Promise<T> {
+  const done = beginWork(label, "background");
+  try {
+    return await fn();
+  } finally {
+    done();
+  }
+}
+
+/** Strumień „na żywo” do zamknięcia przy restore; zwraca wyrejestrowanie. */
+export function registerLiveFeed(close: () => void): () => void {
+  const id = ++workSeq;
+  liveFeeds.set(id, close);
+  return () => {
+    liveFeeds.delete(id);
+  };
+}
+
+/** Zamyka wszystkie otwarte strumienie „na żywo”; zwraca ich liczbę. */
+export function closeLiveFeeds(): number {
+  const all = [...liveFeeds.values()];
+  liveFeeds.clear();
+  for (const close of all) {
+    try {
+      close();
+    } catch {
+      /* strumień już zamknięty */
+    }
+  }
+  return all.length;
+}
+
+export function activeWork(): { label: string; kind: WorkEntry["kind"]; ms: number }[] {
+  const now = Date.now();
+  return [...work.values()].map((w) => ({ label: w.label, kind: w.kind, ms: now - w.startedAt }));
+}
+
+/** Ile restore czeka na koniec operacji w toku (env ALFA_RESTORE_DRAIN_MS, domyślnie 60 s). */
+export function restoreDrainTimeoutMs(): number {
+  const n = Number(process.env.ALFA_RESTORE_DRAIN_MS);
+  return Number.isFinite(n) && n >= 0 ? n : 60_000;
+}
+
+/** Czeka, aż nie będzie operacji w toku (albo upłynie limit). */
+export async function waitForIdle(timeoutMs: number): Promise<{ ok: boolean; pending: string[] }> {
+  const deadline = Date.now() + timeoutMs;
+  while (work.size > 0 && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  return { ok: work.size === 0, pending: [...work.values()].map((w) => w.label) };
+}
+
 export const DEFAULT_MAINTENANCE_MESSAGE =
   "Trwają prace serwisowe. Aplikacja wróci za chwilę — strona odświeży się sama.";
