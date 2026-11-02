@@ -22,6 +22,7 @@ import {
   LogOut,
   Shield,
   Sparkles,
+  DatabaseBackup,
   PanelLeftClose,
   PanelLeftOpen,
   type LucideIcon,
@@ -378,6 +379,12 @@ const adminSection: NavItem = {
       href: "/admin/asystent",
       icon: Sparkles,
       desc: "Dostawca modelu, zachowanie, reguły planowania, dostęp i zużycie",
+    },
+    {
+      name: "Konserwacja",
+      href: "/admin/konserwacja",
+      icon: DatabaseBackup,
+      desc: "Tryb prac serwisowych, pobranie i przywrócenie bazy",
     },
   ],
 };

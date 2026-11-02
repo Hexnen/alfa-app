@@ -13,7 +13,7 @@ import { dirname } from "path";
  * Przerwany proces zostawiał firmie zerowy koszt centrum monitorowania i koszty
  * osobowe bez składek — po cichu, bez żadnego sygnału.
  */
-const DB_PATH = process.env.ALFA_DB_PATH ?? "./data/alfa.db";
+export const DB_PATH = process.env.ALFA_DB_PATH ?? "./data/alfa.db";
 
 /** Katalog danych (obok bazy) — tu lądują też pliki załączników (data/attachments). */
 export const DATA_DIR = dirname(DB_PATH);
@@ -33,5 +33,12 @@ sqlite.pragma("synchronous = NORMAL");
 sqlite.pragma("foreign_keys = ON");
 
 export const db = drizzle(sqlite, { schema });
+
+/**
+ * Surowe połączenie better-sqlite3 — WYŁĄCZNIE dla operacji, których drizzle nie
+ * wystawia: kopia online (`backup()`) i checkpoint WAL w panelu konserwacji
+ * (src/lib/db-backup.ts). Zwykłe zapytania idą przez `db`.
+ */
+export const sqliteRaw: Database.Database = sqlite;
 
 export { schema };

@@ -322,6 +322,7 @@ The backend supports these environment variables:
 - `PORT` - Server port (default: 4001)
 - `HOST` - Server host (default: 0.0.0.0)
 - `OPENROUTER_API_KEY`, `OPENROUTER_KEY_FILE`, `OPENROUTER_MODEL` - Asystent AI (patrz sekcja "Asystent AI (kalendarz)")
+- `ALFA_DB_UPLOAD_MAX_MB` - limit wgrywanej bazy przy przywracaniu z panelu (domyślnie 1024)
 
 No `.env` file is currently used; defaults are in code.
 
@@ -343,9 +344,19 @@ Chatbot dla adminów (`user.role === "admin"`) na stronie Kalendarza: proponuje 
 - Endpointy admina (`src/routes/admin-assistant.ts`, `requireAdmin`, `{ success, data }`): `GET/PUT /api/admin/assistant/settings` (`{ values, sources, defaults, apiKey: { set, source, masked }, isOpenRouter, env, meta }`; PUT: pole pominięte = bez zmian, `null` = usuń z DB, `apiKey: ""` = bez zmian; błędy 400 z listą po `; `), `GET /models?refresh=1` (OpenRouter: filtr `supported_parameters ∋ tools`, ceny USD/1M; inne API: `data[].id`; cache 1 h / negatywny 60 s), `POST /test` (`generateText` bez narzędzi, zawsze HTTP 200, wynik w `data.ok`), `GET /prompt-preview`, `GET /usage?days=7|30|90` (koszt z cen z cache modeli, `costCoverage`), `GET /turns` (paginacja), `DELETE /chats` (wszystkie czaty; usage zostaje z `chat_id = NULL`).
 - Każda zmiana trafia do `activity_log` (`entityType: "app_settings"`, `entityId: 0`, `field` = klucz DB, summary PL). **Bezpieczeństwo klucza:** klucz w DB jest przechowywany jawnie w SQLite (`data/alfa.db` na volume — chroń backupy), NIGDY nie wraca do frontu poza maską (`sk-or-…abcd`) i NIGDY nie trafia do `activity_log` (old/new = NULL). Błędy generacji klasyfikuje wspólny `src/lib/ai/errors.ts` (`classifyError/describeError`).
 
+## Tryb maintenance i kopia bazy (`/admin/konserwacja`)
+
+Szczegóły i pułapki: `docs/MAINTENANCE-I-BACKUP.md`.
+
+- Stan trybu w **pliku `data/maintenance.json`** (nie w bazie — przeżywa przywrócenie bazy i restart). Awaryjne wyłączenie: usuń plik.
+- `maintenanceGuard` (`src/middleware/maintenance.ts`) stoi na samej górze `src/routes/index.ts` — **nowe trasy montuj POD nim**; zwraca 503 `code: "MAINTENANCE"` + `X-Alfa-Maintenance: 1` wszystkim poza adminem, `/auth/*`, `/admin/*` i `GET /api/maintenance/status` (publiczny, `bypass` = admin).
+- Front: owinięty `window.fetch` (`frontend/src/lib/maintenance.ts`) + `MaintenanceGate` w `App.tsx` → strona „Prace serwisowe”, baner dla admina.
+- `GET /api/admin/maintenance/download` = online `backup()` (WAL-safe) → `alfa-YYYY-MM-DD-HHmm.db`. `POST /api/admin/maintenance/restore?confirm=PRZYWRÓĆ` (surowy plik, limit `ALFA_DB_UPLOAD_MAX_MB`, domyślnie 1024): walidacja → migracje na kopii → kopia do `data/backups/alfa-…-przed-przywroceniem.db` → podmiana `backup()`-em do żywego pliku (bez restartu procesu).
+- Poller IMAP i harmonogram wysyłki pomijają ticki przy włączonym trybie. Test: `npx tsx scripts/test-on-copy.ts scripts/test-maintenance.ts`.
+
 ## Deployment Notes
 
-1. **Database**: SQLite file at `./data/alfa.db` should be backed up regularly
+1. **Database**: SQLite file at `./data/alfa.db` should be backed up regularly (ręcznie: Administracja → Konserwacja → „Pobierz bazę”)
 2. **Frontend**: Build produces static files in `frontend/dist/` (already included in repo)
 3. **Backend**: Node.js process with `npm start`
 4. **Process Management**: Use the `alfa` script or configure as systemd services

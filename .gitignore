@@ -59,5 +59,9 @@ data/attachments/
 data/backups/
 obiekty/
 
+# Tryb maintenance (stan) i pliki pośrednie pobierania/przywracania bazy (docs/MAINTENANCE-I-BACKUP.md)
+data/maintenance.json
+data/tmp/
+
 # Logi wdrożeń Dokploy
 depl.txt

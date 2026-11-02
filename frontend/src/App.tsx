@@ -1,4 +1,5 @@
 import { Suspense, lazy } from "react";
+import { MaintenanceGate } from "./components/MaintenanceGate";
 import {
   BrowserRouter,
   Routes,
@@ -167,6 +168,9 @@ const AdminCompany = lazy(() =>
 const AdminMail = lazy(() =>
   import("./pages/AdminMail").then((m) => ({ default: m.AdminMail })),
 );
+const AdminMaintenance = lazy(() =>
+  import("./pages/AdminMaintenance").then((m) => ({ default: m.AdminMaintenance })),
+);
 const AdminTechnik = lazy(() =>
   import("./pages/AdminTechnik").then((m) => ({ default: m.AdminTechnik })),
 );
@@ -195,6 +199,9 @@ function PageFallback() {
 function App() {
   return (
     <BrowserRouter>
+      {/* Tryb konserwacji: strona „Prace serwisowe” po 503 z API (każda trasa, także
+          publiczne i panel technika) + baner dla admina. W routerze, bo baner linkuje. */}
+      <MaintenanceGate>
       <Suspense fallback={<FullPageFallback />}>
         <Routes>
           {/* Public, unauthenticated intake form (external Alfa branding) */}
@@ -211,6 +218,7 @@ function App() {
           <Route path="/*" element={<AuthedApp />} />
         </Routes>
       </Suspense>
+      </MaintenanceGate>
     </BrowserRouter>
   );
 }
@@ -331,6 +339,7 @@ function AuthedApp() {
           <Route path="/admin/firma" element={<AdminCompany />} />
           <Route path="/admin/poczta" element={<AdminMail />} />
           <Route path="/admin/technik" element={<AdminTechnik />} />
+          <Route path="/admin/konserwacja" element={<AdminMaintenance />} />
         </Routes>
       </Suspense>
     </Layout>

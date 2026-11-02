@@ -3,6 +3,7 @@
  * `retentionDays` (0 = bez limitu). Wiadomości kaskadują; assistant_usage zostaje
  * (chat_id → NULL). Uruchamiane przy starcie backendu i co 24 h (src/index.ts).
  */
+import { isRestoreInProgress } from "../maintenance.js";
 import { lt } from "drizzle-orm";
 import { db, schema } from "../../db/index.js";
 import { resolveField } from "./assistantConfig.js";
@@ -26,6 +27,8 @@ let timer: NodeJS.Timeout | null = null;
 /** Prune przy starcie + co 24 h. Nigdy nie rzuca (błąd tylko w logu). */
 export function startRetentionScheduler(): void {
   const run = () => {
+    // W trakcie podmiany bazy (panel admina) baza ma blokadę zapisu — następny przebieg za 24 h.
+    if (isRestoreInProgress()) return;
     try {
       pruneOldChats();
     } catch (e) {

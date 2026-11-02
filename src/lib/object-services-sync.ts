@@ -12,6 +12,7 @@
  * (`syncAllObjectServiceFlags`, decyzja D3) — obiekty wstawiane wprost przez
  * skrypty i seedy zostają nietknięte.
  */
+import { isRestoreInProgress } from "./maintenance.js";
 import { syncAllObjectServiceFlags } from "./object-services.js";
 
 export const SERVICES_SYNC_INTERVAL_MS = 24 * 60 * 60 * 1000;
@@ -21,6 +22,8 @@ let timer: NodeJS.Timeout | null = null;
 /** Sync przy starcie + co 24 h. Nigdy nie rzuca (błąd tylko w logu). */
 export function startObjectServicesSync(): void {
   const run = () => {
+    // W trakcie podmiany bazy (panel admina) baza ma blokadę zapisu — następny przebieg za 24 h.
+    if (isRestoreInProgress()) return;
     try {
       const changed = syncAllObjectServiceFlags();
       if (changed > 0) {

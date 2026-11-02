@@ -13,13 +13,13 @@ const DB_PATH = process.env.ALFA_DB_PATH ?? "./data/alfa.db";
  * Uses its own short-lived connection so it can run before the app's
  * shared db connection is used.
  */
-export function runMigrations() {
-  const dir = dirname(DB_PATH);
+export function runMigrations(dbPath: string = DB_PATH) {
+  const dir = dirname(dbPath);
   if (!existsSync(dir)) {
     mkdirSync(dir, { recursive: true });
   }
 
-  const sqlite = new Database(DB_PATH);
+  const sqlite = new Database(dbPath);
 
   // Egzekwowanie kluczy obcych WYŁĄCZONE na czas migracji — to zalecany przepis
   // SQLite przy zmianach schematu. Zmiana klauzuli ON DELETE wymaga przebudowy

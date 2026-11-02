@@ -36,6 +36,10 @@ import adminCalendarRoutes from "./admin-calendar.js";
 import adminCompanyRoutes from "./admin-company.js";
 import adminMailRoutes from "./admin-mail.js";
 import adminTechnikRoutes from "./admin-technik.js";
+import adminMaintenanceRoutes from "./admin-maintenance.js";
+import { maintenanceGuard, requestIsAdmin } from "../middleware/maintenance.js";
+import { getMaintenance, isRestoreInProgress, DEFAULT_MAINTENANCE_MESSAGE } from "../lib/maintenance.js";
+import { maxUploadBytes } from "../lib/db-backup.js";
 import assistantRoutes from "./assistant.js";
 import calendarRoutes, { calendarPublicRoutes } from "./calendar.js";
 import activityRoutes from "./activity.js";
@@ -133,6 +137,9 @@ function bodyLimitFor(path: string, method: string): number {
   if (path === "/plugin/import" && method === "POST") {
     return BODY_LIMIT_SHOP_IMPORT;
   }
+  // Przywracanie bazy z panelu admina — surowy plik SQLite, zapisywany strumieniowo
+  // (src/routes/admin-maintenance.ts pilnuje tego samego limitu przy zapisie).
+  if (path === "/admin/maintenance/restore" && method === "POST") return maxUploadBytes();
   return BODY_LIMIT_DEFAULT;
 }
 
@@ -147,6 +154,33 @@ api.use("*", async (c, next) => {
         413
       ),
   })(c, next);
+});
+
+// --- TRYB KONSERWACJI (docs/MAINTENANCE-I-BACKUP.md) ---
+// Strażnik MUSI stać przed WSZYSTKIMI trasami (także publicznymi: /public, /share,
+// /plugin, feed ICS, oferty) — Hono nie obejmuje middlewarem tras zarejestrowanych
+// wcześniej. Przepuszcza /auth/*, /admin/*, status i zalogowanego admina.
+api.use("*", maintenanceGuard);
+
+// Publiczny, lekki status (bez bazy poza odczytem sesji przy cookie): front pyta
+// o niego na starcie i co kilkanaście sekund na stronie „Prace serwisowe”.
+// `bypass` = to żądanie przechodzi przez blokadę (admin) — wtedy front zamiast
+// strony serwisowej pokazuje baner.
+api.get("/maintenance/status", (c) => {
+  const state = getMaintenance();
+  const restoring = isRestoreInProgress();
+  const enabled = state.enabled || restoring;
+  c.header("Cache-Control", "no-store");
+  return c.json({
+    success: true,
+    data: {
+      enabled,
+      restoring,
+      message: enabled ? state.message || DEFAULT_MAINTENANCE_MESSAGE : "",
+      since: state.since,
+      bypass: enabled && !restoring ? requestIsAdmin(c) : false,
+    },
+  });
 });
 
 // --- AUTH (rejestracja / logowanie / sesja) — publiczne ---
@@ -196,6 +230,7 @@ api.route("/admin/calendar", adminCalendarRoutes);
 api.route("/admin/company", adminCompanyRoutes);
 api.route("/admin/mail", adminMailRoutes);
 api.route("/admin/technik", adminTechnikRoutes);
+api.route("/admin/maintenance", adminMaintenanceRoutes);
 api.route("/admin", adminRoutes);
 
 // --- ASYSTENT AI (kalendarz) — dostęp wg ustawienia assistant.access (admin lub edytorzy kalendarza);

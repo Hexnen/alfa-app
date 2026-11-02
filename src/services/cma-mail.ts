@@ -1,4 +1,5 @@
 import { ImapFlow } from "imapflow";
+import { isMaintenanceActive } from "../lib/maintenance.js";
 import { simpleParser } from "mailparser";
 import nodemailer from "nodemailer";
 import Database from "better-sqlite3";
@@ -1829,6 +1830,13 @@ function getPollerState(): MailPollerState {
 async function runPollTick(): Promise<void> {
   const state = getPollerState();
   if (state.running) return;
+  // Tryb konserwacji (docs/MAINTENANCE-I-BACKUP.md): nie importujemy do bazy, którą
+  // admin może za chwilę podmienić. Maile zostają na serwerze IMAP — pierwszy tick
+  // po wyłączeniu trybu je odbierze, więc nic nie ginie.
+  if (isMaintenanceActive()) {
+    console.log("[cma-mail] Tryb prac serwisowych — pomijam sprawdzenie skrzynki.");
+    return;
+  }
   state.running = true;
   try {
     // Funnel through the shared single-flight guard so a poll tick and a
@@ -1860,6 +1868,9 @@ const SCHEDULER_TICK_MS = 45_000;
 async function runSchedulerTick(): Promise<void> {
   const state = getPollerState();
   if (state.schedulerRunning) return;
+  // Bez wysyłki raportów w trakcie prac serwisowych (dane mogą być w trakcie podmiany);
+  // warunki slotu sprawdzane są przy każdym ticku, więc po wyłączeniu trybu harmonogram rusza dalej.
+  if (isMaintenanceActive()) return;
   state.schedulerRunning = true;
   try {
     const settings = await getSettings();

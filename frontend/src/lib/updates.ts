@@ -63,6 +63,23 @@ export interface VersionUpdate {
  */
 export const UPDATES_CURRENT: VersionUpdate[] = [
   {
+    version: "1.21.0",
+    date: "2026-11-02",
+    title: "Prace serwisowe i kopia bazy",
+    entries: [
+      {
+        text: "Administrator może zablokować aplikację na czas aktualizacji, a pozostali użytkownicy zobaczą komunikat o pracach serwisowych zamiast błędów",
+        type: "feat",
+        module: "ogolne",
+      },
+      {
+        text: "Kopię bazy można pobrać i przywrócić z poziomu administracji, a przed każdym przywróceniem aplikacja sama robi kopię zapasową",
+        type: "feat",
+        module: "ogolne",
+      },
+    ],
+  },
+  {
     version: "1.19.1–1.20.2",
     date: "2026-10-20",
     entries: [
