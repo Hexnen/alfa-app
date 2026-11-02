@@ -63,7 +63,7 @@ export interface VersionUpdate {
  */
 export const UPDATES_CURRENT: VersionUpdate[] = [
   {
-    version: "1.21.0–1.22.0",
+    version: "1.21.0–1.22.1",
     date: "2026-11-02",
     title: "Prace serwisowe i kopia bazy",
     entries: [

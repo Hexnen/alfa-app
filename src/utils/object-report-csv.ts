@@ -112,6 +112,21 @@ const HEADERS: Record<string, DataField> = {
   "Koniec monitorowania usługi": "serviceMonitoringTo",
 };
 
+/**
+ * Klucz porównania nagłówków: bez względu na wielkość liter i nadmiarowe
+ * spacje. Eksport Safestar z 2026-11 ma „ID obiektu” (małe „o”), raport
+ * dzienny — „ID Obiektu”; to ta sama kolumna.
+ */
+function headerKey(value: string): string {
+  return value.replace(/\s+/g, " ").trim().toLocaleLowerCase("pl-PL");
+}
+
+const ID_KEY = headerKey(ID_HEADER);
+const NAME_KEY = headerKey(NAME_HEADER);
+const HEADERS_BY_KEY = new Map<string, DataField>(
+  Object.entries(HEADERS).map(([header, field]) => [headerKey(header), field])
+);
+
 function normalizeCell(value: unknown): string | null {
   if (value === null || value === undefined) return null;
   const text = String(value).replace(/\r\n/g, "\n").trim();
@@ -161,10 +176,13 @@ export function parseObjectReportCsv(
     raw: false,
   });
 
-  // Wiersz nagłówka znajdujemy po komórce "ID Obiektu"
+  // Wiersz nagłówka znajdujemy po komórce "ID Obiektu" (bez względu na wielkość liter)
   let headerRowIndex = -1;
   for (let i = 0; i < Math.min(rows.length, 10); i++) {
-    if (rows[i]?.some((cell) => normalizeCell(cell) === ID_HEADER)) {
+    if (rows[i]?.some((cell) => {
+      const text = normalizeCell(cell);
+      return text !== null && headerKey(text) === ID_KEY;
+    })) {
       headerRowIndex = i;
       break;
     }
@@ -175,9 +193,12 @@ export function parseObjectReportCsv(
     );
   }
 
-  const headerRow = rows[headerRowIndex].map((cell) => normalizeCell(cell));
-  const idColumn = headerRow.indexOf(ID_HEADER);
-  const nameColumn = headerRow.indexOf(NAME_HEADER);
+  const headerRow = rows[headerRowIndex].map((cell) => {
+    const text = normalizeCell(cell);
+    return text === null ? null : headerKey(text);
+  });
+  const idColumn = headerRow.indexOf(ID_KEY);
+  const nameColumn = headerRow.indexOf(NAME_KEY);
   if (nameColumn === -1) {
     throw new ObjectReportParseError(
       `Nie znaleziono kolumny "${NAME_HEADER}" w raporcie.`
@@ -185,7 +206,8 @@ export function parseObjectReportCsv(
   }
   const fieldColumns: [number, DataField][] = [];
   headerRow.forEach((header, index) => {
-    if (header && HEADERS[header]) fieldColumns.push([index, HEADERS[header]]);
+    const field = header ? HEADERS_BY_KEY.get(header) : undefined;
+    if (field) fieldColumns.push([index, field]);
   });
 
   const byExternalId = new Map<number, ParsedMonitoredObject>();

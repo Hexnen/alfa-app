@@ -32,6 +32,17 @@ import { removeStoredFiles } from "../src/lib/calendar-attachments.js";
 import { isMfError, lookupCompanyByNip } from "../src/lib/mf-whitelist.js";
 import { legacyObjectType, upsertServiceRowsFromFlags } from "../src/lib/object-services.js";
 import { normalizeNIP, validateNIP } from "../src/utils/nip.js";
+import {
+  cmaSyncReport,
+  indexCmaExport,
+  newCmaSyncStats,
+  newObjectPeriod,
+  readCmaExportRows,
+  sanitize as sanitizeStrict,
+  simulateInTransaction,
+  streetFrom,
+  syncObjectCma,
+} from "./import-obiekty-2026-11.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DATA = join(ROOT, "scripts", "data");
@@ -183,6 +194,10 @@ function sanitize(value: string | null | undefined): string | null {
   const v = (value ?? "").trim();
   if (!v) return null;
   if (SECRET_RE.test(v)) return null;
+  // Pełny filtr z importu 2026-11 (kody bram/klatek, PIN-y, „1234#”, numery telefonów — bughunt B, N1/N3).
+  // Wdrożenie na produkcji 2026-11-02 karmi ten skrypt eksportem 2026-11, w którym sam filtr wrześniowy
+  // przepuszczał hasło („…2025#”) i telefony osób kontaktowych.
+  if (sanitizeStrict(v) === null) return null;
   return v;
 }
 
@@ -207,18 +222,8 @@ function parseCoord(value: string | null | undefined): number | null {
   return n;
 }
 
-/** Ulica z adresu CMA: „Koniczynowa 2A, 03-612 Warszawa” → „Koniczynowa 2A”; „, BYDGOSZCZ” → null. */
-function streetFrom(mo: { address: string | null; street: string | null; houseNumber: string | null }): string | null {
-  const street = (mo.street ?? "").trim();
-  if (street) {
-    const nr = (mo.houseNumber ?? "").trim();
-    return nr ? `${street} ${nr}` : street;
-  }
-  const first = (mo.address ?? "").split(",")[0]?.trim() ?? "";
-  if (!first) return null;
-  if (/^\d{2}-\d{3}$/.test(first)) return null; // sam kod pocztowy to nie adres
-  return first;
-}
+// Ulica z adresu CMA — wspólna reguła z importem 2026-11 (`streetFrom` tam): numer budynku
+// doklejany tylko, gdy „Ulica” go jeszcze nie zawiera (plik „wypolerowany” ma numer w ulicy).
 
 const norm = (s: string) => s.trim().replace(/\s+/g, " ").toLocaleLowerCase("pl-PL");
 
@@ -327,6 +332,19 @@ for (const c of supplementContractors) if (!contractorsByNip.has(c.nip)) contrac
 // ---------------------------------------------------------------------------
 const monitored = db.select().from(schema.monitoredObjects).all();
 const monitoredByExternal = new Map(monitored.map((m) => [m.externalId, m]));
+// Pełne dane z CMA (kolumny objects.cma_* + tabela wrażliwa object_cma_secure) — z pliku eksportu
+// Safestar po „ID obiektu”, bo rejestr monitored_objects ich nie ma w komplecie (wrzesień: raport lipcowy).
+// Zapis przez upsertObjectCmaData (overwrite: false) — ręczne zmiany zostają. Brak pliku = ostrzeżenie.
+const CMA_FILE = (() => {
+  const i = process.argv.indexOf("--cma-file");
+  return i >= 0 && process.argv[i + 1] ? resolve(process.argv[i + 1]) : join(ROOT, "Obiekty - wypolerowane 2026-11-02.xlsx");
+})();
+const cmaExport = existsSync(CMA_FILE) ? indexCmaExport(readCmaExportRows(CMA_FILE)) : null;
+if (!cmaExport) warn(`brak pliku eksportu CMA ${CMA_FILE} — kolumny cma_* i dane wrażliwe NIE zostaną uzupełnione`);
+for (const w of cmaExport?.warnings ?? []) warn(w);
+for (const id of cmaExport?.duplicateIds ?? []) warn(`CMA ${id}: ID powtórzone w pliku eksportu — danych CMA nie zapisano`);
+const cmaStats = newCmaSyncStats();
+
 const companies = db.select().from(schema.companies).all();
 const companyByName = new Map(companies.map((c) => [norm(c.name), c]));
 const hrObjectRows = db.select().from(schema.hrObjects).all();
@@ -384,6 +402,8 @@ interface PlannedObject {
   serviceStart: string | null;
   /** Koniec świadczenia — import buduje kartotekę OD ZERA, więc wolno domknąć okres. */
   serviceEnd: string | null;
+  /** „Data dodania” z rejestru CMA (RRRR-MM-DD) — przybliżenie startu, gdy rejestr zna tylko koniec. */
+  addedAt: string | null;
   status: "active" | "inactive";
   monthlyValue: number | null;
   companyName: string | null;
@@ -440,7 +460,12 @@ function buildPlanFromCma(d: CmaDecision, mo: MonitoredRow, nip: string, extraNo
 
   const end = (mo.monitoringEnd ?? "").trim();
   const ended = end !== "" && end.slice(0, 10) < TODAY;
-  const status: "active" | "inactive" = mo.objectStatus === "1" && !ended ? "active" : "inactive";
+  // Raport lipcowy miał kolumnę „Status obiektu” („1” ⇔ brak daty końca); eksport Safestar
+  // z 2026-11 jej nie ma (object_status zawsze NULL) — wtedy o statusie decyduje sama data końca,
+  // jak w scripts/import-obiekty-2026-11.ts. Bez tego cały rejestr z eksportu wszedłby jako „inactive”.
+  const statusKnown = mo.objectStatus !== null && mo.objectStatus !== undefined && mo.objectStatus.trim() !== "";
+  const statusOk = statusKnown ? mo.objectStatus === "1" : true;
+  const status: "active" | "inactive" = statusOk && !ended ? "active" : "inactive";
 
   // Abonament: najpierw cena wprost z rejestru CMA, potem — tylko dla pozycji fakturowania
   // obejmującej DOKŁADNIE jeden obiekt — kwota z faktury. Kwoty zbiorczej nie dzielimy.
@@ -506,6 +531,7 @@ function buildPlanFromCma(d: CmaDecision, mo: MonitoredRow, nip: string, extraNo
       ? (mo.monitoringStart ?? "").trim()
       : null,
     serviceEnd: ISO_DATE_RE.test(end) ? end : null,
+    addedAt: ISO_DATE_RE.test((mo.addedAt ?? "").trim().slice(0, 10)) ? (mo.addedAt ?? "").trim().slice(0, 10) : null,
     status,
     monthlyValue,
     companyName,
@@ -586,6 +612,7 @@ function newOfiPost(opts: { nip: string; name: string; hrName: string | null; so
     // Posterunek z kadr nie ma daty startu w źródle — okres zaczyna się datą importu.
     serviceStart: null,
     serviceEnd: null,
+    addedAt: null,
     status: "active",
     monthlyValue: null,
     companyName: null,
@@ -740,6 +767,26 @@ console.log(
 const LOG_ENTITIES = ["calendar_event", "protocol", "quote", "realization", "object", "contractor", "order"];
 const stats = { contractorsInserted: 0, contractorsSkipped: 0, objectsInserted: 0, objectsSkipped: 0, moLinked: 0, hrLinked: 0, companySet: 0 };
 
+/** Obiekt kartoteki dla planowanej pozycji: `cma_external_id` → rejestr CMA (`object_id`) → para (kontrahent, nazwa). */
+function findPlannedObject(
+  p: PlannedObject,
+  contractorId: number,
+  objectIdByCmaId: Map<number, number>,
+  moByExternal: Map<number, { objectId: number | null }>,
+  objectIdByPair: Map<string, number>
+): number | null {
+  for (const ext of p.externalIds) {
+    const id = objectIdByCmaId.get(ext);
+    if (id !== undefined) return id;
+  }
+  for (const ext of p.externalIds) {
+    const mo = moByExternal.get(ext);
+    if (mo?.objectId) return mo.objectId;
+  }
+  return objectIdByPair.get(`${contractorId}:${norm(p.name)}`) ?? null;
+}
+let cmaPendingNew = 0;
+
 if (apply) {
   const attachments = rebuild ? db.select().from(schema.calendarNoteAttachments).all() : [];
 
@@ -804,21 +851,14 @@ if (apply) {
     const objectRows = tx.select().from(schema.objects).all();
     const objectIdByPair = new Map(objectRows.map((o) => [`${o.contractorId}:${norm(o.name)}`, o.id]));
     const objectCompanyById = new Map(objectRows.map((o) => [o.id, o.companyId]));
+    const objectIdByCmaId = new Map(objectRows.filter((o) => o.cmaExternalId !== null).map((o) => [o.cmaExternalId as number, o.id]));
 
     for (const p of planned) {
       const contractorId = contractorIdByNip.get(p.nip);
       if (!contractorId) continue;
       const companyId = companyIdFor(p.companyName);
 
-      let objectId: number | null = null;
-      for (const ext of p.externalIds) {
-        const mo = moByExternal.get(ext);
-        if (mo?.objectId) {
-          objectId = mo.objectId;
-          break;
-        }
-      }
-      if (objectId === null) objectId = objectIdByPair.get(`${contractorId}:${norm(p.name)}`) ?? null;
+      let objectId: number | null = findPlannedObject(p, contractorId, objectIdByCmaId, moByExternal, objectIdByPair);
 
       if (objectId === null) {
         const inserted = tx
@@ -877,12 +917,17 @@ if (apply) {
          * w miesiącu importu (dokładnie ten artefakt, który dla backfillu 0084
          * naprawia migracja 0087).
          */
+        // Okres liczony tą samą regułą co nowe obiekty importu 2026-11 (`newObjectPeriod`): brak startu
+        // przy znanym końcu → min(„Data dodania”, koniec), koniec przed startem → start = koniec (szac.).
+        // Wcześniej start = dziś dawał okres z końcem PRZED startem, którego API nie przyjmuje
+        // (wdrożenie na produkcji 2026-11-02: 49 takich okresów).
+        const period = newObjectPeriod(p.serviceStart, p.serviceEnd, p.addedAt, TODAY);
         upsertServiceRowsFromFlags(
           tx,
           objectId,
           { hasCameras: p.hasCameras, hasSswin: p.hasSswin, hasOfi: p.hasOfi, cameraCount: p.cameraCount },
-          p.serviceStart ?? TODAY,
-          { endDate: p.serviceEnd, startEstimated: !p.serviceStart }
+          period.start,
+          { endDate: period.end, startEstimated: period.estimated }
         );
       } else {
         // Wiersz już jest (przebieg przyrostowy) — nie nadpisujemy, bo mógł być edytowany
@@ -913,6 +958,13 @@ if (apply) {
         tx.update(schema.hrObjects).set({ objectId }).where(eq(schema.hrObjects.id, hr.id)).run();
         stats.hrLinked++;
       }
+
+      // Dane z CMA (jawne + wrażliwe) z pliku eksportu — także obiektom już istniejącym
+      // (bez nadpisywania ręcznych zmian; puste pola uzupełniane).
+      for (const ext of p.externalIds) {
+        const parsed = cmaExport?.byId.get(ext);
+        if (parsed) syncObjectCma(tx, objectId, parsed, cmaStats);
+      }
     }
   });
 
@@ -920,6 +972,25 @@ if (apply) {
     // Pliki znikają dopiero po commicie — nieudana transakcja nie zostawia bazy bez plików.
     removeStoredFiles(attachments);
   }
+} else if (cmaExport && !rebuild) {
+  // Suchy przebieg: dane CMA istniejących obiektów zapisane w wycofywanej transakcji (liczby jak przy --apply).
+  simulateInTransaction((tx) => {
+    const contractorIdByNip = new Map(tx.select().from(schema.contractors).all().map((c) => [normalizeNIP(c.nip), c.id]));
+    const objectRows = tx.select().from(schema.objects).all();
+    const objectIdByPair = new Map(objectRows.map((o) => [`${o.contractorId}:${norm(o.name)}`, o.id]));
+    const objectIdByCmaId = new Map(objectRows.filter((o) => o.cmaExternalId !== null).map((o) => [o.cmaExternalId as number, o.id]));
+    const moByExternal = new Map(tx.select().from(schema.monitoredObjects).all().map((m) => [m.externalId, m]));
+    for (const p of planned) {
+      const contractorId = contractorIdByNip.get(p.nip);
+      const objectId = contractorId ? findPlannedObject(p, contractorId, objectIdByCmaId, moByExternal, objectIdByPair) : null;
+      for (const ext of p.externalIds) {
+        const parsed = cmaExport.byId.get(ext);
+        if (!parsed) continue;
+        if (objectId === null) cmaPendingNew++;
+        else syncObjectCma(tx, objectId, parsed, cmaStats);
+      }
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -974,6 +1045,20 @@ md.push(
   `Wstawione w tym przebiegu: kontrahentów ${stats.contractorsInserted} (pominiętych jako istniejące ${stats.contractorsSkipped}), obiektów ${stats.objectsInserted} (istniejących ${stats.objectsSkipped}), nowych powiązań CMA ${stats.moLinked}, kadrowych ${stats.hrLinked}, uzupełnionych spółek ${stats.companySet}.`
 );
 md.push("");
+md.push(
+  ...cmaSyncReport(cmaStats, {
+    apply,
+    secureRows: db.select({ id: schema.objectCmaSecure.objectId }).from(schema.objectCmaSecure).all().length,
+    withId: afterObjects.filter((o) => o.cmaExternalId !== null).length,
+    objectsTotal: afterObjects.length,
+    duplicateIds: cmaExport?.duplicateIds ?? [],
+    missingFile: cmaExport ? null : CMA_FILE,
+  })
+);
+if (cmaPendingNew > 0) {
+  md.push(`Nowe obiekty dostaną komplet danych CMA przy utworzeniu: ${cmaPendingNew}.`);
+  md.push("");
+}
 
 md.push(`## Obiekty wewnętrzne / testowe — nie trafiają do kartoteki (${internalCma.length})`);
 md.push("");

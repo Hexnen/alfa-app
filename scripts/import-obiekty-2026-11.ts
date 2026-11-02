@@ -27,9 +27,13 @@
  *     Żeby zatwierdzić propozycję: w JSON zmień `decision` z „review” na „nip” (ew. popraw `nip`)
  *     i uruchom ponownie z --apply.
  *
+ *  3. DANE Z CMA (faza 2, docs/OBIEKT-DANE-CMA.md): każdy nowy i odświeżany obiekt dostaje komplet
+ *     kolumn `objects.cma_*` i rekord `object_cma_secure` (`upsertObjectCmaData`, overwrite: false —
+ *     ręczne zmiany zostają). Raport/konsola podają wyłącznie NAZWY pól i liczby.
+ *
  * CZEGO NIE ROBI. Nie dotyka `monitored_objects` (rejestr CMA ma własny import w module CMA).
- * Nowe obiekty rozpoznaje przy kolejnych przebiegach po linii „ID CMA: <id>” w notatce
- * (ta sama konwencja co import wrześniowy) — dlatego tej linii nie wolno z notatek usuwać.
+ * Obiekty rozpoznaje przy kolejnych przebiegach po `objects.cma_external_id`, potem po linii
+ * „ID CMA: <id>” w notatce (konwencja importu wrześniowego) — tej linii nadal nie usuwamy.
  * Nie zmienia nazw, abonamentów, usług (flag) ani płatników obiektów już istniejących.
  * NIGDY nie przesuwa w przód prawdziwej (nieszacowanej) daty startu okresu — późniejszy start
  * w eksporcie to wznowienie albo przestawienie wieży, nie poprawka daty (bughunt 2026-11 B, W1).
@@ -51,10 +55,12 @@
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { eq } from "drizzle-orm";
+import { eq, isNotNull } from "drizzle-orm";
 import * as XLSX from "xlsx";
 import { db, schema } from "../src/db/index.js";
 import { splitAbonament } from "../src/lib/abonament-split.js";
+import type { DbOrTx } from "../src/lib/activity-log.js";
+import { parseExportRow, upsertObjectCmaData, type ParsedCmaRow, type UpsertCmaResult } from "../src/lib/object-cma-data.js";
 import {
   legacyObjectType,
   readObjectServices,
@@ -245,17 +251,150 @@ function parseCoord(value: string | null | undefined, kind: "lat" | "lon"): numb
   return n;
 }
 
-/** Ulica z numerem — ta sama reguła, co `streetFrom` we wrześniowym imporcie. */
-function streetFrom(mo: { address: string | null; street: string | null; houseNumber: string | null }): string | null {
+/**
+ * Czy „Ulica” już kończy się numerem budynku z kolumny „Numer budynku”. Plik „wypolerowany”
+ * ma numer (i lokal) w samej ulicy („ul. Hoserów 15C” + „15 C”, „ul. Pląsy 29 m. 6” + „29 m 6”,
+ * „ul. Bluszczańska 32-40” + „32,34,36,38,40”) — doklejenie dawało „ul. Hoserów 15C 15 C”.
+ * Sprawdzamy KOŃCÓWKĘ ulicy: „ul. 3 Maja” + „3” to nadal „ul. 3 Maja 3”.
+ */
+export function streetHasHouseNumber(street: string, houseNumber: string): boolean {
+  const digits = /^\d+/.exec(houseNumber.trim())?.[0];
+  if (!digits) return false;
+  return new RegExp(String.raw`\s${digits}\s*[a-z${PL}]?(?:\s*(?:m\.?|lok\.?|/|-|,)\s*\d.*)?$`, "i").test(street);
+}
+
+/**
+ * Ulica z numerem (eksport CMA / rejestr `monitored_objects`). Numer budynku doklejany tylko,
+ * gdy ulica go jeszcze nie zawiera; „Numer budynku” w formie kodu pocztowego (CMA 369241:
+ * „05-200”) jest pomijany. Używane także przez scripts/import-baza-obiektowa.ts.
+ */
+export function streetFrom(mo: { address: string | null; street: string | null; houseNumber: string | null }): string | null {
   const street = (mo.street ?? "").trim();
   if (street) {
     const nr = (mo.houseNumber ?? "").trim();
-    return nr ? `${street} ${nr}` : street;
+    if (!nr || /^\d{2}-\d{3}$/.test(nr) || streetHasHouseNumber(street, nr)) return street;
+    return `${street} ${nr}`;
   }
   const first = (mo.address ?? "").split(",")[0]?.trim() ?? "";
   if (!first) return null;
   if (/^\d{2}-\d{3}$/.test(first)) return null;
   return first;
+}
+
+/**
+ * Adres w postaci, którą zapisywały przebiegi sprzed poprawki (ulica + numer zawsze doklejony).
+ * Odświeżenie traktuje go jak wartość z importu (nie edycję ręczną), więc kolejny przebieg
+ * naprawia zdublowane numery w obiektach założonych starym skryptem.
+ */
+export function legacyStreetFrom(mo: { address: string | null; street: string | null; houseNumber: string | null }): string | null {
+  const street = (mo.street ?? "").trim();
+  if (!street) return null;
+  const nr = (mo.houseNumber ?? "").trim();
+  return nr ? `${street} ${nr}` : street;
+}
+
+// ---------------------------------------------------------------------------
+// Dane z CMA w kartotece (objects.cma_* + object_cma_secure) — wspólne dla obu importerów
+// ---------------------------------------------------------------------------
+
+/** Wiersze eksportu w formie dla `parseExportRow` (komórki surowe, daty jako Date). */
+export function readCmaExportRows(path: string): Record<string, unknown>[] {
+  const wb = XLSX.read(readFileSync(path), { type: "buffer", cellDates: true });
+  return XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[wb.SheetNames[0]], { defval: null, raw: true });
+}
+
+/**
+ * Wiersze eksportu → dane CMA po „ID obiektu”. ID powtórzone w pliku wypada w całości (nie zgadujemy,
+ * który wiersz jest właściwy). Ostrzeżenia parsera zawierają tylko nazwę kolumny i powód — bez wartości.
+ */
+export function indexCmaExport(rows: Record<string, unknown>[]): { byId: Map<number, ParsedCmaRow>; duplicateIds: number[]; warnings: string[] } {
+  const byId = new Map<number, ParsedCmaRow>();
+  const dup = new Set<number>();
+  const warnings: string[] = [];
+  for (const row of rows) {
+    const parsed = parseExportRow(row);
+    if (parsed.externalId === null) continue;
+    for (const w of parsed.warnings) warnings.push(`CMA ${parsed.externalId}: ${w}`);
+    if (byId.has(parsed.externalId)) dup.add(parsed.externalId);
+    byId.set(parsed.externalId, parsed);
+  }
+  for (const id of dup) byId.delete(id);
+  return { byId, duplicateIds: [...dup], warnings };
+}
+
+export interface CmaSyncStats {
+  /** Obiekty, dla których wywołano zapis danych CMA. */
+  objects: number;
+  /** Obiekty, w których cokolwiek się zmieniło. */
+  changed: number;
+  /** Pole → liczba obiektów (same NAZWY pól, nigdy wartości). */
+  filled: Record<string, number>;
+  refreshed: Record<string, number>;
+  kept: Array<{ externalId: number; objectId: number; field: string; reason: string }>;
+}
+export const newCmaSyncStats = (): CmaSyncStats => ({ objects: 0, changed: 0, filled: {}, refreshed: {}, kept: [] });
+
+/** Zapis danych CMA przy obiekcie (`overwrite: false` — ręczne zmiany zostają) + zliczenie do raportu. */
+export function syncObjectCma(tx: DbOrTx, objectId: number, parsed: ParsedCmaRow, stats: CmaSyncStats): UpsertCmaResult {
+  const res = upsertObjectCmaData(tx, objectId, parsed, { overwrite: false });
+  stats.objects++;
+  if (res.changed || res.filled.includes("cmaExternalId") || res.refreshed.includes("cmaExternalId")) stats.changed++;
+  for (const f of res.filled) stats.filled[f] = (stats.filled[f] ?? 0) + 1;
+  for (const f of res.refreshed) stats.refreshed[f] = (stats.refreshed[f] ?? 0) + 1;
+  for (const k of res.kept) stats.kept.push({ externalId: parsed.externalId ?? 0, objectId, field: k.field, reason: k.reason });
+  return res;
+}
+
+const ROLLBACK = Symbol("dry-run rollback");
+/** Suchy przebieg: wykonuje zapis w transakcji i ją wycofuje — liczby w raporcie są te same, co przy --apply. */
+export function simulateInTransaction(fn: (tx: DbOrTx) => void): void {
+  try {
+    db.transaction((tx) => {
+      fn(tx);
+      throw ROLLBACK;
+    });
+  } catch (e) {
+    if (e !== ROLLBACK) throw e;
+  }
+}
+
+/** Sekcja raportu o danych CMA — wyłącznie nazwy pól i liczby, nigdy wartości (dane wrażliwe!). */
+export function cmaSyncReport(stats: CmaSyncStats, opts: { apply: boolean; secureRows: number; withId: number; objectsTotal: number; duplicateIds: number[]; missingFile?: string | null }): string[] {
+  const md: string[] = [];
+  md.push(`## Dane z CMA w kartotece (kolumny \`cma_*\`, tabela \`object_cma_secure\`)`);
+  md.push("");
+  if (opts.missingFile) {
+    md.push(`Brak pliku eksportu \`${opts.missingFile}\` — danych CMA nie zapisano.`);
+    md.push("");
+    return md;
+  }
+  const list = (r: Record<string, number>) =>
+    Object.entries(r)
+      .sort((a, b) => b[1] - a[1])
+      .map(([f, n]) => `${f} ${n}`)
+      .join(", ") || "—";
+  md.push("| Pozycja | Liczba |");
+  md.push("| --- | --- |");
+  md.push(`| Obiekty ${opts.apply ? "zsynchronizowane" : "do synchronizacji"} z eksportem (po ID obiektu) | ${stats.objects} |`);
+  md.push(`| — w tym ze zmianą | ${stats.changed} |`);
+  md.push(`| Obiekty z \`cma_external_id\` / wszystkie (stan po przebiegu) | ${opts.withId} / ${opts.objectsTotal} |`);
+  md.push(`| Rekordy \`object_cma_secure\` (stan po przebiegu) | ${opts.secureRows} |`);
+  md.push(`| Pola NIE nadpisane (ręczna zmiana / konflikt ID) | ${stats.kept.length} |`);
+  md.push(`| ID powtórzone w pliku eksportu (pominięte) | ${opts.duplicateIds.length ? opts.duplicateIds.join(", ") : "—"} |`);
+  md.push("");
+  md.push(`Uzupełnione pola (pole → liczba obiektów): ${list(stats.filled)}`);
+  md.push("");
+  md.push(`Odświeżone pola: ${list(stats.refreshed)}`);
+  md.push("");
+  if (stats.kept.length > 0) {
+    md.push("Pola z inną wartością w kartotece — zostały (nazwy pól, bez wartości):");
+    md.push("");
+    md.push("| ID CMA | Obiekt | Pole | Powód |");
+    md.push("| --- | --- | --- | --- |");
+    for (const k of stats.kept) md.push(`| ${k.externalId} | #${k.objectId} | ${k.field} | ${k.reason} |`);
+    md.push("");
+  }
+  return md;
 }
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
@@ -574,6 +713,11 @@ function main() {
     };
   });
   for (const r of rows) if (!Number.isInteger(r.externalId) || r.externalId <= 0) warn(`wiersz bez poprawnego „ID obiektu”: ${r.name}`);
+  // Komplet danych CMA (jawne → objects.cma_*, wrażliwe → object_cma_secure) — po „ID obiektu”.
+  const cmaExport = indexCmaExport(dateRows);
+  for (const w of cmaExport.warnings) warn(w);
+  for (const id of cmaExport.duplicateIds) warn(`CMA ${id}: ID powtórzone w pliku eksportu — danych CMA nie zapisano`);
+  const cmaStats = newCmaSyncStats();
 
   const cmaDecisions: CmaDecision[] = [];
   for (const n of [1, 2, 3]) {
@@ -614,8 +758,13 @@ function main() {
     }
   }
   const objectIdByPair = new Map(objectRows.map((o) => [`${o.contractorId}:${norm(o.name)}`, o.id]));
+  /** `objects.cma_external_id` (migracja 0121) — źródło prawdy powiązania; potem rejestr i znacznik w notatce. */
+  const objectIdByCmaId = new Map<number, number>();
+  for (const o of objectRows) if (o.cmaExternalId !== null) objectIdByCmaId.set(o.cmaExternalId, o.id);
 
   function findExistingObject(externalId: number): number | null {
+    const byId = objectIdByCmaId.get(externalId);
+    if (byId !== undefined) return byId;
     const mo = moByExternal.get(externalId);
     if (mo?.objectId && objectById.has(mo.objectId)) return mo.objectId;
     return objectIdByCmaNote.get(externalId) ?? null;
@@ -723,6 +872,9 @@ function main() {
     // (obiekt założony przez ten skrypt we wcześniejszym przebiegu) bazą jest sam eksport — wtedy
     // każda różnica to edycja ręczna.
     const oldAddress = mo ? streetFrom(mo) : streetFrom(row);
+    // Adres zapisany przez przebieg sprzed poprawki numeru budynku („ul. X 15C 15 C”) też jest „z importu”.
+    // (Także zdublowany adres z TEGO eksportu — tak odświeżenie sprzed poprawki nadpisywało adresy z rejestru.)
+    const legacyAddress = [mo ? legacyStreetFrom(mo) : null, legacyStreetFrom(row)].filter((x): x is string => x !== null);
     const oldCity = mo ? titleCaseCity(mo.city) : titleCaseCity(row.city);
     const oldLat = mo ? parseCoord(mo.latitude, "lat") : parseCoord(row.latitude, "lat");
     const oldLon = mo ? parseCoord(mo.longitude, "lon") : parseCoord(row.longitude, "lon");
@@ -754,14 +906,14 @@ function main() {
       endsBlocked: false,
     };
 
-    const textField = (field: "address" | "city", current: string | null, oldV: string | null, newV: string | null) => {
+    const textField = (field: "address" | "city", current: string | null, oldV: string | null, newV: string | null, legacyV: string[] = []) => {
       if (newV === null || sameText(current, newV)) return; // eksport bez wartości niczego nie kasuje
-      if (current === null || sameText(current, oldV)) {
+      if (current === null || sameText(current, oldV) || legacyV.some((l) => sameText(current, l))) {
         plan.set[field] = newV;
         plan.changes.push({ field, from: current, to: newV });
       } else plan.kept.push({ field, current, export: newV, why: "wartość różna od wrześniowej (edycja ręczna)" });
     };
-    textField("address", obj.address, oldAddress, newAddress);
+    textField("address", obj.address, oldAddress, newAddress, legacyAddress);
     textField("city", obj.city, oldCity, newCity);
 
     // Współrzędne zmieniamy parą — pół pary z eksportu i pół z geokodera to punkt w polu.
@@ -924,6 +1076,8 @@ function main() {
   const dups = findDuplicateTargets(refreshTargets.map((t) => ({ externalId: t.row.externalId, objectId: t.objectId })));
   for (const [objectId] of dups) duplicateTargets.push({ objectId, rows: refreshTargets.filter((t) => t.objectId === objectId).map((t) => t.row) });
   for (const t of refreshTargets) if (!dups.has(t.objectId)) planRefresh(t.row, t.objectId);
+  /** Istniejące obiekty, którym zapisujemy dane CMA (bez celów wskazanych przez kilka wierszy — N4). */
+  const cmaTargets = refreshTargets.filter((t) => !dups.has(t.objectId) && cmaExport.byId.has(t.row.externalId));
   for (const d of duplicateTargets) warn(`obiekt #${d.objectId} wskazują ${d.rows.length} wiersze eksportu (${d.rows.map((r) => r.externalId).join(", ")}) — pominięte, popraw mapowanie w module CMA`);
 
   // Pozycje rejestru CMA, których nie ma w eksporcie (do wiadomości — nic z nimi nie robimy).
@@ -1028,6 +1182,8 @@ function main() {
           { endDate: plan.period.end, startEstimated: plan.period.estimated }
         );
         syncObjectServiceFlags(tx, inserted.id, TODAY);
+        const parsed = cmaExport.byId.get(plan.row.externalId);
+        if (parsed) syncObjectCma(tx, inserted.id, parsed, cmaStats);
       }
 
       for (const plan of refreshPlans) {
@@ -1080,8 +1236,16 @@ function main() {
         if (periodsChanged) syncObjectServiceFlags(tx, plan.objectId, TODAY);
         if (touched) stats.objectsRefreshed++;
       }
+
+      for (const t of cmaTargets) syncObjectCma(tx, t.objectId, cmaExport.byId.get(t.row.externalId)!, cmaStats);
+    });
+  } else {
+    // Suchy przebieg: zapis danych CMA istniejących obiektów w wycofywanej transakcji (te same liczby co --apply).
+    simulateInTransaction((tx) => {
+      for (const t of cmaTargets) syncObjectCma(tx, t.objectId, cmaExport.byId.get(t.row.externalId)!, cmaStats);
     });
   }
+  const cmaPendingNew = apply ? 0 : createPlans.filter((p) => cmaExport.byId.has(p.row.externalId)).length;
 
   // -------------------------------------------------------------------------
   // Raport
@@ -1090,6 +1254,8 @@ function main() {
   const after = {
     contractors: db.select().from(schema.contractors).all().length,
     objects: db.select().from(schema.objects).all().length,
+    withCmaId: db.select({ id: schema.objects.id }).from(schema.objects).where(isNotNull(schema.objects.cmaExternalId)).all().length,
+    secureRows: db.select({ id: schema.objectCmaSecure.objectId }).from(schema.objectCmaSecure).all().length,
   };
   const createdHobus = createPlans.filter((p) => p.row.account === HOBUS_ACCOUNT);
   const createdOther = createPlans.filter((p) => p.row.account !== HOBUS_ACCOUNT);
@@ -1134,6 +1300,19 @@ function main() {
   md.push(`| Kontrahenci utworzeni / przywróceni do aktywnych | ${stats.contractorsCreated} / ${apply ? stats.contractorsActivated : createPlans.filter((p) => p.contractorInactive).length} |`);
   md.push(`| Stan po przebiegu: kontrahentów / obiektów | ${after.contractors} / ${after.objects} |`);
   md.push("");
+  md.push(
+    ...cmaSyncReport(cmaStats, {
+      apply,
+      secureRows: after.secureRows,
+      withId: after.withCmaId,
+      objectsTotal: after.objects,
+      duplicateIds: cmaExport.duplicateIds,
+    })
+  );
+  if (cmaPendingNew > 0) {
+    md.push(`Nowe obiekty dostaną komplet danych CMA przy utworzeniu: ${cmaPendingNew}.`);
+    md.push("");
+  }
 
   md.push(`## Dopasowania płatników nowych obiektów`);
   md.push("");
@@ -1248,6 +1427,9 @@ function main() {
     `Odświeżenie: ze zmianami ${withChanges.length}, bez zmian ${refreshUnchanged}, z polami nienadpisanymi ${withKept.length}; okresy do domknięcia ${withEnds.length}; wrześniowe bez obiektu ${mappedWithoutObject.length}; duplikaty celu ${duplicateTargets.length}`
   );
   if (apply) console.log("Zapisano:", stats);
+  console.log(
+    `Dane CMA: obiekty ${cmaStats.objects} (ze zmianą ${cmaStats.changed}${cmaPendingNew ? `, nowe do utworzenia ${cmaPendingNew}` : ""}), pola nienadpisane ${cmaStats.kept.length}; z cma_external_id ${after.withCmaId}/${after.objects}, object_cma_secure ${after.secureRows}`
+  );
   console.log(`Kontrahentów ${after.contractors}, obiektów ${after.objects}`);
   console.log(`Raport: ${REPORT_PATH.replace(ROOT + "/", "")}`);
   if (!apply) console.log("Suchy przebieg — w bazie nic nie zmieniono. Zapis: --apply (najpierw na kopii, ALFA_DB_PATH).");

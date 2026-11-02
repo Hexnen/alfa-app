@@ -8,24 +8,30 @@
  * „nip”, dla której znamy kontrahenta, ma mieć obiekt i dowiązaną pozycję rejestru CMA,
  * a żadne hasło z rejestru nie ma prawa wylądować w notatce obiektu.
  */
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { db, schema } from "../src/db/index.js";
+import { CMA_PUBLIC_TEXT_FIELDS, CMA_SECURE_TEXT_FIELDS, serializePersons } from "../src/lib/object-cma-data.js";
 import { zonedToday } from "../src/lib/tz.js";
 import { normalizeNIP, validateNIP } from "../src/utils/nip.js";
 import {
   exportStatus,
   findDuplicateTargets,
+  indexCmaExport,
+  legacyStreetFrom,
   localDate,
   newObjectPeriod,
   parseExportDate,
   PHONE_RE,
   planServicePeriods,
+  readCmaExportRows,
   reportPathFor,
   sanitize,
   SECRET_RE as IMPORT_SECRET_RE,
   servicesFor,
+  streetFrom,
   type PeriodLike,
 } from "./import-obiekty-2026-11.js";
 
@@ -564,6 +570,124 @@ if (novImported) {
       JSON.stringify({ copyDry, copyApply, prodDry, prodApply, flag })
     );
   }
+}
+
+// 14. Adres: numer budynku nie jest doklejany drugi raz (plik „wypolerowany” ma go już w „Ulicy”).
+{
+  const S = (street: string | null, houseNumber: string | null, address: string | null = null) => streetFrom({ street, houseNumber, address });
+  const cases: Array<[string | null, string | null, string | null]> = [
+    ["ul. Hoserów 15C", "15 C", "ul. Hoserów 15C"],
+    ["ul. Relaksowa 10A", "10a", "ul. Relaksowa 10A"],
+    ["ul. Pląsy 29 m. 6", "29 m 6", "ul. Pląsy 29 m. 6"],
+    ["al. Wilanowska 366A m. 7", "366A m7", "al. Wilanowska 366A m. 7"],
+    ["al. Niepodległości 19 lok. 13", "19 LOK 13", "al. Niepodległości 19 lok. 13"],
+    ["ul. Bluszczańska 32-40", "32,34,36,38,40", "ul. Bluszczańska 32-40"],
+    ["ul. Niska 1", "05-200", "ul. Niska 1"],
+    ["ul. 3 Maja", "3", "ul. 3 Maja 3"],
+    ["ul. 11 Listopada", "5A", "ul. 11 Listopada 5A"],
+    ["Kluki", "88", "Kluki 88"],
+    ["ul. Koniczynowa", null, "ul. Koniczynowa"],
+  ];
+  const bad = cases.filter(([st, nr, want]) => S(st, nr) !== want).map(([st, nr, want]) => `${st} + ${nr} → ${S(st, nr)} (oczekiwano ${want})`);
+  check("adres: numer budynku z „Ulicy” nie jest dublowany (regresja „ul. Hoserów 15C 15 C”)", bad.length === 0, sample(bad));
+}
+
+// 15. Dane z CMA w kartotece (faza 2: objects.cma_* + object_cma_secure z pliku eksportu po ID obiektu).
+const EXPORT_FILE = join(ROOT, "Obiekty - wypolerowane 2026-11-02.xlsx");
+const hasCmaColumns = objects.length === 0 || "cmaExternalId" in objects[0];
+const cmaSynced = hasCmaColumns && objects.some((o) => o.cmaImportHashes !== null);
+if (!existsSync(EXPORT_FILE) || !cmaSynced) {
+  console.log(`  —    dane CMA: pominięte (${!existsSync(EXPORT_FILE) ? "brak pliku eksportu" : "baza przed synchronizacją danych CMA"})`);
+} else {
+  const exportRows = readCmaExportRows(EXPORT_FILE);
+  const { byId } = indexCmaExport(exportRows);
+  const fp = (v: string) => createHash("sha256").update(v).digest("hex").slice(0, 16);
+  const hashesOf = (raw: string | null) => (raw ? (JSON.parse(raw) as Record<string, string>) : {});
+  const secureRows = db.select().from(schema.objectCmaSecure).all();
+  const secureByObject = new Map(secureRows.map((r) => [r.objectId, r]));
+
+  // a) cma_external_id unikalne
+  const ids = objects.filter((o) => o.cmaExternalId !== null).map((o) => o.cmaExternalId as number);
+  check(`cma_external_id unikalne (${ids.length} obiektów z ID)`, new Set(ids).size === ids.length, `duplikatów: ${ids.length - new Set(ids).size}`);
+
+  // b) każdy obiekt zaimportowany z CMA (znacznik „ID CMA:” w notatce albo powiązanie w rejestrze) z wierszem w eksporcie ma to ID w kolumnie
+  const imported = new Map<number, (typeof objects)[number]>();
+  for (const [ext] of byId) {
+    const o = objectByCmaNote.get(ext) ?? (moByExternal.get(ext)?.objectId ? objectById.get(moByExternal.get(ext)!.objectId!) : undefined);
+    if (o) imported.set(ext, o);
+  }
+  const noId = [...imported].filter(([ext, o]) => o.cmaExternalId !== ext).map(([ext, o]) => `#${o.id} ${o.name}: ${o.cmaExternalId ?? "NULL"} ≠ ${ext}`);
+  check(`obiekty z eksportu mają uzupełnione cma_external_id (${imported.size})`, noId.length === 0, sample(noId));
+
+  // c) komplet pól jawnych: każda niepusta wartość eksportu jest w kartotece (równa albo zachowana ręczna zmiana z odciskiem importu)
+  const withRow = objects.filter((o) => o.cmaExternalId !== null && byId.has(o.cmaExternalId));
+  const missingPub: string[] = [];
+  const missingSec: string[] = [];
+  let manual = 0;
+  for (const o of withRow) {
+    const parsed = byId.get(o.cmaExternalId as number)!;
+    const h = hashesOf(o.cmaImportHashes);
+    for (const f of CMA_PUBLIC_TEXT_FIELDS) {
+      const want = parsed.public[f];
+      if (want === null) continue;
+      const cur = o[f];
+      if (cur === want) continue;
+      if (cur !== null && h[f] === fp(want)) manual++;
+      else missingPub.push(`#${o.id} ${f}`);
+    }
+    const sec = secureByObject.get(o.id);
+    const want: Record<string, string | null> = { authorizedPersons: serializePersons(parsed.secure.authorizedPersons) };
+    for (const f of CMA_SECURE_TEXT_FIELDS) want[f] = parsed.secure[f];
+    const sh = hashesOf(sec?.importHashes ?? null);
+    for (const [f, v] of Object.entries(want)) {
+      if (v === null) continue;
+      const cur = sec ? (sec as Record<string, unknown>)[f] : null;
+      if (cur === v) continue;
+      if (cur !== null && cur !== undefined && sh[f] === fp(v)) manual++;
+      else missingSec.push(`#${o.id} secure.${f}`);
+    }
+  }
+  check(`dane CMA: komplet pól jawnych po imporcie (${withRow.length} obiektów; ręcznie zmienionych pól ${manual})`, missingPub.length === 0, sample(missingPub));
+  check(`dane CMA: komplet danych wrażliwych (${secureRows.length} rekordów object_cma_secure)`, missingSec.length === 0, sample(missingSec));
+
+  // d) wartości wrażliwe NIGDY w notes / object_history / activity_log. Szukamy całych haseł (≥ 6 znaków)
+  //    z cyfrą lub znakiem specjalnym i tokenów z cyframi (≥ 6 znaków) z „Dane dodatkowe 3–5” i „Urządzenia wraz z kartą SIM”.
+  //    (Telefony osób upoważnionych w starszych notatkach to świadoma decyzja scripts/uzupelnij-kontakty.ts —
+  //    notatki z eksportu 2026-11 pilnuje PHONE_RE w teście 12.)
+  const secrets = new Set<string>();
+  for (const parsed of byId.values()) {
+    for (const p of parsed.secure.authorizedPersons)
+      // Hasła-słowa („Warszawa”, nazwisko) występują w zwykłym tekście — szukamy tylko haseł z cyfrą/znakiem.
+      // Hasło „123 456” (grupy cyfr) trafia w fragmenty telefonów z sekcji „Osoby upoważnione (CMA)” starszych notatek — pomijamy.
+      for (const v of [p.password, p.duressPassword])
+        if (v && v.trim().length >= 6 && /[^\p{L}\s]/u.test(v) && !/^\d+(\s\d+)+$/.test(v.trim())) secrets.add(v.trim());
+    for (const f of ["extraData3", "extraData4", "extraData5", "devicesWithSim"] as const)
+      for (const t of (parsed.secure[f] ?? "").split(/[\s,;]+/)) if (t.length >= 6 && /\d/.test(t) && !/@/.test(t)) secrets.add(t);
+  }
+  const notesAll = objects.map((o) => `#${o.id}\n${o.notes ?? ""}`).join("\n");
+  const history = JSON.stringify(db.select().from(schema.objectHistory).all());
+  const activity = JSON.stringify(db.select().from(schema.activityLog).all());
+  const leaks = [...secrets].flatMap((t) => [
+    ...(notesAll.includes(t) ? ["notes"] : []),
+    ...(history.includes(t) ? ["object_history"] : []),
+    ...(activity.includes(t) ? ["activity_log"] : []),
+  ]);
+  const leakObjects = objects.filter((o) => [...secrets].some((t) => (o.notes ?? "").includes(t))).map((o) => `#${o.id}`);
+  check(
+    `dane wrażliwe CMA nie wyciekają do notes/object_history/activity_log (${secrets.size} wartości)`,
+    leaks.length === 0,
+    `trafień: ${leaks.length} (${[...new Set(leaks)].join(", ")}; notatki obiektów: ${leakObjects.join(", ") || "—"}) — wartości celowo nie wypisane`
+  );
+  // e) adresy nie mają zdublowanego numeru (obiekty z eksportu)
+  const rawById = new Map(exportRows.map((r) => [Number(r["ID obiektu"]), r]));
+  const doubled = withRow.filter((o) => {
+    const r = rawById.get(o.cmaExternalId as number);
+    if (!r) return false;
+    const mo = { street: (r["Ulica"] as string | null) ?? null, houseNumber: (r["Numer budynku"] as string | null) ?? null, address: (r["Adres"] as string | null) ?? null };
+    const legacy = legacyStreetFrom(mo);
+    return legacy !== null && legacy !== streetFrom(mo) && norm(o.address ?? "") === norm(legacy);
+  });
+  check("adresy obiektów z eksportu bez zdublowanego numeru budynku", doubled.length === 0, sample(doubled.map((o) => `#${o.id} ${o.address}`)));
 }
 
 console.log(`\nZaliczone: ${passed}, nieudane: ${failed}`);
