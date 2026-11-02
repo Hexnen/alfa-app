@@ -63,7 +63,7 @@ export interface VersionUpdate {
  */
 export const UPDATES_CURRENT: VersionUpdate[] = [
   {
-    version: "1.21.0",
+    version: "1.21.0–1.21.1",
     date: "2026-11-02",
     title: "Prace serwisowe i kopia bazy",
     entries: [
@@ -75,6 +75,11 @@ export const UPDATES_CURRENT: VersionUpdate[] = [
       {
         text: "Kopię bazy można pobrać i przywrócić z poziomu administracji, a przed każdym przywróceniem aplikacja sama robi kopię zapasową",
         type: "feat",
+        module: "ogolne",
+      },
+      {
+        text: "Usprawnienia pod maską",
+        type: "tweak",
         module: "ogolne",
       },
     ],

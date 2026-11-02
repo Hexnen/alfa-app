@@ -38,6 +38,8 @@ interface HrDecision {
 const cma: CmaDecision[] = [];
 for (const n of [1, 2, 3]) cma.push(...(readJson<CmaDecision[]>(join(MAP, `cma-${n}.json`)) ?? []));
 const hr = readJson<HrDecision[]>(join(MAP, "hr.json")) ?? [];
+/** Decyzje dla obiektów z eksportu CMA 2026-11-02 (scripts/import-obiekty-2026-11.ts) — trzecie źródło obiektów. */
+const nov = readJson<CmaDecision[]>(join(MAP, "2026-11-nowe.json")) ?? [];
 
 const contractors = db.select().from(schema.contractors).all();
 const objects = db.select().from(schema.objects).all();
@@ -58,6 +60,11 @@ const contractorByNip = new Map(contractors.map((c) => [normalizeNIP(c.nip), c])
 const objectById = new Map(objects.map((o) => [o.id, o]));
 const moByExternal = new Map(monitored.map((m) => [m.externalId, m]));
 const companyIds = new Set(companies.map((c) => c.id));
+/** Obiekt po znaczniku „ID CMA: <id>” w notatce — tak import 2026-11 oznacza obiekty bez pozycji w monitored_objects. */
+const objectByCmaNote = new Map<number, (typeof objects)[number]>();
+for (const o of objects)
+  for (const m of (o.notes ?? "").matchAll(/(?:^|\n)ID CMA: (\d+)(?=\n|$)/g))
+    if (!objectByCmaNote.has(Number(m[1]))) objectByCmaNote.set(Number(m[1]), o);
 const norm = (s: string) => s.trim().replace(/\s+/g, " ").toLocaleLowerCase("pl-PL");
 
 let failed = 0;
@@ -121,12 +128,33 @@ console.log(`Kontrahentów ${contractors.length}, obiektów ${objects.length}, p
   check(`pozycje wewnętrzne CMA nie mają obiektu (${internal.length})`, linked.length === 0, sample(linked.map((d) => `${d.externalId} ${d.cmaName}`)));
 }
 
-// 5. Każdy obiekt ma źródło: albo pozycję w rejestrze CMA, albo posterunek OFI z kadr.
+// 4b. Eksport CMA 2026-11: decyzje „nip” mają obiekt właściwego płatnika, „test”/„review”/„missing” — nie.
+//     (Sprawdzane tylko, gdy import 2026-11 był uruchomiony — inaczej baza sprzed importu też przechodzi.)
+const novImported = nov.some((d) => objectByCmaNote.has(d.externalId));
+if (novImported) {
+  const wanted = nov.filter((d) => d.decision === "nip" && d.nip && contractorByNip.has(normalizeNIP(d.nip)));
+  const missing = wanted.filter((d) => !objectByCmaNote.has(d.externalId));
+  check(`eksport 2026-11: decyzje „nip” mają obiekt (${wanted.length})`, missing.length === 0, sample(missing.map((d) => `${d.externalId} ${d.cmaName}`)));
+  const wrong = wanted.filter((d) => {
+    const o = objectByCmaNote.get(d.externalId);
+    return o && normalizeNIP(contractorById.get(o.contractorId)?.nip ?? "") !== normalizeNIP(d.nip ?? "");
+  });
+  check("eksport 2026-11: płatnik obiektu zgodny z 2026-11-nowe.json", wrong.length === 0, sample(wrong.map((d) => `${d.externalId} ${d.cmaName}`)));
+  const notImported = nov.filter((d) => d.decision !== "nip" && objectByCmaNote.has(d.externalId));
+  check(
+    "eksport 2026-11: pozycje test/review/missing nie mają obiektu",
+    notImported.length === 0,
+    sample(notImported.map((d) => `${d.externalId} ${d.cmaName} (${d.decision})`))
+  );
+}
+
+// 5. Każdy obiekt ma źródło: pozycję w rejestrze CMA, posterunek OFI z kadr albo eksport CMA 2026-11.
 {
   const linkedObjectIds = new Set(monitored.filter((m) => m.objectId !== null).map((m) => m.objectId as number));
   const hrLinkedIds = new Set(hrObjects.filter((h) => h.objectId !== null).map((h) => h.objectId as number));
-  const stray = objects.filter((o) => !linkedObjectIds.has(o.id) && !hrLinkedIds.has(o.id));
-  check("każdy obiekt pochodzi z CMA albo z kadr", stray.length === 0, sample(stray.map((o) => `${o.id} ${o.name}`)));
+  const novIds = new Set(nov.filter((d) => d.decision === "nip").map((d) => objectByCmaNote.get(d.externalId)?.id).filter((x): x is number => x !== undefined));
+  const stray = objects.filter((o) => !linkedObjectIds.has(o.id) && !hrLinkedIds.has(o.id) && !novIds.has(o.id));
+  check("każdy obiekt pochodzi z CMA, z kadr albo z eksportu 2026-11", stray.length === 0, sample(stray.map((o) => `${o.id} ${o.name}`)));
   const ofiOnly = objects.filter((o) => !linkedObjectIds.has(o.id) && hrLinkedIds.has(o.id));
   check(
     `posterunki bez CMA mają usługę OFI (${ofiOnly.length})`,
