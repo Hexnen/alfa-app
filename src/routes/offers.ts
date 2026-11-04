@@ -66,11 +66,39 @@ import {
 } from "../lib/offer-packages.js";
 import { logActivity, logFieldDiffs } from "../lib/activity-log.js";
 import { touchLead } from "../lib/sales-leads.js";
+import { canSeeLead, canSeeOffer, offerVisibleSql, restrictOffers, salesScope } from "../lib/sales-scope.js";
 import { createRateLimiter, clientIp } from "../lib/rate-limit.js";
 import { createDocumentSync } from "./warehouse.js";
 import { generateOrderNumber } from "../services/orders.js";
 
 const app = new Hono();
+
+/**
+ * „Każdy handlowiec widzi tylko SWOJE oferty” (src/lib/sales-scope.ts, docs/HANDLOWY-WIDOCZNOSC.md).
+ * Jedna bramka na WSZYSTKIE trasy `/:id…` (szczegóły, edycja, wersje, sekcje, pozycje,
+ * teksty, wysyłka, akceptacja, udostępnienie/podgląd): cudza oferta = 404. Lista
+ * filtruje w `GET /`. Konta bez kluczy handlowych (technicy, biuro) — bez zmian;
+ * `technical/oferty-koszty` NIE poszerza zasięgu handlowca (tylko pola kosztów).
+ */
+app.use("*", async (c, next) => {
+  const m = /\/offers\/(\d+)(?:\/|$)/.exec(c.req.path);
+  if (m) {
+    const user = getUser(c);
+    if (restrictOffers(user) && !canSeeOffer(user, Number(m[1]))) {
+      return c.json({ success: false, error: "Nie znaleziono oferty" }, 404);
+    }
+  }
+  return next();
+});
+
+/** Szansa podpinana pod ofertę musi być w zasięgu handlowca (inaczej 400 jak nieistniejąca). */
+function assertOfferLeadVisible(c: Context, leadId: number | null | undefined, before?: number | null): void {
+  if (leadId == null || leadId === before) return;
+  const user = getUser(c);
+  if (restrictOffers(user) && !canSeeLead(user, leadId)) {
+    throw new ApiError(400, `Szansa #${leadId} nie istnieje`);
+  }
+}
 
 type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 type DbOrTx = typeof db | Tx;
@@ -1280,6 +1308,9 @@ function scopeOf(
 app.get("/", async (c) =>
   guard(c, () => {
     const filters: SQL[] = [];
+    // Handlowiec bez `handlowy/wszystkie`: tylko SWOJE oferty (src/lib/sales-scope.ts).
+    const user = getUser(c);
+    if (restrictOffers(user)) filters.push(offerVisibleSql(salesScope(user))!);
     const status = c.req.query("status");
     if (status && (OFFER_STATUSES as readonly string[]).includes(status)) {
       filters.push(eq(schema.offers.status, status as OfferStatus));
@@ -1402,6 +1433,7 @@ app.post("/", async (c) => {
   const body = await readBody(c);
   return guard(c, () => {
     const head = parseOfferHead(body as Record<string, unknown>);
+    assertOfferLeadVisible(c, head.leadId);
     const user = getUser(c);
     const created = db.transaction((tx) => {
       /*
@@ -1490,6 +1522,7 @@ app.put("/:id", async (c) => {
       assertEditable(before);
       // Nagłówek scalamy z ISTNIEJĄCYM rekordem — pominięte pole zostaje.
       const head = parseOfferHead(body, before);
+      assertOfferLeadVisible(c, head.leadId, before.leadId);
       const offer = tx
         .update(schema.offers)
         .set({ ...head, updatedAt: new Date().toISOString() })

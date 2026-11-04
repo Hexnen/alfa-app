@@ -164,11 +164,11 @@ try {
     .run();
 
   const techCal = clientFor(makeUser("techcal", { "technical/kalendarz": "edit" }));
-  const salesCal = clientFor(makeUser("salescal", { "handlowy/kalendarz": "edit" }));
+  const salesCal = clientFor(makeUser("salescal", { "handlowy/kalendarz": "edit", "handlowy/wszystkie": "view" }));
   const contracts = clientFor(makeUser("contracts", { contracts: "edit" }));
   const realiz = clientFor(makeUser("realiz", { "technical/realizacje": "edit" }));
-  const leadsView = clientFor(makeUser("leads", { "handlowy/leady": "view" }));
-  const leadsCost = clientFor(makeUser("leadscost", { "handlowy/leady": "view", "technical/oferty-koszty": "view" }));
+  const leadsView = clientFor(makeUser("leads", { "handlowy/leady": "view", "handlowy/wszystkie": "view" }));
+  const leadsCost = clientFor(makeUser("leadscost", { "handlowy/leady": "view", "handlowy/wszystkie": "view", "technical/oferty-koszty": "view" }));
   const handlowcy = clientFor(makeUser("handlowcy", { handlowcy: "view" }));
   const technicy = clientFor(makeUser("technicy", { "technical/technicy": "edit" }));
   const none = clientFor(makeUser("none", { "cma/raporty": "view" }));

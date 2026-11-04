@@ -45,7 +45,7 @@ import { LeadBoard } from "@/components/sales/LeadBoard";
 import { LeadConvertDialog } from "@/components/sales/LeadConvertDialog";
 import { LeadDialog } from "@/components/sales/LeadDialog";
 import { LeadLostDialog } from "@/components/sales/LeadLostDialog";
-import { SalesScopeToggle, useSalesScope } from "@/components/sales/SalesScopeToggle";
+import { SalesScopeToggle, SalesUnlinkedNotice, useSalesScope } from "@/components/sales/SalesScopeToggle";
 import { usePerms } from "@/auth/permissions";
 import {
   getSalespeopleCatalog,
@@ -68,6 +68,7 @@ import {
   LEAD_STAGES,
   LEAD_STAGE_META,
   leadHref,
+  leadMissingLocation,
   fmtWhen,
   rottingTip,
   stagePillClass,
@@ -124,7 +125,7 @@ export function HandlowyLeady() {
   // Zakres „Moje / Wszyscy” jest WSPÓLNY dla całej sekcji Handlowy (jeden klucz
   // `alfa.handlowy.scope`), więc przełącznik na Leadach ustawia to samo, co na
   // Pulpicie, w Aktywnościach i w Kalendarzu.
-  const { scope, setScope, salespersonId: mySalespersonId, hidden: scopeHidden } = useSalesScope();
+  const { scope, setScope, salespersonId: mySalespersonId, hidden: scopeHidden, unlinked: scopeUnlinked, seesAll } = useSalesScope();
 
   const [view, setView] = useState<ViewMode>(() =>
     readStored(VIEW_KEY) === "list" ? "list" : "board"
@@ -331,6 +332,15 @@ export function HandlowyLeady() {
       setConvertLead(lead);
       return;
     }
+    if (leadMissingLocation(lead, stage)) {
+      // Od wizji wzwyż backend wymaga rodzaju obiektu i pinezki — zamiast błędu
+      // otwieramy edycję z docelowym etapem, żeby uzupełnić braki jednym zapisem.
+      setFormLead(lead);
+      setFormStage(stage);
+      setFormNonce((n) => n + 1);
+      setFormOpen(true);
+      return;
+    }
     const snapshot = columns;
     setColumns((cols) =>
       cols.map((col) => {
@@ -453,6 +463,7 @@ export function HandlowyLeady() {
           )}
         </div>
       </div>
+      {scopeUnlinked && <SalesUnlinkedNotice />}
 
       {!editable && <ReadOnlyBanner />}
 
@@ -472,8 +483,8 @@ export function HandlowyLeady() {
         <KpiTile
           label="Ważony abonament"
           value={formatCurrency(kpi.open?.weightedMonthly ?? 0)}
-          sub="MRR × prawdopodobieństwo"
-          tip="Szansa bez uzupełnionego P% liczy się jak zero — lejek nie obiecuje pieniędzy, których nikt nie oszacował."
+          sub="MRR × waga etapu"
+          tip="Abonament przemnożony przez wagę etapu: nowy 10%, kontakt 20%, wizja 40%, oferta 60%, negocjacje 80%."
           data-testid="leady-kpi-weighted"
         />
         <KpiTile
@@ -529,7 +540,9 @@ export function HandlowyLeady() {
           </SelectContent>
         </Select>
 
-        {scope === "all" && (
+        {/* Zwykły handlowiec ma scope="all" na sztywno, ale widzi tylko swój portfel —
+            filtr po kolegach dawałby wyłącznie puste wyniki. */}
+        {scope === "all" && seesAll && (
           <Select
             value={salespersonFilter === "all" ? "all" : String(salespersonFilter)}
             onValueChange={(v) =>
@@ -657,7 +670,6 @@ export function HandlowyLeady() {
                         <th className="px-2 py-3 text-left font-medium">Handlowiec</th>
                         <SortHeader label="Abonament" sortKey="estimatedMonthly" align="right" />
                         <th className="px-2 py-3 text-right font-medium">Wdrożenie</th>
-                        <th className="px-2 py-3 text-right font-medium">P%</th>
                         <SortHeader label="Zamknięcie" sortKey="expectedCloseDate" />
                         <SortHeader label="Następna aktywność" sortKey="nextActivityAt" />
                         <SortHeader label="Ostatni kontakt" sortKey="lastActivityAt" />
@@ -720,13 +732,6 @@ export function HandlowyLeady() {
                             <td className="px-2 py-3 text-right tabular-nums">
                               {lead.estimatedSetup != null ? (
                                 formatCurrency(lead.estimatedSetup)
-                              ) : (
-                                <span className="text-muted-foreground">—</span>
-                              )}
-                            </td>
-                            <td className="px-2 py-3 text-right tabular-nums">
-                              {lead.probability != null ? (
-                                `${lead.probability}%`
                               ) : (
                                 <span className="text-muted-foreground">—</span>
                               )}
@@ -795,6 +800,7 @@ export function HandlowyLeady() {
           mode={formLead ? "edit" : "create"}
           lead={formLead}
           defaultStage={formStage}
+          stageOverride={formLead ? formStage : undefined}
           defaultSalespersonId={mySalespersonId}
           onClose={() => setFormOpen(false)}
           onSaved={() => void reload()}

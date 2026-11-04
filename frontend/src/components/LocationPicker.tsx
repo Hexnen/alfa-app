@@ -361,7 +361,9 @@ export function LocationPicker({
       <div style={{ position: "relative" }}>
         <div style={{ display: "flex", gap: 8, alignItems: "stretch" }}>
           <input
-            style={{ ...inputStyle, flex: 1, width: "auto" }}
+            // minWidth 0: inaczej input w flexie trzyma szerokość wewnętrzną (~380 px)
+            // i na telefonie wypycha dialog w bok.
+            style={{ ...inputStyle, flex: 1, width: "auto", minWidth: 0 }}
             placeholder="Adres, link lub współrzędne"
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}

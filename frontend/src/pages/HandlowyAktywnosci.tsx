@@ -26,7 +26,7 @@ import {
   splitActivities,
   type ActivityGroup,
 } from "@/components/sales/ActivityList";
-import { SalesScopeToggle, useSalesScope } from "@/components/sales/SalesScopeToggle";
+import { SalesScopeToggle, SalesUnlinkedNotice, useSalesScope } from "@/components/sales/SalesScopeToggle";
 import { calendarApi, type CalendarEvent, type CalendarEventType } from "@/lib/api";
 import { SALES_CALENDAR } from "@/lib/calendar-config";
 import { DEPARTMENT_TYPE_ORDER, EVENT_TYPE_META, toDateStr } from "@/lib/calendar-labels";
@@ -54,7 +54,7 @@ export function HandlowyAktywnosci() {
   // Edycję wydarzeń handlowych daje kalendarz ALBO leady — dokładnie ta sama
   // reguła, co po stronie backendu (`canEditDepartment`).
   const editable = SALES_CALENDAR.editTabs.some((t) => canEdit(t));
-  const { scope, setScope, salespersonId, hidden: scopeHidden } = useSalesScope();
+  const { scope, setScope, salespersonId, hidden: scopeHidden, unlinked: scopeUnlinked } = useSalesScope();
 
   const [events, setEvents] = useState<CalendarEvent[]>([]);
   const [loading, setLoading] = useState(false);
@@ -162,6 +162,7 @@ export function HandlowyAktywnosci() {
           )}
         </div>
       </div>
+      {scopeUnlinked && <SalesUnlinkedNotice />}
 
       {!editable && <ReadOnlyBanner />}
 

@@ -15,6 +15,7 @@ import { CALENDAR_EVENT_STATUSES, CALENDAR_EVENT_TYPES, CALENDAR_SERIES_FREQS, t
 import { ApiError, STATUS_LABELS, TYPE_LABELS } from "../calendar-labels.js";
 import { parseInput, type ParsedInput } from "../calendar-mutations.js";
 import { conflictEventIds, listActiveTechnicians, loadEvent, loadEvents, loadNotes, techName } from "../calendar-queries.js";
+import { assertEventAccess } from "../calendar-scope.js";
 import { ASSISTANT_DEFAULTS, type AssistantSettingsValues } from "./assistantConfig.js";
 import {
   CHANGES_MAX,
@@ -469,6 +470,19 @@ export type CalendarActions = ReturnType<typeof buildCalendarActions>;
  * Reguły kalendarza działają jako defaults.
  */
 export function buildCalendarTools(_user: User, config: Partial<ToolsConfig> = {}) {
+  /**
+   * Asystent pracuje na kalendarzu technicznym, ale `get_event`/`show_events` biorą
+   * dowolne id — wydarzenie spoza zasięgu użytkownika (inny dział albo cudze
+   * handlowe, src/lib/calendar-scope.ts + src/lib/sales-scope.ts) udaje nieistniejące.
+   */
+  const visibleToUser = (e: { id: number; department: string }): boolean => {
+    try {
+      assertEventAccess(_user, e, "view");
+      return true;
+    } catch {
+      return false;
+    }
+  };
   const actions = buildCalendarActions(config);
   const { cfg } = actions;
   const disabled = new Set(cfg.disabledTools);
@@ -684,7 +698,8 @@ export function buildCalendarTools(_user: User, config: Partial<ToolsConfig> = {
       description: `Pełne dane wydarzenia (opis, technicy, seria, usunięte) + ostatnie ${GET_EVENT_NOTES} notatek z dziennika.`,
       inputSchema: z.object({ eventId: zId }),
       execute: async ({ eventId }) => {
-        const e = loadEvent(db, eventId);
+        const loadedEv = loadEvent(db, eventId);
+        const e = loadedEv && visibleToUser(loadedEv) ? loadedEv : null;
         if (!e) return { error: `Wydarzenie #${eventId} nie istnieje — użyj list_events` };
         const b = briefOfEvent(e);
         return {
@@ -730,7 +745,7 @@ export function buildCalendarTools(_user: User, config: Partial<ToolsConfig> = {
       execute: async ({ eventIds, title, note, suggestActions, groupBy, range }) => {
         if (range && range.to <= range.from) return { error: "range.to musi być późniejsze niż range.from" };
         // loadEvents zwraca też usunięte (soft-delete) — pokazujemy je z deleted:true.
-        const loaded = loadEvents(db, eventIds);
+        const loaded = loadEvents(db, eventIds).filter(visibleToUser);
         const found = new Set(loaded.map((e) => e.id));
         const missing = eventIds.filter((id) => !found.has(id));
         const events = [...loaded]

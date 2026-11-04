@@ -63,6 +63,38 @@ export interface VersionUpdate {
  */
 export const UPDATES_CURRENT: VersionUpdate[] = [
   {
+    version: "1.23.0",
+    date: "2026-11-04",
+    title: "Handlowy: każdy widzi swoje",
+    entries: [
+      {
+        text: "Każdy handlowiec widzi tylko swoje szanse, kontakty, wydarzenia i oferty, a kierownik z dodatkowym uprawnieniem widzi cały zespół",
+        type: "feat",
+        module: "handlowy",
+      },
+      {
+        text: "Nową szansę zakłada się po NIP-ie, a program od razu pokazuje, czy klient jest już w kartotece i kto go prowadzi",
+        type: "feat",
+        module: "handlowy",
+      },
+      {
+        text: "Rodzaj obiektu i pinezka są wymagane od etapu wizji, zamiast uzupełniania ich po fakcie",
+        type: "tweak",
+        module: "handlowy",
+      },
+      {
+        text: "Pole „Szansa (%)” zniknęło, a prognoza liczy się z etapu szansy",
+        type: "tweak",
+        module: "handlowy",
+      },
+      {
+        text: "Formularze i karty Handlowego mieszczą się na ekranie telefonu, bez przewijania na boki",
+        type: "fix",
+        module: "handlowy",
+      },
+    ],
+  },
+  {
     version: "1.21.0–1.22.2",
     date: "2026-11-02",
     title: "Prace serwisowe i kopia bazy",

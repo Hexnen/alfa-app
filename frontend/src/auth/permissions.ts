@@ -47,6 +47,10 @@ export const TABS: TabDef[] = [
   { key: "handlowy/kontakty", label: "Kontakty", group: "Handlowy" },
   { key: "handlowy/aktywnosci", label: "Aktywności", group: "Handlowy" },
   { key: "handlowy/kalendarz", label: "Kalendarz", group: "Handlowy" },
+  // NIE ekran, tylko zasięg: bez tego klucza handlowiec widzi wyłącznie SWOJE szanse,
+  // kontakty i wydarzenia (src/lib/sales-scope.ts, docs/HANDLOWY-WIDOCZNOSC.md).
+  // Kierownik działu dostaje go na `view` — poziom `edit` niczego więcej nie daje.
+  { key: "handlowy/wszystkie", label: "Widzi cały dział (kierownik)", group: "Handlowy" },
   // Mini-Kadry sekcji: godziny WŁASNEGO działu (lustro src/lib/auth/permissions.ts).
   // Klucz nie otwiera Kadr — daje wgląd i edycję wyłącznie we wpisy działów
   // swojej sekcji (zawężenie po stronie backendu: src/lib/hr-scope.ts).
@@ -111,7 +115,7 @@ const TAB_KEY_SET = new Set(TABS.map((t) => t.key));
  * danych wewnątrz innej zakładki. Nie wolno po nich nawigować ani ich
  * dopasowywać do adresu, bo `AccessGuard` odesłałby użytkownika donikąd.
  */
-const NON_NAVIGABLE_KEYS = new Set(["technical/oferty-koszty", "cma/dane-wrazliwe"]);
+const NON_NAVIGABLE_KEYS = new Set(["technical/oferty-koszty", "cma/dane-wrazliwe", "handlowy/wszystkie"]);
 
 /**
  * Mapuje ścieżkę SPA na klucz zakładki. Ścieżki szczegółowe bez własnego

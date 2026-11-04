@@ -297,7 +297,7 @@ try {
     const forced = await tech("GET", "/activity/recent?entityType=hr_payroll");
     ok("?entityType=hr_payroll nie wyciąga Kadr", (forced.data as { entityType: string }[]).every((e) => e.entityType === "calendar_event"), forced.data);
 
-    const sales = clientFor(makeUser("hkal", { "handlowy/kalendarz": "view" }));
+    const sales = clientFor(makeUser("hkal", { "handlowy/kalendarz": "view", "handlowy/wszystkie": "view" }));
     const s = await sales("GET", "/activity/recent?department=handlowy&limit=500");
     const srows = s.data as { entityId: number }[];
     ok("handlowy/kalendarz → feed handlowy 200", s.status === 200, s);
@@ -311,7 +311,7 @@ try {
   // Kontakty: wydarzenia osoby (B #6)
   // -------------------------------------------------------------------------
   {
-    const kont = clientFor(makeUser("kontakty", { "handlowy/kontakty": "view" }));
+    const kont = clientFor(makeUser("kontakty", { "handlowy/kontakty": "view", "handlowy/wszystkie": "view" }));
     const r = await kont("GET", `/contacts/${contact.id}`);
     const evs = ((r.data as { events?: { id: number }[] })?.events ?? []).map((e) => e.id);
     ok("handlowy/kontakty → karta kontaktu z wydarzeniem handlowym", r.status === 200 && evs.includes(evSales.id), r);

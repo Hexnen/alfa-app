@@ -102,6 +102,14 @@ import {
 import { suggestObjectsForEmails } from "../lib/mail-object-match.js";
 import { copyCalendarNoteToObject, objectNoteIdsForCalendarNotes } from "../lib/object-notes.js";
 import { canEdit, canView } from "../lib/auth/permissions.js";
+import {
+  assertLeadVisible,
+  canSeeContact,
+  contactVisibleSql,
+  eventVisibleSql,
+  filterVisibleEventIds,
+  salesScope,
+} from "../lib/sales-scope.js";
 import { loadWeatherEvents, weatherBriefs, weatherDetail, type WeatherBrief } from "../lib/weather.js";
 import calendarFilterSetsRoutes from "./calendar-filter-sets.js";
 import calendarDayRouteRoutes from "./calendar-day-route.js";
@@ -194,6 +202,29 @@ function filterIdsByDepartments(ids: number[], departments: readonly CalendarDep
 }
 
 /**
+ * Powiązania wydarzenia handlowego (szansa, osoba kontaktowa) muszą należeć do
+ * zasięgu handlowca (src/lib/sales-scope.ts) — inaczej dało się podpiąć cudzą
+ * szansę i przez nią „zobaczyć” jej wydarzenia. Przy edycji sprawdzamy wyłącznie
+ * ZMIENIONE powiązania: własne wydarzenie na szansie kolegi da się dalej edytować.
+ */
+function assertSalesRefs(
+  user: User,
+  input: { leadId: number | null; contactId: number | null },
+  before?: { leadId: number | null; contactId: number | null }
+): void {
+  if (input.leadId != null && input.leadId !== before?.leadId) {
+    try {
+      assertLeadVisible(user, input.leadId);
+    } catch {
+      throw new ApiError(400, `Szansa #${input.leadId} nie istnieje`);
+    }
+  }
+  if (input.contactId != null && input.contactId !== before?.contactId && !canSeeContact(user, input.contactId)) {
+    throw new ApiError(400, `Osoba kontaktowa #${input.contactId} nie istnieje`);
+  }
+}
+
+/**
  * Sygnał „kalendarz się zmienił" dla otwartych kart (src/lib/calendar-live.ts).
  * WOŁAĆ PO commicie transakcji — subskrybent od razu czyta bazę.
  *
@@ -241,6 +272,12 @@ app.get("/live", (c) => {
     return handleError(c, error, "subskrypcji zmian kalendarza");
   }
   const allowed = new Set<CalendarDepartment>(departments);
+  // Handlowiec bez `handlowy/wszystkie` dostaje sygnały wyłącznie o SWOICH wydarzeniach
+  // handlowych (src/lib/sales-scope.ts) — `ids` przycięte do widocznych, a sygnał bez
+  // żadnego widocznego id w ogóle nie wychodzi. Ograniczenie: wydarzenie, które przestało
+  // być „moje” (np. przepisane na kolegę), nie wyśle sygnału — karta odświeży je przy
+  // następnym przeładowaniu zakresu.
+  const restricted = !salesScope(user).all;
   return streamChangeFeed<CalendarChange>(c, {
     event: "calendar",
     ready: { departments, ts: Date.now() },
@@ -248,6 +285,12 @@ app.get("/live", (c) => {
     subscribe: (emit) =>
       subscribeCalendarChanges((change) => {
         if (!allowed.has(change.department)) return;
+        if (restricted && change.department === "handlowy") {
+          const visible = filterVisibleEventIds(user, change.ids);
+          if (visible.length === 0) return;
+          emit({ ...change, ids: visible });
+          return;
+        }
         emit(change);
       }),
   });
@@ -291,6 +334,9 @@ app.get("/events", (c) => {
     const protocolFilter = c.req.query("protocol") || "";
 
     const conds = [inArray(schema.calendarEvents.department, [...departments])];
+    // Wewnątrz działu handlowego: tylko „moje” wydarzenia (src/lib/sales-scope.ts).
+    const ownScope = eventVisibleSql(salesScope(user));
+    if (ownScope) conds.push(ownScope);
     if (!includeDeleted) conds.push(isNull(schema.calendarEvents.deletedAt));
     // Nachodzenie na zakres: start < to AND end > from (porównanie leksykalne ISO działa
     // także między "YYYY-MM-DD" a "YYYY-MM-DDTHH:MM").
@@ -391,11 +437,12 @@ const NOTES_SEARCH_MAX = 50;
 app.get("/notes/search", (c) => {
   try {
     // Wyszukiwarka wydaje treść notatki i tytuł wydarzenia — zawężamy do widocznych działów.
-    const departments = departmentsFromQuery(c, getUser(c));
+    const user = getUser(c);
+    const departments = departmentsFromQuery(c, user);
     const q = (c.req.query("q") || "").trim().slice(0, 200);
     const rawLimit = Number(c.req.query("limit"));
     const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, NOTES_SEARCH_MAX) : 20;
-    return c.json({ success: true, data: searchNotes(db, q, limit, departments) });
+    return c.json({ success: true, data: searchNotes(db, q, limit, departments, eventVisibleSql(salesScope(user))) });
   } catch (error) {
     return handleError(c, error, "wyszukiwania notatek");
   }
@@ -785,6 +832,7 @@ app.post("/events", async (c) => {
     if (!canEditDepartment(user, input.department)) {
       throw new ApiError(403, "Brak uprawnień do tworzenia wydarzeń tego działu");
     }
+    assertSalesRefs(user, input);
     const result = db.transaction((tx) => createEvent(tx, input, { user }));
     const first = loadEvent(db, result.firstId)!;
     publishChange(c, "created", input.department, [result.firstId], user);
@@ -812,6 +860,7 @@ app.put("/events/:id", async (c) => {
     const row = eventForAccess(id, user, "edit");
     const body = await c.req.json().catch(() => null);
     const input = parseInput(body);
+    assertSalesRefs(user, input, row);
     const affected = db.transaction((tx) => updateEvent(tx, id, input, scope, { user }));
     const ev = loadEvent(db, id)!;
     publishChange(c, "updated", asDepartment(row.department), affected.length ? affected : [id], user);
@@ -880,7 +929,8 @@ app.post("/events/:id/restore", (c) => {
 
 app.get("/conflicts", (c) => {
   try {
-    const departments = departmentsFromQuery(c, getUser(c));
+    const user = getUser(c);
+    const departments = departmentsFromQuery(c, user);
     const technicianIds = parseIdList(c.req.query("technicianIds"));
     const salespersonIds = parseIdList(c.req.query("salespersonIds"));
     const startAt = (c.req.query("startAt") || "").trim();
@@ -892,7 +942,10 @@ app.get("/conflicts", (c) => {
     // Zapytanie wspólne z asystentem AI (src/lib/calendar-queries.ts) — zachowanie bez zmian.
     // Kolidujące wydarzenie z niewidocznego działu nie ma prawa się pokazać, więc
     // wynik przechodzi jeszcze przez filtr działów.
-    const ids = filterIdsByDepartments(conflictEventIds(db, { technicianIds, salespersonIds, startAt, endAt, excludeId }), departments);
+    const ids = filterVisibleEventIds(
+      user,
+      filterIdsByDepartments(conflictEventIds(db, { technicianIds, salespersonIds, startAt, endAt, excludeId }), departments)
+    );
     // conflictKind: "urlop" = technik na urlopie (osobny komunikat na froncie), "event" = zwykła kolizja
     const data = loadEvents(db, ids).map((e) => ({ ...e, conflictKind: e.type === "urlop" ? "urlop" : "event" }));
     return c.json({ success: true, data });
@@ -922,7 +975,8 @@ app.get("/weather", async (c) => {
     for (const id of requested) items[String(id)] = null;
     // Klucze zostają dla wszystkich pytanych id (front nie ponawia), ale pogodę
     // liczymy wyłącznie dla wydarzeń z widocznych działów.
-    const ids = filterIdsByDepartments(requested, requestDepartments(getUser(c)));
+    const user = getUser(c);
+    const ids = filterVisibleEventIds(user, filterIdsByDepartments(requested, requestDepartments(user)));
     if (ids.length === 0) return c.json({ success: true, data: { items, retry: [] } });
 
     const events = loadWeatherEvents(ids, db);
@@ -1007,6 +1061,8 @@ app.get("/availability", (c) => {
           and(
             eq(schema.calendarEvents.type, "urlop"),
             eq(schema.calendarEvents.department, "handlowy"),
+            // Handlowiec widzi tylko SWOJE urlopy (src/lib/sales-scope.ts).
+            eventVisibleSql(salesScope(user)),
             isNull(schema.calendarEvents.deletedAt),
             ne(schema.calendarEvents.status, "cancelled"),
             lt(schema.calendarEvents.startAt, to),
@@ -1084,7 +1140,8 @@ app.get("/objects/:objectId/events", (c) => {
   const objectId = Number(c.req.param("objectId"));
   if (!Number.isInteger(objectId)) return c.json({ success: false, error: "Nieprawidłowe id obiektu" }, 400);
   try {
-    const departments = departmentsFromQuery(c, getUser(c));
+    const user = getUser(c);
+    const departments = departmentsFromQuery(c, user);
     const ids = db
       .select({ id: schema.calendarEvents.id })
       .from(schema.calendarEvents)
@@ -1092,7 +1149,8 @@ app.get("/objects/:objectId/events", (c) => {
         and(
           eq(schema.calendarEvents.objectId, objectId),
           isNull(schema.calendarEvents.deletedAt),
-          inArray(schema.calendarEvents.department, [...departments])
+          inArray(schema.calendarEvents.department, [...departments]),
+          eventVisibleSql(salesScope(user))
         )
       )
       .orderBy(desc(schema.calendarEvents.startAt), desc(schema.calendarEvents.id))
@@ -1173,6 +1231,9 @@ app.get("/pick/contacts", (c) => {
       .where(and(eq(schema.leads.id, leadId), isNull(schema.leads.deletedAt)))
       .get();
     if (!lead) throw new ApiError(404, "Szansa nie istnieje");
+    // Cudza szansa = jak nieistniejąca; z własnej — tylko kontakty w zasięgu handlowca.
+    assertLeadVisible(user, lead.id);
+    const contactScope = contactVisibleSql(salesScope(user));
     const k = schema.contacts;
     const rows = db
       .select({
@@ -1189,9 +1250,12 @@ app.get("/pick/contacts", (c) => {
       })
       .from(k)
       .where(
-        lead.contractorId != null
-          ? or(eq(k.leadId, leadId), eq(k.contractorId, lead.contractorId))
-          : eq(k.leadId, leadId)
+        and(
+          lead.contractorId != null
+            ? or(eq(k.leadId, leadId), eq(k.contractorId, lead.contractorId))
+            : eq(k.leadId, leadId),
+          contactScope
+        )
       )
       .orderBy(desc(k.isPrimary), asc(k.lastName), asc(k.firstName))
       .all()

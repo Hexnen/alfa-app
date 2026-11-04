@@ -19,8 +19,16 @@ import { Hono, type Context } from "hono";
 import { and, asc, desc, eq, inArray, like, ne, or, sql, type SQL } from "drizzle-orm";
 import { db, schema } from "../db/index.js";
 import { getUser } from "../middleware/auth.js";
+import type { User } from "../db/schema.js";
 import { canView } from "../lib/auth/permissions.js";
 import { viewableDepartments } from "../lib/calendar-scope.js";
+import {
+  assertContactVisible,
+  assertLeadVisible,
+  contactVisibleSql,
+  eventVisibleSql,
+  salesScope,
+} from "../lib/sales-scope.js";
 import { ApiError } from "../lib/calendar-labels.js";
 import { logActivity } from "../lib/activity-log.js";
 import { loadEvents } from "../lib/calendar-queries.js";
@@ -132,6 +140,9 @@ function withNames(rows: (typeof schema.contacts.$inferSelect)[]) {
 app.get("/", async (c) => {
   try {
     const conditions: SQL[] = [];
+    // Handlowiec bez `handlowy/wszystkie` widzi wyłącznie SWOJE kontakty (src/lib/sales-scope.ts).
+    const own = contactVisibleSql(salesScope(getUser(c)));
+    if (own) conditions.push(own);
     const q = (c.req.query("q") || "").trim();
     if (q) {
       // identity-ok: szukajka listy — wynik trafia na ekran, nie do złączenia.
@@ -199,6 +210,7 @@ app.get("/:id{[0-9]+}", async (c) => {
     const id = idParam(c);
     const row = db.select().from(schema.contacts).where(eq(schema.contacts.id, id)).get();
     if (!row) throw new ApiError(404, "Kontakt nie istnieje");
+    assertContactVisible(getUser(c), id);
     // Wydarzenia z tą osobą — tylko z działów, które użytkownik ogląda w
     // kalendarzu, plus handlowe dla właściciela Kontaktów (historia rozmów
     // z osobą jest częścią karty kontaktu). Kartoteki kontrahenta/obiektu też
@@ -215,7 +227,9 @@ app.get("/:id{[0-9]+}", async (c) => {
             and(
               eq(schema.calendarEvents.contactId, id),
               sql`${schema.calendarEvents.deletedAt} is null`,
-              inArray(schema.calendarEvents.department, [...departments] as ("technical" | "handlowy")[])
+              inArray(schema.calendarEvents.department, [...departments] as ("technical" | "handlowy")[]),
+              // …a z handlowych tylko SWOJE (src/lib/sales-scope.ts).
+              eventVisibleSql(salesScope(user))
             )
           )
           .orderBy(desc(schema.calendarEvents.startAt))
@@ -270,8 +284,24 @@ function parseContact(b: Record<string, unknown>, partial: boolean): ContactPatc
   return out;
 }
 
-/** Powiązania muszą istnieć — inaczej kontakt wisiałby przy nieistniejącym bycie. */
-function assertRefs(refs: { contractorId?: number | null; leadId?: number | null; objectId?: number | null }) {
+/**
+ * Powiązania muszą istnieć — inaczej kontakt wisiałby przy nieistniejącym bycie.
+ * Szansa musi też być w zasięgu handlowca (src/lib/sales-scope.ts): podpięcie kontaktu
+ * pod cudzą szansę dawałoby wgląd w jej kontrahenta. Przy edycji sprawdzamy tylko
+ * ZMIENIONĄ szansę (`unchangedLeadId`).
+ */
+function assertRefs(
+  refs: { contractorId?: number | null; leadId?: number | null; objectId?: number | null },
+  user?: User,
+  unchangedLeadId?: number | null
+) {
+  if (user && refs.leadId != null && refs.leadId !== unchangedLeadId) {
+    try {
+      assertLeadVisible(user, refs.leadId);
+    } catch {
+      throw new ApiError(400, `Szansa #${refs.leadId} nie istnieje`);
+    }
+  }
   if (refs.contractorId != null) {
     const r = db.select({ id: schema.contractors.id }).from(schema.contractors).where(eq(schema.contractors.id, refs.contractorId)).get();
     if (!r) throw new ApiError(400, `Kontrahent #${refs.contractorId} nie istnieje`);
@@ -294,7 +324,7 @@ app.post("/", async (c) => {
     if (patch.contractorId == null && patch.leadId == null && patch.objectId == null) {
       throw new ApiError(400, "Kontakt musi być powiązany z kontrahentem, szansą albo obiektem");
     }
-    assertRefs(patch);
+    assertRefs(patch, user);
 
     const id = db.transaction((tx) => {
       if (patch.isPrimary && patch.contractorId != null) clearPrimary(tx, patch.contractorId, null);
@@ -351,9 +381,10 @@ app.put("/:id{[0-9]+}", async (c) => {
     const id = idParam(c);
     const before = db.select().from(schema.contacts).where(eq(schema.contacts.id, id)).get();
     if (!before) throw new ApiError(404, "Kontakt nie istnieje");
+    assertContactVisible(user, id);
     const b = await body(c);
     const patch = parseContact(b, true);
-    assertRefs(patch);
+    assertRefs(patch, user, before.leadId);
 
     const contractorId = patch.contractorId !== undefined ? patch.contractorId : before.contractorId;
     const leadId = patch.leadId !== undefined ? patch.leadId : before.leadId;
@@ -393,6 +424,7 @@ app.delete("/:id{[0-9]+}", async (c) => {
     const id = idParam(c);
     const row = db.select().from(schema.contacts).where(eq(schema.contacts.id, id)).get();
     if (!row) throw new ApiError(404, "Kontakt nie istnieje");
+    assertContactVisible(user, id);
 
     const used = db
       .select({ n: sql<number>`count(*)` })

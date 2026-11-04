@@ -211,17 +211,41 @@ export function rottingTip(
 }
 
 /**
- * Wartość ważona: abonament miesięczny przemnożony przez prawdopodobieństwo.
- * Szansa bez P% liczy się jak 0 — inaczej lejek obiecywałby pieniądze,
- * których nikt nie oszacował.
+ * Waga etapu (%) do ważonego MRR — zastąpiła ręczne „Szansa (%)” (2026-11-02,
+ * docs/HANDLOWY-NOWA-SZANSA.md). Lustro `LEAD_STAGE_WEIGHT` z src/routes/leads.ts.
  */
-export function weightedValue(
-  lead: Pick<Lead, "estimatedMonthly" | "probability">
-): number {
+export const LEAD_STAGE_WEIGHT: Record<LeadStage, number> = {
+  nowy: 10,
+  kontakt: 20,
+  wizja: 40,
+  oferta: 60,
+  negocjacje: 80,
+  wygrany: 100,
+  przegrany: 0,
+};
+
+/** Etapy, od których szansa wymaga rodzaju obiektu i pinezki (lustro backendu). */
+export const LEAD_LOCATION_REQUIRED_STAGES: readonly LeadStage[] = ["wizja", "oferta", "negocjacje", "wygrany"];
+
+/**
+ * Czy przejście na `stage` zablokuje backend z braku rodzaju obiektu / pinezki.
+ * Kanban i stepper karty otwierają wtedy edycję zamiast strzelać w 400.
+ */
+export function leadMissingLocation(
+  lead: Pick<Lead, "objectKind" | "mapsUrl" | "lat" | "lng">,
+  stage: LeadStage
+): boolean {
+  if (!LEAD_LOCATION_REQUIRED_STAGES.includes(stage)) return false;
+  const pin = !!lead.mapsUrl?.trim() || (lead.lat != null && lead.lng != null);
+  return !lead.objectKind?.trim() || !pin;
+}
+
+/** Wartość ważona: abonament miesięczny przemnożony przez wagę etapu. */
+export function weightedValue(lead: Pick<Lead, "estimatedMonthly" | "stage">): number {
   const monthly = Number(lead.estimatedMonthly ?? 0);
-  const p = Number(lead.probability ?? 0);
-  if (!monthly || !p) return 0;
-  return (monthly * p) / 100;
+  const w = LEAD_STAGE_WEIGHT[lead.stage] ?? 0;
+  if (!monthly || !w) return 0;
+  return (monthly * w) / 100;
 }
 
 /** Ikona „szansa zamknięta bez sprzedaży" — używana przez oś czasu i listy. */

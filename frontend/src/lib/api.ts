@@ -10125,7 +10125,7 @@ export interface Lead {
   estimatedMonthly: number | null;
   /** Jednorazowe wdrożenie (montaż, sprzęt). */
   estimatedSetup: number | null;
-  /** Prawdopodobieństwo 0–100 (do wartości ważonej). */
+  /** Dawne „Szansa (%)” — kolumna została w bazie, UI jej nie pokazuje ani nie wysyła. */
   probability: number | null;
   /** YYYY-MM-DD */
   expectedCloseDate: string | null;
@@ -10215,7 +10215,7 @@ export interface LeadsSummary {
   count: number;
   monthly: number;
   setup: number;
-  /** MRR przemnożony przez `probability` (szanse bez P% liczą się jak 0). */
+  /** MRR przemnożony przez wagę etapu (`LEAD_STAGE_WEIGHT`). */
   weightedMonthly: number;
 }
 
@@ -10259,6 +10259,18 @@ export interface LeadInput {
   salespersonId?: number | null;
   objectId?: number | null;
   notes?: string | null;
+  /** NIP kontrahenta — dowód przy podpinaniu klienta spoza własnego portfela (nie zapisywany). */
+  contractorNip?: string | null;
+  /** Prospekt bez NIP-u (osoba prywatna) — tylko walidacja, nie zapisywane. */
+  privatePerson?: boolean;
+}
+
+/** `GET /leads/nip-check/:nip` — minimum o kliencie z tym NIP-em (ponad widocznością). */
+export interface LeadNipCheck {
+  nip: string;
+  contractor: { id: number; name: string; city: string | null; active: boolean; mine: boolean } | null;
+  /** Otwarte szanse z tym klientem; `id`/`title` tylko dla widocznych pytającemu. */
+  openLeads: { id: number | null; title: string | null; stage: LeadStage; salespersonName: string | null; mine: boolean }[];
 }
 
 /**
@@ -10435,6 +10447,12 @@ export const leadsApi = {
       method: "POST",
       body: JSON.stringify(data),
     });
+  },
+
+  /** Kto to jest po NIP-ie: kontrahent w kartotece + otwarte szanse (duplikaty). */
+  async nipCheck(nip: string, excludeLeadId?: number) {
+    const q = excludeLeadId ? `?excludeLeadId=${excludeLeadId}` : "";
+    return request<ApiResponse<LeadNipCheck>>(`/leads/nip-check/${nip}${q}`);
   },
 
   async update(id: number, data: Partial<LeadInput>) {

@@ -4,7 +4,7 @@
  * i narzędzia asystenta AI (src/lib/ai/calendarTools.ts). Zachowanie 1:1 z
  * dotychczasowym GET /calendar/conflicts.
  */
-import { and, asc, desc, eq, gt, inArray, isNull, lt, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, lt, ne, sql, type SQL } from "drizzle-orm";
 import { alias } from "drizzle-orm/sqlite-core";
 import { db, schema } from "../db/index.js";
 import type { DbOrTx } from "./activity-log.js";
@@ -596,7 +596,14 @@ export function loadNotes(dbx: DbOrTx, eventId: number, limit = 500): Note[] {
  * wyszukiwarka notatek byłaby najprostszą drogą do cudzych danych (treść notatki
  * i tytuł wydarzenia w jednym wierszu).
  */
-export function searchNotes(dbx: DbOrTx, q: string, limit = 20, departments?: readonly CalendarDepartment[]): NoteBrief[] {
+export function searchNotes(
+  dbx: DbOrTx,
+  q: string,
+  limit = 20,
+  departments?: readonly CalendarDepartment[],
+  /** Dodatkowy warunek na `calendar_events` — zawężenie wierszowe handlowca (src/lib/sales-scope.ts). */
+  eventScope?: SQL
+): NoteBrief[] {
   const conds = [
     isNull(schema.calendarEventNotes.deletedAt),
     isNull(schema.calendarEvents.deletedAt),
@@ -606,6 +613,7 @@ export function searchNotes(dbx: DbOrTx, q: string, limit = 20, departments?: re
     if (departments.length === 0) return [];
     conds.push(inArray(schema.calendarEvents.department, [...departments]));
   }
+  if (eventScope) conds.push(eventScope);
   const needle = q.trim().toLowerCase();
   if (needle) {
     const pattern = `%${needle.replace(/[%_]/g, (ch) => `\\${ch}`)}%`;

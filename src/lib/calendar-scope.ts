@@ -16,6 +16,7 @@ import type { User } from "../db/schema.js";
 import { CALENDAR_DEPARTMENTS, type CalendarDepartment } from "../db/schema.js";
 import { canEdit, canView, isAdmin } from "./auth/permissions.js";
 import { ApiError } from "./calendar-labels.js";
+import { canSeeEventRow } from "./sales-scope.js";
 
 type ScopeUser = Pick<User, "role" | "permissions">;
 
@@ -101,13 +102,19 @@ export function departmentsFromQuery(c: Context, user: ScopeUser): CalendarDepar
  * inaczej „brak dostępu” dałoby się wykryć po tym, który błąd wróci.
  */
 export function assertEventAccess(
-  user: ScopeUser,
-  ev: { department: string | null | undefined },
+  user: ScopeUser & Pick<User, "id">,
+  ev: { id: number; department: string | null | undefined },
   mode: "view" | "edit"
 ): void {
   const dept = asDepartment(ev.department);
   if (!canViewDepartment(user, dept)) {
     throw new ApiError(403, "Brak dostępu do wydarzeń tego działu");
+  }
+  // Wewnątrz działu handlowego: handlowiec widzi i zmienia wyłącznie SWOJE wydarzenia
+  // (src/lib/sales-scope.ts). Cudze = 404, jak nieistniejące — sprawdzane PRZED prawem
+  // edycji, żeby po kodzie błędu nie dało się poznać, że wydarzenie istnieje.
+  if (dept === "handlowy" && !canSeeEventRow(user, ev.id)) {
+    throw new ApiError(404, "Wydarzenie nie istnieje");
   }
   if (mode === "edit" && !canEditDepartment(user, dept)) {
     throw new ApiError(403, "Brak uprawnień do edycji wydarzeń tego działu");

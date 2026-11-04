@@ -95,6 +95,8 @@ import {
   rottingTip,
   stagePillClass,
   weightedValue,
+  LEAD_STAGE_WEIGHT,
+  leadMissingLocation,
 } from "@/lib/sales-labels";
 import { cn, formatCurrency, formatDate } from "@/lib/utils";
 
@@ -131,6 +133,8 @@ export function HandlowyLeadDetails() {
   const [notesBusy, setNotesBusy] = useState(false);
 
   const [editOpen, setEditOpen] = useState(false);
+  /** Etap, na który handlowiec próbował przejść bez lokalizacji (otwiera edycję). */
+  const [editStage, setEditStage] = useState<LeadStage | undefined>(undefined);
   const [lostOpen, setLostOpen] = useState(false);
   const [convertOpen, setConvertOpen] = useState(false);
   const [contactFormOpen, setContactFormOpen] = useState(false);
@@ -184,6 +188,13 @@ export function HandlowyLeadDetails() {
     }
     if (stage === "wygrany") {
       setConvertOpen(true);
+      return;
+    }
+    if (leadMissingLocation(lead, stage)) {
+      // Backend i tak by odmówił (od wizji wzwyż: rodzaj obiektu + pinezka) —
+      // otwieramy edycję z docelowym etapem, braki uzupełnia się jednym zapisem.
+      setEditStage(stage);
+      setEditOpen(true);
       return;
     }
     setBusyStage(true);
@@ -484,7 +495,7 @@ export function HandlowyLeadDetails() {
 
       <div className="grid gap-4 lg:grid-cols-3">
         {/* --- Lewa kolumna: praca --- */}
-        <div className="space-y-4 lg:col-span-2">
+        <div className="min-w-0 space-y-4 lg:col-span-2">
           <Card>
             <CardContent className="p-4">
               <Section icon={Clock} title="Następny krok" id="lead-next">
@@ -636,7 +647,7 @@ export function HandlowyLeadDetails() {
         </div>
 
         {/* --- Prawa kolumna: fakty --- */}
-        <div className="space-y-4">
+        <div className="min-w-0 space-y-4">
           <Card>
             <CardContent className="space-y-4 p-4">
               <Section icon={Users} title="Klient" id="lead-client">
@@ -730,8 +741,10 @@ export function HandlowyLeadDetails() {
                     label="Wdrożenie"
                     value={lead.estimatedSetup != null ? formatCurrency(lead.estimatedSetup) : "—"}
                   />
-                  <Row label="Prawdopodobieństwo" value={lead.probability != null ? `${lead.probability}%` : "—"} />
-                  <Row label="Ważony abonament" value={`${formatCurrency(weighted)}/mies.`} />
+                  <Row
+                    label={`Ważony abonament (etap ${LEAD_STAGE_WEIGHT[lead.stage]}%)`}
+                    value={`${formatCurrency(weighted)}/mies.`}
+                  />
                   <Row
                     label="Przewidywane zamknięcie"
                     value={lead.expectedCloseDate ? formatDate(lead.expectedCloseDate) : "—"}
@@ -890,7 +903,11 @@ export function HandlowyLeadDetails() {
           open={editOpen}
           mode="edit"
           lead={lead}
-          onClose={() => setEditOpen(false)}
+          stageOverride={editStage}
+          onClose={() => {
+            setEditOpen(false);
+            setEditStage(undefined);
+          }}
           onSaved={() => void load()}
         />
       )}

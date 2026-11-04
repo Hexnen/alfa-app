@@ -13,7 +13,10 @@
  *     obiektu i feedu ICS (który chodzi POZA sesją, po tokenie),
  *   • `handlowy/leady: edit` daje prawo edycji kalendarza handlowego (planowanie
  *     następnej aktywności jest częścią pracy na szansie),
- *   • zmiana działu istniejącego wydarzenia jest zabroniona (400).
+ *   • zmiana działu istniejącego wydarzenia jest zabroniona (400),
+ *   • WEWNĄTRZ działu handlowego każdy handlowiec widzi tylko SWOJE szanse, kontakty
+ *     i wydarzenia, a admin i klucz `handlowy/wszystkie` — wszystko; konto handlowe bez
+ *     przypiętego handlowca widzi pusto (sekcja 10, docs/HANDLOWY-WIDOCZNOSC.md).
  *
  * Sprząta po sobie HARD (wydarzenia, notatki, przypisania, dziennik, szanse, handlowcy,
  * konta), także przy błędzie.
@@ -23,6 +26,12 @@ import { and, eq, inArray, like } from "drizzle-orm";
 import { db, schema } from "../src/db/index.js";
 import calendarRoutes, { calendarPublicRoutes } from "../src/routes/calendar.js";
 import contractorsRoutes from "../src/routes/contractors.js";
+import leadsRoutes from "../src/routes/leads.js";
+import contactsRoutes from "../src/routes/contacts.js";
+import activityRoutes from "../src/routes/activity.js";
+import offersRoutes from "../src/routes/offers.js";
+import objectsRoutes from "../src/routes/objects.js";
+import { filterVisibleEventIds, seesAllSales } from "../src/lib/sales-scope.js";
 import { tabPermissionGuard } from "../src/middleware/auth.js";
 import type { PermissionMap } from "../src/lib/auth/permissions.js";
 import type { User } from "../src/db/schema.js";
@@ -55,6 +64,21 @@ function cleanup(): number {
       .where(and(eq(schema.activityLog.entityType, "calendar_event"), inArray(schema.activityLog.entityId, eventIds)))
       .run();
     db.delete(schema.calendarEvents).where(inArray(schema.calendarEvents.id, eventIds)).run();
+  }
+  db.delete(schema.contacts).where(like(schema.contacts.lastName, `${PREFIX}%`)).run();
+  db.delete(schema.offers).where(like(schema.offers.number, `${PREFIX}%`)).run();
+  db.delete(schema.objects).where(like(schema.objects.name, `${PREFIX}%`)).run();
+  db.delete(schema.contractors).where(like(schema.contractors.name, `${PREFIX}%`)).run();
+  const leadIds = db
+    .select({ id: schema.leads.id })
+    .from(schema.leads)
+    .where(like(schema.leads.title, `${PREFIX}%`))
+    .all()
+    .map((r) => r.id);
+  if (leadIds.length) {
+    db.delete(schema.activityLog)
+      .where(and(eq(schema.activityLog.entityType, "lead"), inArray(schema.activityLog.entityId, leadIds)))
+      .run();
   }
   db.delete(schema.leads).where(like(schema.leads.title, `${PREFIX}%`)).run();
   db.delete(schema.salespeople).where(like(schema.salespeople.lastName, `${PREFIX}%`)).run();
@@ -147,6 +171,33 @@ function contractorsFor(user: User) {
 }
 
 /** Publiczny feed ICS — poza sesją, autoryzacja wyłącznie tokenem. */
+/** Klient CAŁEGO modułu handlowego (szanse, kontakty, kalendarz, dziennik) — sekcja 10. */
+function apiFor(user: User) {
+  const app = new Hono();
+  app.use("*", async (c, next) => {
+    c.set("user", user);
+    return next();
+  });
+  app.use("*", tabPermissionGuard);
+  app.route("/api/leads", leadsRoutes);
+  app.route("/api/contacts", contactsRoutes);
+  app.route("/api/calendar", calendarRoutes);
+  app.route("/api/activity", activityRoutes);
+  app.route("/api/offers", offersRoutes);
+  app.route("/api/objects", objectsRoutes);
+  app.route("/api/contractors", contractorsRoutes);
+  return async (method: string, path: string, body?: unknown) => {
+    const res = await app.request(`/api${path}`, {
+      method,
+      ...(body !== undefined ? { body: JSON.stringify(body), headers: { "Content-Type": "application/json" } } : {}),
+    });
+    const json = (await res.json().catch(() => null)) as
+      | { success?: boolean; data?: unknown; error?: string; total?: number }
+      | null;
+    return { status: res.status, ...(json ?? {}) };
+  };
+}
+
 const publicApp = new Hono();
 publicApp.route("/api/calendar", calendarPublicRoutes);
 async function feed(token: string): Promise<{ status: number; text: string }> {
@@ -259,7 +310,8 @@ try {
   ok("technik: lista zawiera wydarzenie techniczne", ids(techList).includes(techEv), techList);
   ok("technik: lista NIE zawiera handlowych", !ids(techList).includes(salesEv) && !ids(techList).includes(otherSalesEv), ids(techList));
   const salesList = await S("GET", `/events${range}`);
-  ok("handlowiec: lista zawiera wydarzenia handlowe", ids(salesList).includes(salesEv) && ids(salesList).includes(otherSalesEv), salesList);
+  ok("handlowiec: lista zawiera SWOJE wydarzenie handlowe", ids(salesList).includes(salesEv), salesList);
+  ok("handlowiec: lista NIE zawiera cudzego handlowego", !ids(salesList).includes(otherSalesEv), ids(salesList));
   ok("handlowiec: lista NIE zawiera technicznych", !ids(salesList).includes(techEv), ids(salesList));
 
   ok("technik: ?department=handlowy → 403", (await T("GET", `/events${range}&department=handlowy`)).status === 403);
@@ -429,6 +481,283 @@ try {
   const TC = contractorsFor(techUser);
   ok("technical/kalendarz: GET /contractors/catalog → 403", (await TC("GET", "/catalog")).status === 403);
   ok("catalog jest tylko do odczytu: POST → 403", (await LC("POST", "/catalog")).status === 403);
+
+
+  // =========================================================================
+  // 10. Widoczność WEWNĄTRZ działu handlowego — „każdy widzi tylko swoje”
+  //     (src/lib/sales-scope.ts, docs/HANDLOWY-WIDOCZNOSC.md)
+  // =========================================================================
+  const FULL: PermissionMap = {
+    "handlowy/leady": "edit",
+    "handlowy/kontakty": "edit",
+    "handlowy/kalendarz": "edit",
+    "handlowy/pulpit": "view",
+    "handlowy/aktywnosci": "view",
+  };
+  const repA = makeUser("repA", FULL);
+  const repB = makeUser("repB", FULL);
+  const mgr = makeUser("mgr", { ...FULL, "handlowy/wszystkie": "view" });
+  const loose = makeUser("loose", FULL);
+  const admin = db
+    .insert(schema.users)
+    .values({ email: `${PREFIX}admin@example.invalid`, passwordHash: "x", displayName: `${PREFIX}admin`, role: "admin", permissions: "{}" })
+    .returning()
+    .get();
+  const spA = db.insert(schema.salespeople).values({ firstName: "Ala", lastName: `${PREFIX}RepA`, userId: repA.id }).returning().get();
+  const spB = db.insert(schema.salespeople).values({ firstName: "Bob", lastName: `${PREFIX}RepB`, userId: repB.id }).returning().get();
+  const A = apiFor(repA);
+  const B = apiFor(repB);
+  const M = apiFor(mgr);
+  const X = apiFor(loose);
+  const AD = apiFor(admin);
+
+  const mkLead = (title: string, salespersonId: number | null, createdBy: number) =>
+    db.insert(schema.leads).values({ title: `${PREFIX} ${title}`, stage: "nowy", salespersonId, createdBy }).returning().get().id;
+  const leadA = mkLead("Szansa A", spA.id, repA.id);
+  const leadB = mkLead("Szansa B", spB.id, repB.id);
+  // Szansa założona przez A, ale przypisana do B — „utworzone przez niego” też jest jego.
+  const leadAforB = mkLead("Szansa A dla B", spB.id, repA.id);
+
+  const mkContact = (lastName: string, leadId: number, createdBy: number) =>
+    db.insert(schema.contacts).values({ lastName: `${PREFIX}${lastName}`, firstName: "Jan", leadId, createdBy }).returning().get().id;
+  const contactA = mkContact("KontaktA", leadA, repA.id);
+  const contactB = mkContact("KontaktB", leadB, repB.id);
+
+  const evA = insertEvent({ department: "handlowy", type: "telefon", title: "Ev A", createdBy: repA.id, leadId: leadA, salespersonId: spA.id, startAt: `${DAY}T08:00` });
+  const evB = insertEvent({ department: "handlowy", type: "telefon", title: "Ev B poufne", createdBy: repB.id, leadId: leadB, salespersonId: spB.id, startAt: `${DAY}T09:00` });
+  // Wydarzenie B na szansie A — wydarzenie MOJEJ szansy też jest moje.
+  const evBonLeadA = insertEvent({ department: "handlowy", type: "spotkanie", title: "Ev B na szansie A", createdBy: repB.id, leadId: leadA, salespersonId: spB.id, startAt: `${DAY}T10:00` });
+  const evBleave = db
+    .insert(schema.calendarEvents)
+    .values({ type: "urlop", title: `${PREFIX} Urlop B`, startAt: DAY, endAt: "2026-10-15", allDay: true, status: "planned", department: "handlowy", createdBy: repB.id, updatedBy: repB.id })
+    .returning()
+    .get().id;
+  db.insert(schema.calendarEventSalespeople).values({ eventId: evBleave, salespersonId: spB.id }).run();
+  const noteB = addNoteRow(evB, repB, `${PREFIX} notatka B poufna`);
+  db.insert(schema.activityLog).values({ entityType: "calendar_event", entityId: evB, action: "created", summary: `${PREFIX} log B`, userId: repB.id, userLabel: "B" }).run();
+  db.insert(schema.activityLog).values({ entityType: "calendar_event", entityId: evA, action: "created", summary: `${PREFIX} log A`, userId: repA.id, userLabel: "A" }).run();
+
+  // --- helper ----------------------------------------------------------------
+  ok("seesAllSales: handlowiec — nie", !seesAllSales(repA));
+  ok("seesAllSales: kierownik (handlowy/wszystkie: view) — tak", seesAllSales(mgr));
+  ok("seesAllSales: admin — tak", seesAllSales(admin));
+  ok("seesAllSales: technik (bez kluczy handlowych) — tak (nie handlowiec)", seesAllSales(techUser));
+  ok("filterVisibleEventIds (SSE): A dostaje tylko swoje", filterVisibleEventIds(repA, [evA, evB, evBonLeadA, techEv]).join() === [evA, evBonLeadA, techEv].join());
+
+  // --- szanse -----------------------------------------------------------------
+  const lids = (r: { data?: unknown }) => (((r.data as { items?: { id: number }[] })?.items) ?? []).map((l) => l.id);
+  const leadsA = await A("GET", "/leads?pageSize=200");
+  ok("leady A: widzi swoją i założoną dla B", lids(leadsA).includes(leadA) && lids(leadsA).includes(leadAforB), lids(leadsA));
+  ok("leady A: NIE widzi szansy B", !lids(leadsA).includes(leadB), lids(leadsA));
+  const leadsB = await B("GET", "/leads?pageSize=200");
+  ok("leady B: widzi swoje (też przypisaną mu przez A)", lids(leadsB).includes(leadB) && lids(leadsB).includes(leadAforB), lids(leadsB));
+  ok("leady B: NIE widzi szansy A", !lids(leadsB).includes(leadA), lids(leadsB));
+  const leadsM = await M("GET", "/leads?pageSize=200&q=" + encodeURIComponent(PREFIX));
+  ok("leady kierownik: widzi wszystkie trzy", [leadA, leadB, leadAforB].every((id) => lids(leadsM).includes(id)), lids(leadsM));
+  const leadsAD = await AD("GET", "/leads?pageSize=200&q=" + encodeURIComponent(PREFIX));
+  ok("leady admin: widzi wszystkie trzy", [leadA, leadB, leadAforB].every((id) => lids(leadsAD).includes(id)), lids(leadsAD));
+  const leadsX = await X("GET", "/leads?pageSize=200");
+  ok("leady bez przypiętego handlowca: pusto (nie wszystko)", leadsX.status === 200 && lids(leadsX).length === 0, lids(leadsX));
+
+  ok("A: GET /leads/:id cudzej → 404", (await A("GET", `/leads/${leadB}`)).status === 404);
+  ok("B: GET /leads/:id cudzej → 404", (await B("GET", `/leads/${leadA}`)).status === 404);
+  ok("A: GET /leads/:id własnej → 200", (await A("GET", `/leads/${leadA}`)).status === 200);
+  ok("kierownik: GET /leads/:id dowolnej → 200", (await M("GET", `/leads/${leadB}`)).status === 200);
+  ok("A: PUT cudzej → 404", (await A("PUT", `/leads/${leadB}`, { title: `${PREFIX} hack` })).status === 404);
+  ok("A: PATCH stage cudzej → 404", (await A("PATCH", `/leads/${leadB}/stage`, { stage: "kontakt" })).status === 404);
+  ok("A: order-prefill cudzej → 404", (await A("GET", `/leads/${leadB}/order-prefill`)).status === 404);
+  ok("A: DELETE cudzej → 404", (await A("DELETE", `/leads/${leadB}`)).status === 404);
+  ok("…szansa B nadal żyje", db.select().from(schema.leads).where(eq(schema.leads.id, leadB)).get()?.deletedAt == null);
+
+  const pickA = await A("GET", `/leads/pick?limit=50&q=${encodeURIComponent(PREFIX)}`);
+  ok("picker szans A: bez cudzej", !ids(pickA).includes(leadB) && ids(pickA).includes(leadA), ids(pickA));
+  const pickAid = await A("GET", `/leads/pick?id=${leadB}`);
+  ok("picker szans A: ?id=cudzej → pusto", ids(pickAid).length === 0, pickAid);
+
+  const boardA = await A("GET", "/leads/board");
+  const boardIds = (((boardA.data as { columns?: { items: { id: number }[] }[] })?.columns) ?? []).flatMap((col) => col.items.map((l) => l.id));
+  ok("kanban A: bez cudzej szansy", !boardIds.includes(leadB) && boardIds.includes(leadA), boardIds);
+
+  const stageSum = (r: { data?: unknown }) =>
+    (((r.data as { byStage?: { count: number }[] })?.byStage) ?? []).reduce((acc, x) => acc + x.count, 0);
+  const pipeA = await A("GET", "/leads/stats/pipeline");
+  ok("pulpit A: agregaty tylko z widocznych (2 szanse)", stageSum(pipeA) === 2, pipeA.data);
+  const pipeX = await X("GET", "/leads/stats/pipeline");
+  ok("pulpit bez przypięcia: zero", stageSum(pipeX) === 0, pipeX.data);
+  const pipeM = await M("GET", "/leads/stats/pipeline");
+  ok("pulpit kierownika: więcej niż handlowca", stageSum(pipeM) >= 3, pipeM.data);
+
+  // --- kontakty -----------------------------------------------------------------
+  const cids = (r: { data?: unknown }) => ((r.data as { id: number }[] | undefined) ?? []).map((x) => x.id);
+  const contactsA = await A("GET", `/contacts?pageSize=200&q=${encodeURIComponent(PREFIX)}`);
+  ok("kontakty A: swój jest, cudzego nie ma", cids(contactsA).includes(contactA) && !cids(contactsA).includes(contactB), cids(contactsA));
+  const contactsB = await B("GET", `/contacts?pageSize=200&q=${encodeURIComponent(PREFIX)}`);
+  ok("kontakty B: swój jest, cudzego nie ma", cids(contactsB).includes(contactB) && !cids(contactsB).includes(contactA), cids(contactsB));
+  const contactsM = await M("GET", `/contacts?pageSize=200&q=${encodeURIComponent(PREFIX)}`);
+  ok("kontakty kierownik: oba", cids(contactsM).includes(contactA) && cids(contactsM).includes(contactB), cids(contactsM));
+  const contactsX = await X("GET", `/contacts?pageSize=200&q=${encodeURIComponent(PREFIX)}`);
+  ok("kontakty bez przypięcia: pusto", cids(contactsX).length === 0, cids(contactsX));
+  ok("A: GET /contacts/:id cudzego → 404", (await A("GET", `/contacts/${contactB}`)).status === 404);
+  ok("A: PUT cudzego kontaktu → 404", (await A("PUT", `/contacts/${contactB}`, { role: "hack" })).status === 404);
+  ok("A: DELETE cudzego kontaktu → 404", (await A("DELETE", `/contacts/${contactB}`)).status === 404);
+  const contactDetailA = await A("GET", `/contacts/${contactA}`);
+  ok("A: GET własnego kontaktu → 200", contactDetailA.status === 200, contactDetailA);
+  const hijack = await A("POST", "/contacts", { lastName: `${PREFIX}Podpięty`, leadId: leadB });
+  ok("A: POST kontaktu pod cudzą szansę → 400", hijack.status === 400, hijack);
+  const ownNew = await A("POST", "/contacts", { lastName: `${PREFIX}Nowy`, leadId: leadA });
+  ok("A: POST kontaktu pod własną szansę → 201", ownNew.status === 201, ownNew);
+
+  // --- kalendarz handlowy ---------------------------------------------------------
+  const evRange = `?from=${DAY}&to=2026-10-15&department=handlowy`;
+  const calA = await A("GET", `/calendar/events${evRange}`);
+  ok("kalendarz A: swoje + wydarzenie na swojej szansie", ids(calA).includes(evA) && ids(calA).includes(evBonLeadA), ids(calA));
+  ok("kalendarz A: bez cudzych (wydarzenie i urlop B)", !ids(calA).includes(evB) && !ids(calA).includes(evBleave), ids(calA));
+  const calB = await B("GET", `/calendar/events${evRange}`);
+  ok("kalendarz B: swoje (też przypisane na szansie A)", ids(calB).includes(evB) && ids(calB).includes(evBonLeadA), ids(calB));
+  ok("kalendarz B: bez wydarzenia A", !ids(calB).includes(evA), ids(calB));
+  const calM = await M("GET", `/calendar/events${evRange}`);
+  ok("kalendarz kierownika: wszystkie", [evA, evB, evBonLeadA, evBleave].every((id) => ids(calM).includes(id)), ids(calM));
+  const calX = await X("GET", `/calendar/events${evRange}`);
+  ok("kalendarz bez przypięcia: bez testowych", ![evA, evB, evBonLeadA, evBleave].some((id) => ids(calX).includes(id)), ids(calX));
+
+  ok("A: GET /events/:id cudzego → 404", (await A("GET", `/calendar/events/${evB}`)).status === 404);
+  ok("A: GET notatek cudzego → 404", (await A("GET", `/calendar/events/${evB}/notes`)).status === 404);
+  ok("A: PUT cudzego → 404", (await A("PUT", `/calendar/events/${evB}`, { type: "telefon", department: "handlowy", title: `${PREFIX} hack`, startAt: `${DAY}T09:00`, endAt: `${DAY}T10:00` })).status === 404);
+  ok("A: PATCH move cudzego → 404", (await A("PATCH", `/calendar/events/${evB}/move`, { startAt: `${DAY}T15:00` })).status === 404);
+  ok("A: DELETE cudzego → 404", (await A("DELETE", `/calendar/events/${evB}`)).status === 404);
+  ok("A: POST notatki do cudzego → 404", (await A("POST", `/calendar/events/${evB}/notes`, { text: "hack" })).status === 404);
+  ok("A: PUT notatki w cudzym → 404", (await A("PUT", `/calendar/notes/${noteB}`, { text: "hack" })).status === 404);
+  ok("A: GET pogody cudzego → 404", (await A("GET", `/calendar/events/${evB}/weather`)).status === 404);
+  ok("kierownik: GET /events/:id cudzego → 200", (await M("GET", `/calendar/events/${evB}`)).status === 200);
+  ok("A: GET wydarzenia na swojej szansie (autor B) → 200", (await A("GET", `/calendar/events/${evBonLeadA}`)).status === 200);
+
+  const evOnForeignLead = await A("POST", "/calendar/events", {
+    department: "handlowy", type: "telefon", title: `${PREFIX} pod cudzą szansę`, startAt: `${DAY}T16:00`, endAt: `${DAY}T16:30`, leadId: leadB,
+  });
+  ok("A: POST wydarzenia pod cudzą szansę → 400", evOnForeignLead.status === 400, evOnForeignLead);
+  const evForeignContact = await A("POST", "/calendar/events", {
+    department: "handlowy", type: "telefon", title: `${PREFIX} cudzy kontakt`, startAt: `${DAY}T16:00`, endAt: `${DAY}T16:30`, leadId: leadA, contactId: contactB,
+  });
+  ok("A: POST wydarzenia z cudzym kontaktem → 400", evForeignContact.status === 400, evForeignContact);
+  // Edycja własnego wydarzenia na CUDZEJ szansie (przypisany B na szansie A) — powiązanie bez zmian = OK.
+  const keepLead = await B("PUT", `/calendar/events/${evBonLeadA}`, {
+    type: "spotkanie", department: "handlowy", title: `${PREFIX} Ev B na szansie A`, startAt: `${DAY}T10:00`, endAt: `${DAY}T11:00`, leadId: leadA, salespersonIds: [spB.id],
+  });
+  ok("B: PUT własnego wydarzenia na szansie A (bez zmiany szansy) → 200", keepLead.status === 200, keepLead);
+
+  const nsA = await A("GET", `/calendar/notes/search?q=${encodeURIComponent("notatka B poufna")}`);
+  ok("wyszukiwarka notatek A: bez notatki z cudzego wydarzenia", !ids(nsA).includes(noteB), ids(nsA));
+  const nsM = await M("GET", `/calendar/notes/search?q=${encodeURIComponent("notatka B poufna")}`);
+  ok("wyszukiwarka notatek kierownika: znajduje", ids(nsM).includes(noteB), ids(nsM));
+
+  const confA = await A("GET", `/calendar/conflicts?salespersonIds=${spB.id}&startAt=${DAY}T08:30&endAt=${DAY}T09:30&department=handlowy`);
+  ok("kolizje A: cudze wydarzenie nie wycieka", !ids(confA).includes(evB), ids(confA));
+  const confM = await M("GET", `/calendar/conflicts?salespersonIds=${spB.id}&startAt=${DAY}T08:30&endAt=${DAY}T09:30&department=handlowy`);
+  ok("kolizje kierownika: widzi", ids(confM).includes(evB), ids(confM));
+
+  type AvailRow = { salespersonId: number; leaves: { eventId: number }[] };
+  const availA = await A("GET", `/calendar/availability?from=${DAY}&to=2026-10-15&department=handlowy`);
+  ok("dostępność A: bez urlopu B", !((availA.data as AvailRow[]) ?? []).some((r) => r.leaves.some((l) => l.eventId === evBleave)), availA.data);
+  const availM = await M("GET", `/calendar/availability?from=${DAY}&to=2026-10-15&department=handlowy`);
+  ok("dostępność kierownika: z urlopem B", ((availM.data as AvailRow[]) ?? []).some((r) => r.leaves.some((l) => l.eventId === evBleave)), availM.data);
+
+  const pcA = await A("GET", `/calendar/pick/contacts?leadId=${leadB}`);
+  ok("picker kontaktów A: cudza szansa → 404", pcA.status === 404, pcA);
+  const pcAown = await A("GET", `/calendar/pick/contacts?leadId=${leadA}`);
+  ok("picker kontaktów A: własna szansa → swój kontakt", ids(pcAown).includes(contactA) && !ids(pcAown).includes(contactB), ids(pcAown));
+
+  const weatherA = await A("GET", `/calendar/weather?ids=${evA},${evB}`);
+  ok("pogoda batch A: odpowiedź 200 (cudze id bez danych)", weatherA.status === 200, weatherA);
+
+  const actIds = (r: { data?: unknown }) => ((r.data as { entityId: number }[] | undefined) ?? []).map((e) => e.entityId);
+  const actA = await A("GET", "/activity/recent?department=handlowy&limit=500");
+  ok("dziennik /activity/recent A: bez wpisów cudzego wydarzenia", !actIds(actA).includes(evB), actA.status);
+  ok("dziennik /activity/recent A: z wpisem swojego", actIds(actA).includes(evA), actA.status);
+  const actM = await M("GET", "/activity/recent?department=handlowy&limit=500");
+  ok("dziennik /activity/recent kierownika: z wpisem B", actIds(actM).includes(evB), actM.status);
+
+  // --- kartoteka w kontekście handlowym (słowniki kontrahentów i obiektów) --------
+  const nipBase = 9_100_000_000 + (Date.now() % 100_000) * 10;
+  const mkContractor = (name: string, salespersonId: number | null, i: number) =>
+    db.insert(schema.contractors).values({ name: `${PREFIX} ${name}`, nip: String(nipBase + i), salespersonId }).returning().get().id;
+  const cA = mkContractor("Klient A (opiekun)", spA.id, 1);
+  const cB = mkContractor("Klient B (opiekun)", spB.id, 2);
+  const cC = mkContractor("Klient C (obiekt A)", null, 3);
+  const mkObject = (name: string, contractorId: number, salespersonId: number | null) =>
+    db.insert(schema.objects).values({ name: `${PREFIX} ${name}`, contractorId, salespersonId, type: "monitoring", installationType: "new" }).returning().get().id;
+  const oA = mkObject("Obiekt A", cC, spA.id);
+  const oB = mkObject("Obiekt B", cB, null);
+  const contactOfClientA = db.insert(schema.contacts).values({ lastName: `${PREFIX}KlientA`, contractorId: cA, createdBy: mgr.id }).returning().get().id;
+
+  const catIds = (r: { data?: unknown }) => ((r.data as { id: number }[] | undefined) ?? []).map((x) => x.id);
+  const ccA = await A("GET", "/contractors/catalog");
+  ok("słownik kontrahentów A: swoi (opiekun + przez obiekt)", catIds(ccA).includes(cA) && catIds(ccA).includes(cC), ccA.status);
+  ok("słownik kontrahentów A: bez klienta B", !catIds(ccA).includes(cB), catIds(ccA).length);
+  const ccM = await M("GET", "/contractors/catalog");
+  ok("słownik kontrahentów kierownika: wszyscy", [cA, cB, cC].every((id) => catIds(ccM).includes(id)), ccM.status);
+  // Inny moduł z tym samym słownikiem (Zlecenia) — bez zawężenia, nawet dla handlowca.
+  const withOrders = apiFor(makeUser("repAorders", { ...FULL, orders: "view" }));
+  db.update(schema.salespeople).set({ userId: null }).where(eq(schema.salespeople.id, spA.id)).run();
+  ok("słownik kontrahentów z kluczem Zleceń: pełny", catIds(await withOrders("GET", "/contractors/catalog")).includes(cB));
+  db.update(schema.salespeople).set({ userId: repA.id }).where(eq(schema.salespeople.id, spA.id)).run();
+
+  const ocA = await A("GET", "/objects/catalog");
+  ok("słownik obiektów A: swój obiekt", catIds(ocA).includes(oA), ocA.status);
+  ok("słownik obiektów A: bez obiektu klienta B", !catIds(ocA).includes(oB), catIds(ocA).length);
+  const ocB = await B("GET", "/objects/catalog");
+  ok("słownik obiektów B: obiekt swojego klienta (bez własnego handlowca)", catIds(ocB).includes(oB) && !catIds(ocB).includes(oA), catIds(ocB).length);
+  const ocM = await M("GET", "/objects/catalog");
+  ok("słownik obiektów kierownika: oba", catIds(ocM).includes(oA) && catIds(ocM).includes(oB), ocM.status);
+
+  const cAlist = await A("GET", `/contacts?pageSize=200&q=${encodeURIComponent(PREFIX)}`);
+  ok("kontakty A: kontakt klienta, którego jest opiekunem", cids(cAlist).includes(contactOfClientA), cids(cAlist));
+  ok("kontakty B: bez kontaktu klienta A", !cids(await B("GET", `/contacts?pageSize=200&q=${encodeURIComponent(PREFIX)}`)).includes(contactOfClientA));
+
+  // --- oferty ------------------------------------------------------------------------
+  const OF: PermissionMap = { ...FULL, "technical/oferty": "edit" };
+  const repAo = makeUser("repAo", OF);
+  const repBo = makeUser("repBo", OF);
+  const mgrO = makeUser("mgrO", { ...OF, "handlowy/wszystkie": "view" });
+  const techO = makeUser("techO", { "technical/oferty": "edit", "technical/oferty-koszty": "view" });
+  const costSales = makeUser("costSales", { ...OF, "technical/oferty-koszty": "view" });
+  const spAo = db.insert(schema.salespeople).values({ firstName: "Ola", lastName: `${PREFIX}RepAo`, userId: repAo.id }).returning().get();
+  const spBo = db.insert(schema.salespeople).values({ firstName: "Ben", lastName: `${PREFIX}RepBo`, userId: repBo.id }).returning().get();
+  const leadAo = mkLead("Szansa Ao", spAo.id, repAo.id);
+  const mkOffer = (n: string, v: { salespersonId?: number | null; createdBy?: string | null; leadId?: number | null }) =>
+    db.insert(schema.offers).values({ number: `${PREFIX}${n}`, date: "2026-10-20", ...v }).returning().get().id;
+  const ofA = mkOffer("OF-A", { salespersonId: spAo.id });
+  const ofB = mkOffer("OF-B", { salespersonId: spBo.id, createdBy: repBo.email });
+  const ofAuthorA = mkOffer("OF-AUT", { createdBy: repAo.email.toUpperCase() });
+  const ofLeadA = mkOffer("OF-LEAD", { salespersonId: spBo.id, leadId: leadAo });
+  const AO = apiFor(repAo);
+  const BO = apiFor(repBo);
+  const ofIds = async (cl: ReturnType<typeof apiFor>) => catIds(await cl("GET", "/offers"));
+  const listAo = await ofIds(AO);
+  ok("oferty A: swoje (handlowiec, autor, szansa)", [ofA, ofAuthorA, ofLeadA].every((id) => listAo.includes(id)), listAo.filter((id) => [ofA, ofB, ofAuthorA, ofLeadA].includes(id)));
+  ok("oferty A: bez oferty B", !listAo.includes(ofB));
+  const listBo = await ofIds(BO);
+  ok("oferty B: swoja jest, A nie", listBo.includes(ofB) && !listBo.includes(ofA) && !listBo.includes(ofAuthorA), listBo.filter((id) => [ofA, ofB, ofAuthorA, ofLeadA].includes(id)));
+  const listM = await ofIds(apiFor(mgrO));
+  ok("oferty kierownika (handlowy/wszystkie): wszystkie", [ofA, ofB, ofAuthorA, ofLeadA].every((id) => listM.includes(id)));
+  const listT = await ofIds(apiFor(techO));
+  ok("oferty technika z kluczem kosztowym: bez zmian (wszystkie)", [ofA, ofB, ofAuthorA, ofLeadA].every((id) => listT.includes(id)));
+  const listC = await ofIds(apiFor(costSales));
+  // Druga runda 2026-11-02: klucz kosztowy NIE poszerza zasięgu handlowca (tylko pola kosztów).
+  ok("oferty handlowca z kluczem kosztowym: też tylko swoje (bez B)", !listC.includes(ofB), listC.filter((id) => [ofA, ofB, ofAuthorA, ofLeadA].includes(id)));
+  ok("A: GET /offers/:id cudzej → 404", (await AO("GET", `/offers/${ofB}`)).status === 404);
+  ok("A: PUT cudzej → 404", (await AO("PUT", `/offers/${ofB}`, { site: "hack" })).status === 404);
+  ok("A: POST wersji cudzej → 404", (await AO("POST", `/offers/${ofB}/version`)).status === 404);
+  ok("A: POST share (podgląd) cudzej → 404", (await AO("POST", `/offers/${ofB}/share`)).status === 404);
+  ok("A: DELETE cudzej → 404", (await AO("DELETE", `/offers/${ofB}`)).status === 404);
+  ok("A: GET /offers/:id własnej → 200", (await AO("GET", `/offers/${ofA}`)).status === 200);
+  const ofForeignLead = await AO("POST", "/offers", { date: "2026-10-21", leadId: leadB });
+  ok("A: POST oferty pod cudzą szansę → 400", ofForeignLead.status === 400, ofForeignLead);
+
+  // Feed ICS: tylko „moje” (zostaje jak było — także dla kierownika).
+  db.update(schema.users).set({ calendarToken: `${PREFIX}repA${"0".repeat(30)}`.slice(0, 40) }).where(eq(schema.users.id, repA.id)).run();
+  const feedA = await feed(`${PREFIX}repA${"0".repeat(30)}`.slice(0, 40));
+  ok("ICS A: swoje wydarzenie jest", feedA.text.includes("Ev A"), feedA.status);
+  ok("ICS A: cudzego nie ma", !feedA.text.includes("Ev B poufne"), feedA.status);
 
   // Sprzątanie wydarzeń utworzonych trasami (mają PREFIX w tytule → łapie je cleanup()).
   void createdId;

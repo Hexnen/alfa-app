@@ -11,6 +11,8 @@ import {
   type LeadStage,
 } from "../db/schema.js";
 import { nextActivityByLead, rottingOf } from "../lib/sales-leads.js";
+import { leadVisibleSql, salesScope, type SalesScope } from "../lib/sales-scope.js";
+import { getUser } from "../middleware/auth.js";
 import {
   ENDING_SOON_DEFAULT_DAYS,
   flagsFromServicesInRange,
@@ -624,9 +626,17 @@ function loadTotals(
 }
 
 /** Wspólne wejście każdego endpointu: zakres, limit i okno uśredniania kosztu osobowego. */
-async function baseline(c: {
-  req: { query: (k: string) => string | undefined };
-}) {
+async function baseline(
+  c: {
+    req: { query: (k: string) => string | undefined };
+  },
+  /**
+   * Zasięg handlowy (src/lib/sales-scope.ts). Zawężony = tylko obiekty, których
+   * EFEKTYWNYM opiekunem jest ten handlowiec (nieprzypięty: pusto) — PRZED sumami,
+   * żeby kafelki nie zdradzały wyniku firmy. Pomijany = cała firma, jak dotąd.
+   */
+  sales?: SalesScope
+) {
   const scope = parseScope(c.req.query("scope"));
   const service = parseService(c.req.query("service"));
   const limit = parseLimit(c.req.query("limit"));
@@ -635,7 +645,11 @@ async function baseline(c: {
   // Filtr usługowy działa PRZED jakąkolwiek agregacją: kontrahenci, handlowcy,
   // przekroje i podsumowania mają liczyć się z tego samego, zawężonego zbioru
   // obiektów — inaczej kafelki mówiłyby o firmie, a tabela o jednej linii.
-  const rows = applyServiceView(await loadObjectRows(scope, personnel), service);
+  const allRows = applyServiceView(await loadObjectRows(scope, personnel), service);
+  const rows =
+    sales && !sales.all
+      ? allRows.filter((r) => r.effectiveSalespersonId === (sales.salespersonId ?? -1))
+      : allRows;
   return {
     scope,
     service,
@@ -1146,7 +1160,12 @@ app.get("/obiekty", async (c) => {
 /* GET /handlowcy — rentowność portfela per opiekun                    */
 /* ------------------------------------------------------------------ */
 app.get("/handlowcy", async (c) => {
-  const { scope, service, limit, costWindow, personnel, rows, totals } = await baseline(c);
+  // „Każdy handlowiec widzi tylko swoje” (docs/HANDLOWY-WIDOCZNOSC.md): konto handlowe
+  // bez `handlowy/wszystkie` dostaje WYŁĄCZNIE własny wiersz i sumy z własnego portfela
+  // (bez portfela niczyjego i pensji kolegów). Admin, kierownik i konta bez kluczy
+  // handlowych (zarząd z samą Analityką) — cały zespół jak dotąd.
+  const sales = salesScope(getUser(c));
+  const { scope, service, limit, costWindow, personnel, rows, totals } = await baseline(c, sales);
 
   // Rolka portfela po EFEKTYWNYM opiekunie; klucz `null` to portfel niczyj.
   interface Portfolio {
@@ -1197,6 +1216,7 @@ app.get("/handlowcy", async (c) => {
       )`,
     })
     .from(schema.salespeople)
+    .where(sales.all ? undefined : eq(schema.salespeople.id, sales.salespersonId ?? -1))
     .orderBy(asc(sql`lower(salespeople.last_name)`), asc(schema.salespeople.firstName));
 
   // Koszt własny handlowca POWIĄZANEGO z kartoteką kadrową bierze się z jego wypłat.
@@ -1467,6 +1487,12 @@ app.get("/lejek", (c) => {
         : salespersonFilter !== null
           ? [sql`leads.salesperson_id = ${salespersonFilter}`]
           : [];
+    // Zasięg „tylko swoje” (src/lib/sales-scope.ts): handlowiec bez `handlowy/wszystkie`
+    // liczy lejek, przegrane, „Handlowców” i gnicie WYŁĄCZNIE ze swoich szans (opiekun
+    // albo autor) — dokłada się do filtru opiekuna, nie zastępuje go. Admin, kierownik
+    // i konta bez kluczy handlowych — cały zespół jak dotąd.
+    const ownLeads = leadVisibleSql(salesScope(getUser(c)));
+    if (ownLeads) spWhere.push(ownLeads);
 
     // ---- Kohorta -------------------------------------------------------
     const cohort = db

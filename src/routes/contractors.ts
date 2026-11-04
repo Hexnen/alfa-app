@@ -7,6 +7,18 @@ import { normalizeNIP, validateNIP } from "../utils/nip.js";
 import { monthlyValueOf } from "../lib/abonament-split.js";
 import { getUser } from "../middleware/auth.js";
 import { canView } from "../lib/auth/permissions.js";
+import { contractorVisibleSql, restrictCatalogToOwn, salesScope } from "../lib/sales-scope.js";
+
+/**
+ * Słownik kontrahentów w KONTEKŚCIE HANDLOWYM: handlowiec bez `handlowy/wszystkie`,
+ * który do słownika wszedł wyłącznie kluczami handlowymi, widzi tylko „swoich
+ * klientów” (src/lib/sales-scope.ts). Klucze innych modułów (pełna kartoteka, zlecenia,
+ * umowy, dokumenty techniczne) zostawiają pełny słownik — tamte moduły go potrzebują.
+ */
+function ownContractorsScope(c: Parameters<typeof getUser>[0], otherTabs: readonly string[]): SQL | undefined {
+  const user = getUser(c);
+  return restrictCatalogToOwn(user, otherTabs) ? contractorVisibleSql(salesScope(user)) : undefined;
+}
 
 const app = new Hono();
 
@@ -331,6 +343,7 @@ app.get("/catalog", async (c) => {
       active: schema.contractors.active,
     })
     .from(schema.contractors)
+    .where(ownContractorsScope(c, ["contractors", "objects", "orders", "contracts"]))
     .orderBy(asc(sql`lower(${schema.contractors.name})`));
 
   return c.json({ success: true, data: rows });
@@ -364,7 +377,7 @@ app.get("/pick", (c) => {
       active: schema.contractors.active,
     })
     .from(schema.contractors)
-    .where(or(...conds))
+    .where(and(or(...conds), ownContractorsScope(c, ["contractors", "technical/protokoly", "technical/wyceny"])))
     .orderBy(asc(sql`lower(${schema.contractors.name})`))
     .limit(limit)
     .all();

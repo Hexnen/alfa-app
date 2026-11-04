@@ -5,12 +5,19 @@
  * `useSalesScope`, żeby Pulpit, Aktywności i Kontakty startowały na tym samym
  * ustawieniu (jeden klucz `alfa.handlowy.scope`, a nie klucz per ekran).
  *
- * Konto bez przypiętego handlowca (`salespeople.user_id`) nie ma czego filtrować
- * — hook zwraca wtedy `hidden: true`, a widok pokazuje wszystko.
+ * WIDOCZNOŚĆ (docs/HANDLOWY-WIDOCZNOSC.md, src/lib/sales-scope.ts): zwykły handlowiec
+ * widzi WYŁĄCZNIE swoje szanse, kontakty i wydarzenia — przycina to backend, więc
+ * przełącznik nie miałby czego przełączać i jest ukryty. Zostaje tylko dla kont,
+ * które widzą cały dział (admin, klucz `handlowy/wszystkie`), jako filtr — i tylko
+ * gdy takie konto ma własny portfel (przypiętego handlowca).
+ *
+ * Handlowiec BEZ przypiętego konta widzi pusto — `SalesUnlinkedNotice` mówi mu,
+ * dlaczego, zamiast zostawiać gołe „brak danych”.
  */
 import { useCallback, useState } from "react";
-import { Users, User } from "lucide-react";
-import { useAuth } from "@/auth/AuthProvider";
+import { Users, User, UserX } from "lucide-react";
+import { useAuth, type AuthUser } from "@/auth/AuthProvider";
+import { canView } from "@/auth/permissions";
 import { tip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 
@@ -35,6 +42,30 @@ function readStored(key: string): SalesScope | null {
   }
 }
 
+/** Klucz kierownika — lustro `SALES_ALL_KEY` z src/lib/sales-scope.ts. */
+export const SALES_ALL_KEY = "handlowy/wszystkie";
+
+/** Klucze czyniące konto „handlowcem” (zawężanym) — lustro `SALES_MODULE_KEYS`. */
+const SALES_MODULE_KEYS = [
+  "handlowy/pulpit",
+  "handlowy/leady",
+  "handlowy/kontakty",
+  "handlowy/aktywnosci",
+  "handlowy/kalendarz",
+] as const;
+
+/**
+ * Czy konto widzi CAŁY dział handlowy — ta sama reguła co `seesAllSales` na backendzie
+ * (admin, `handlowy/wszystkie`, albo konto bez żadnego klucza modułu handlowego).
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function seesAllSales(user: AuthUser | null): boolean {
+  if (!user) return false;
+  if (user.role === "admin") return true;
+  if (canView(user, SALES_ALL_KEY)) return true;
+  return !SALES_MODULE_KEYS.some((k) => canView(user, k));
+}
+
 export interface SalesScopeState {
   scope: SalesScope;
   setScope: (next: SalesScope) => void;
@@ -42,20 +73,27 @@ export interface SalesScopeState {
   salespersonId: number | null;
   /** `true` = nie ma czego przełączać, przełącznika nie pokazujemy. */
   hidden: boolean;
+  /** Konto widzi cały dział (kierownik/admin) — tylko wtedy przełącznik ma sens. */
+  seesAll: boolean;
+  /** Zwykły handlowiec bez przypiętego handlowca — backend zwraca mu pusto. */
+  unlinked: boolean;
 }
 
 /**
  * Zakres „Moje / Wszyscy" dla ekranu handlowego.
  *
- * Domyślnie „Moje", gdy konto ma przypiętego handlowca — handlowiec wchodzi na
- * pulpit po to, żeby zobaczyć SWOJĄ robotę. Konto bez handlowca dostaje „Wszyscy"
- * na sztywno: filtr „moje" oznaczałby dla niego pusty zbiór (backend przy
- * `salespersonId=me` bez dopasowania zwraca zero wierszy, a nie wszystko).
+ * Zwykły handlowiec: `scope="all"` na sztywno i ukryty przełącznik — „wszystko,
+ * co wolno mi widzieć” to i tak tylko jego portfel (backend), a filtr po samym
+ * `salespersonId` zgubiłby wpisy, które utworzył dla kolegi.
+ *
+ * Kierownik/admin z własnym portfelem: domyślnie „Moje”, przełącznik widoczny.
+ * Kierownik bez portfela: „Wszyscy” na sztywno (filtr „moje” byłby pusty).
  */
 // eslint-disable-next-line react-refresh/only-export-components
 export function useSalesScope(storageKey: string = SALES_SCOPE_STORAGE_KEY): SalesScopeState {
   const { user } = useAuth();
   const salespersonId = user?.salespersonId ?? null;
+  const seesAll = seesAllSales(user);
   const [stored, setStored] = useState<SalesScope | null>(() => readStored(storageKey));
 
   const setScope = useCallback(
@@ -72,8 +110,55 @@ export function useSalesScope(storageKey: string = SALES_SCOPE_STORAGE_KEY): Sal
 
   // Wyliczane, a nie trzymane w stanie: konto dolatuje z `/api/auth/me` już po
   // pierwszym renderze, a efekt „popraw stan po zalogowaniu" gubiłby wybór.
-  const scope: SalesScope = salespersonId == null ? "all" : (stored ?? "mine");
-  return { scope, setScope, salespersonId, hidden: salespersonId == null };
+  const hidden = !seesAll || salespersonId == null;
+  const scope: SalesScope = hidden ? "all" : (stored ?? "mine");
+  return { scope, setScope, salespersonId, hidden, seesAll, unlinked: !!user && !seesAll && salespersonId == null };
+}
+
+/**
+ * Komunikat dla handlowca bez przypiętego konta: zamiast pustych list bez słowa
+ * wyjaśnienia — co się stało i kto to naprawi. Rodzic renderuje go, gdy
+ * `useSalesScope().unlinked`.
+ */
+export function SalesUnlinkedNotice({ className, compact }: { className?: string; compact?: boolean }) {
+  if (compact) {
+    // Wersja do paska filtrów (kalendarz) — pełny tekst w dymku.
+    return (
+      <span
+        role="status"
+        data-testid="sales-unlinked-notice"
+        {...tip(
+          "Twoje konto nie jest przypięte do handlowca — widzisz tylko wydarzenia, które sam(a) utworzysz. Poproś administratora o przypięcie konta w słowniku Handlowcy."
+        )}
+        className={cn(
+          "inline-flex h-7 items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-2.5 text-xs font-medium text-amber-900 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-200 md:h-6",
+          className
+        )}
+      >
+        <UserX className="h-3.5 w-3.5" aria-hidden />
+        Konto nieprzypięte do handlowca
+      </span>
+    );
+  }
+  return (
+    <div
+      role="status"
+      data-testid="sales-unlinked-notice"
+      className={cn(
+        "flex items-start gap-3 rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 dark:border-amber-700/60 dark:bg-amber-950/40 dark:text-amber-200",
+        className
+      )}
+    >
+      <UserX className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
+      <div>
+        <p className="font-medium">Twoje konto nie jest przypięte do handlowca</p>
+        <p className="mt-0.5 text-amber-800/90 dark:text-amber-200/80">
+          Widzisz tylko szanse, kontakty i wydarzenia, które sam(a) utworzysz. Żeby zobaczyć swój portfel,
+          poproś administratora o przypięcie konta w słowniku Handlowcy.
+        </p>
+      </div>
+    </div>
+  );
 }
 
 /**

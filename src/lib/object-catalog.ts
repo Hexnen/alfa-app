@@ -1,5 +1,5 @@
 import { db, schema } from "../db/index.js";
-import { asc, eq } from "drizzle-orm";
+import { and, asc, eq, type SQL } from "drizzle-orm";
 
 /**
  * Obiekt z kartoteki w formie pozycji listy wyboru. Kontrahent i miasto są
@@ -58,7 +58,13 @@ export interface ObjectPickEntry {
   contractor: { id: number; name: string };
 }
 
-export function fetchObjectPickCatalog(opts: { contractorId?: number } = {}): ObjectPickEntry[] {
+export function fetchObjectPickCatalog(
+  opts: {
+    contractorId?: number;
+    /** Zawężenie wierszowe (handlowiec → „moje obiekty”, src/lib/sales-scope.ts). */
+    scope?: SQL;
+  } = {}
+): ObjectPickEntry[] {
   const rows = db
     .select({
       id: schema.objects.id,
@@ -71,7 +77,7 @@ export function fetchObjectPickCatalog(opts: { contractorId?: number } = {}): Ob
     })
     .from(schema.objects)
     .innerJoin(schema.contractors, eq(schema.objects.contractorId, schema.contractors.id))
-    .where(opts.contractorId != null ? eq(schema.objects.contractorId, opts.contractorId) : undefined)
+    .where(and(opts.contractorId != null ? eq(schema.objects.contractorId, opts.contractorId) : undefined, opts.scope))
     .orderBy(asc(schema.objects.name))
     .all();
   return rows.map(({ contractorName, ...r }) => ({

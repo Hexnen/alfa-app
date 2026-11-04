@@ -14,6 +14,7 @@ import { and, eq, desc, inArray } from "drizzle-orm";
 import type { ActivityLogEntry } from "../db/schema.js";
 import { getUser } from "../middleware/auth.js";
 import { viewableDepartments } from "../lib/calendar-scope.js";
+import { eventVisibleSql, filterVisibleEventIds, salesScope } from "../lib/sales-scope.js";
 
 const app = new Hono();
 
@@ -76,7 +77,13 @@ app.get("/object/:objectId", (c) => {
     .orderBy(desc(schema.activityLog.createdAt), desc(schema.activityLog.id))
     .limit(limit)
     .all();
-  return c.json({ success: true, data: attachEvents(entries) });
+  // Wpisy CUDZYCH wydarzeń handlowych wypadają z historii obiektu dla handlowca
+  // bez `handlowy/wszystkie` (src/lib/sales-scope.ts). Wpisy innych encji bez zmian.
+  const user = getUser(c);
+  const eventIds = [...new Set(entries.filter((e) => e.entityType === "calendar_event").map((e) => e.entityId))];
+  const visible = new Set(filterVisibleEventIds(user, eventIds));
+  const scoped = entries.filter((e) => e.entityType !== "calendar_event" || visible.has(e.entityId));
+  return c.json({ success: true, data: attachEvents(scoped) });
 });
 
 // GET /activity/recent?limit=50&department=technical — ostatnie wpisy kalendarza
@@ -113,7 +120,8 @@ app.get("/recent", (c) => {
           db
             .select({ id: schema.calendarEvents.id })
             .from(schema.calendarEvents)
-            .where(inArray(schema.calendarEvents.department, departments))
+            // Handlowiec: tylko wpisy SWOICH wydarzeń handlowych (src/lib/sales-scope.ts).
+            .where(and(inArray(schema.calendarEvents.department, departments), eventVisibleSql(salesScope(user))))
         )
       )
     )

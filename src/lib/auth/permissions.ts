@@ -54,6 +54,10 @@ export const TABS: TabDef[] = [
   { key: "handlowy/kontakty", label: "Kontakty", group: "Handlowy" },
   { key: "handlowy/aktywnosci", label: "Aktywności", group: "Handlowy" },
   { key: "handlowy/kalendarz", label: "Kalendarz", group: "Handlowy" },
+  // NIE ekran, tylko zasięg: bez tego klucza handlowiec widzi wyłącznie SWOJE szanse,
+  // kontakty i wydarzenia (src/lib/sales-scope.ts, docs/HANDLOWY-WIDOCZNOSC.md).
+  // Kierownik działu dostaje go na `view` — poziom `edit` niczego więcej nie daje.
+  { key: "handlowy/wszystkie", label: "Widzi cały dział (kierownik)", group: "Handlowy" },
   /*
    * „GODZINY DZIAŁU” — mini-Kadry sekcji (patrz src/lib/hr-scope.ts).
    *

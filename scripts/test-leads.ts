@@ -15,6 +15,9 @@
  *   • soft delete + restore (szansa z kosza znika z listy, wraca po przywróceniu),
  *   • kontakty: jeden „główny” na kontrahenta, 409 przy usuwaniu używanego kontaktu,
  *   • 403 dla konta bez `handlowy/leady` (strażnik prefiksu, nie sam router),
+ *   • nowa szansa po NIP-ie (sekcja 11): klient wymagany (NIP / osoba prywatna), opiekun
+ *     wymuszony na handlowca, rodzaj obiektu + pinezka od wizji, `nip-check` z minimum
+ *     danych ponad widocznością, cudzy kontrahent tylko po NIP-ie, ważony MRR z etapu,
  *   • `recomputeLastActivity` — czy `touchLead` naprawdę odbija znacznik.
  *
  * Sprząta po sobie HARD (wydarzenia, szanse, kontakty, obiekty, kontrahenci, handlowcy,
@@ -26,6 +29,7 @@ import { db, schema } from "../src/db/index.js";
 import leadsRoutes from "../src/routes/leads.js";
 import contactsRoutes from "../src/routes/contacts.js";
 import calendarRoutes from "../src/routes/calendar.js";
+import analyticsRoutes from "../src/routes/analytics.js";
 import { tabPermissionGuard } from "../src/middleware/auth.js";
 import { recomputeLastActivity } from "../src/lib/sales-leads.js";
 import { validateNIP } from "../src/utils/nip.js";
@@ -144,6 +148,7 @@ function clientFor(user: User) {
   app.route("/api/leads", leadsRoutes);
   app.route("/api/contacts", contactsRoutes);
   app.route("/api/calendar", calendarRoutes);
+  app.route("/api/analytics", analyticsRoutes);
   return async (method: string, path: string, body?: unknown): Promise<Res> => {
     const res = await app.request(`/api${path}`, {
       method,
@@ -154,14 +159,20 @@ function clientFor(user: User) {
   };
 }
 
-/** NIP z poprawną sumą kontrolną, którego NIE ma jeszcze w kartotece. */
+/** NIP-y już rozdane w tym przebiegu — prospekt bez kartoteki nie „zajmuje” NIP-u w bazie. */
+const usedNips = new Set<string>();
+
+/** NIP z poprawną sumą kontrolną, którego NIE ma jeszcze w kartotece (ani w tym teście). */
 function freshNip(): string {
   for (let base = 1_000_000_00; base < 1_000_100_00; base++) {
     for (let check = 0; check <= 9; check++) {
       const nip = `${base}${check}`;
-      if (nip.length !== 10 || !validateNIP(nip)) continue;
+      if (nip.length !== 10 || !validateNIP(nip) || usedNips.has(nip)) continue;
       const exists = db.select({ id: schema.contractors.id }).from(schema.contractors).where(eq(schema.contractors.nip, nip)).get();
-      if (!exists) return nip;
+      if (!exists) {
+        usedNips.add(nip);
+        return nip;
+      }
     }
   }
   throw new Error("Nie udało się wygenerować wolnego NIP-u");
@@ -186,6 +197,10 @@ const otherSalesperson = db
   .returning()
   .get();
 
+/** Pinezka z współrzędnymi — od etapu „wizja” wymagana razem z rodzajem obiektu. */
+const PIN = "https://www.google.com/maps?q=50.2649,19.0238";
+const prospectNip0 = freshNip();
+
 const leadOf = (r: Res) => r.data as { id: number; [k: string]: unknown };
 const listItems = (r: Res) => ((r.data as { items?: { id: number }[] } | undefined)?.items ?? []);
 
@@ -198,6 +213,7 @@ try {
     stage: "nowy",
     source: "polecenie",
     prospectName: `${PREFIX} Prospekt sp. z o.o.`,
+    prospectNip: prospectNip0,
     city: "Katowice",
     address: "ul. Testowa 1",
     services: ["kamery", "sswin"],
@@ -216,12 +232,21 @@ try {
   const other = await S("POST", "/leads", {
     title: `${PREFIX} Magazyn Wschód`,
     stage: "oferta",
+    prospectName: `${PREFIX} Magazyny sp. z o.o.`,
+    prospectNip: prospectNip0,
+    objectKind: "Teren produkcyjny",
+    mapsUrl: PIN,
     services: ["ofi"],
     estimatedMonthly: 800,
     salespersonId: otherSalesperson.id,
   });
   ok("POST drugiej szansy → 201", other.status === 201, other);
   const otherId = leadOf(other).id;
+  // Zwykły handlowiec zakłada szansę ZAWSZE na siebie (kontrakt HANDLOWY-NOWA-SZANSA)…
+  ok("POST handlowca: opiekun wymuszony na zalogowanego", leadOf(other).salespersonId === salesperson.id, other.data);
+  // …ale w edycji może ją przekazać koledze (dalej ją widzi jako autor).
+  const handedOver = await S("PUT", `/leads/${otherId}`, { salespersonId: otherSalesperson.id });
+  ok("PUT: przekazanie szansy koledze → 200", handedOver.status === 200 && leadOf(handedOver).salespersonId === otherSalesperson.id, handedOver);
 
   const nameless = await S("POST", "/leads", { stage: "nowy" });
   ok("POST bez tytułu → 400", nameless.status === 400, nameless);
@@ -269,7 +294,8 @@ try {
   ok("lista: szukajka po tytule znajduje obie szanse", listItems(all).length === 2, listItems(all).map((i) => i.id));
   const summary = (all.data as { summary: { count: number; monthly: number; weightedMonthly: number } }).summary;
   ok("lista: summary sumuje MRR całego zbioru", summary.count === 2 && summary.monthly === 2000, summary);
-  ok("lista: weightedMonthly liczy P%", Math.round(summary.weightedMonthly) === 720, summary);
+  // Ważony MRR z wagi etapu (P% zniknęło z UI): nowy 10% × 1200 + oferta 60% × 800.
+  ok("lista: weightedMonthly liczy wagę etapu", Math.round(summary.weightedMonthly) === 600, summary);
 
   const byStage = await S("GET", `/leads?q=${encodeURIComponent(PREFIX)}&stage=oferta`);
   ok("filtr etapu", listItems(byStage).map((i) => i.id).join() === String(otherId), byStage);
@@ -349,6 +375,16 @@ try {
   // =========================================================================
   // 4. Zmiana etapu
   // =========================================================================
+  const noLocation = await S("PATCH", `/leads/${leadId}/stage`, { stage: "wizja" });
+  ok(
+    "PATCH /stage → wizja bez rodzaju obiektu i pinezki → 400 z listą braków",
+    noLocation.status === 400 && /rodzaj obiektu/.test(noLocation.error ?? "") && /pinezka/.test(noLocation.error ?? ""),
+    noLocation
+  );
+  ok(
+    "PUT: uzupełnienie lokalizacji na etapie „nowy” → 200",
+    (await S("PUT", `/leads/${leadId}`, { objectKind: "Wspólnota mieszkaniowa", mapsUrl: PIN })).status === 200
+  );
   const toWizja = await S("PATCH", `/leads/${leadId}/stage`, { stage: "wizja" });
   ok("PATCH /stage → 200", toWizja.status === 200 && leadOf(toWizja).stage === "wizja", toWizja);
   const stageLog = db
@@ -483,6 +519,7 @@ try {
   const leadWithContact = await S("POST", "/leads", {
     title: `${PREFIX} Szansa do konwersji`,
     prospectName: `${PREFIX} Nowy Klient`,
+    privatePerson: true,
     salespersonId: salesperson.id,
     estimatedMonthly: 990,
     estimatedSetup: 5000,
@@ -564,6 +601,209 @@ try {
   ok("podgląd (view): GET /leads → 200", (await V("GET", "/leads")).status === 200);
   ok("podgląd (view): POST /leads → 403", (await V("POST", "/leads", { title: `${PREFIX} Nie powinno powstać` })).status === 403);
   ok("podgląd (view): PATCH /stage → 403", (await V("PATCH", `/leads/${leadId}/stage`, { stage: "oferta" })).status === 403);
+
+  // =========================================================================
+  // 10. Widoczność „tylko swoje” (src/lib/sales-scope.ts; pełny zestaw w
+  //     scripts/test-sales-calendar-perms.ts, sekcja 10)
+  // =========================================================================
+  const rivalUser = makeUser("rival", { "handlowy/leady": "edit", "handlowy/kontakty": "edit" });
+  db.update(schema.salespeople).set({ userId: rivalUser.id }).where(eq(schema.salespeople.id, otherSalesperson.id)).run();
+  const R = clientFor(rivalUser);
+  const managerUser = makeUser("manager", { "handlowy/leady": "view", "handlowy/wszystkie": "view" });
+  const M = clientFor(managerUser);
+  const rivalList = await R("GET", `/leads?q=${encodeURIComponent(PREFIX)}&includeClosed=1`);
+  ok("inny handlowiec: nie widzi szansy Anny na liście", !listItems(rivalList).some((i) => i.id === leadId), listItems(rivalList).map((i) => i.id));
+  ok("inny handlowiec: GET /leads/:id Anny → 404", (await R("GET", `/leads/${leadId}`)).status === 404);
+  ok("inny handlowiec: PUT szansy Anny → 404", (await R("PUT", `/leads/${leadId}`, { title: `${PREFIX} hack` })).status === 404);
+  ok("inny handlowiec: PATCH /stage Anny → 404", (await R("PATCH", `/leads/${leadId}/stage`, { stage: "oferta" })).status === 404);
+  ok("inny handlowiec: /leads/pick?id= Anny → pusto", ((await R("GET", `/leads/pick?id=${leadId}`)).data as unknown[]).length === 0);
+  ok("podgląd bez przypiętego handlowca: lista pusta", listItems(await V("GET", `/leads?q=${encodeURIComponent(PREFIX)}&includeClosed=1`)).length === 0);
+  const mgrList = await M("GET", `/leads?q=${encodeURIComponent(PREFIX)}&includeClosed=1`);
+  ok("kierownik (handlowy/wszystkie): widzi szansę Anny", listItems(mgrList).some((i) => i.id === leadId), listItems(mgrList).map((i) => i.id));
+  ok("kierownik: GET /leads/:id Anny → 200", (await M("GET", `/leads/${leadId}`)).status === 200);
+
+  // =========================================================================
+  // 11. Nowa szansa po NIP-ie (docs/HANDLOWY-NOWA-SZANSA.md)
+  // =========================================================================
+  const bossUser = makeUser("boss", { "handlowy/leady": "edit", "handlowy/wszystkie": "view" });
+  const B = clientFor(bossUser);
+
+  // --- klient wymagany: NIP albo osoba prywatna
+  const noClient = await S("POST", "/leads", { title: `${PREFIX} Bez klienta` });
+  ok("POST bez NIP-u i bez kontrahenta → 400", noClient.status === 400 && /NIP/.test(noClient.error ?? ""), noClient);
+  const badChecksum = await S("POST", "/leads", { title: `${PREFIX} Zły NIP`, prospectName: "X", prospectNip: "1234567890" });
+  ok("POST z NIP-em o złej sumie kontrolnej → 400", badChecksum.status === 400, badChecksum);
+  const nipNoName = await S("POST", "/leads", { title: `${PREFIX} NIP bez nazwy`, prospectNip: prospectNip0 });
+  ok("POST prospekta z NIP-em, ale bez nazwy → 400", nipNoName.status === 400, nipNoName);
+  const privNoName = await S("POST", "/leads", { title: `${PREFIX} Prywatny bez nazwy`, privatePerson: true });
+  ok("POST osoby prywatnej bez nazwiska → 400", privNoName.status === 400, privNoName);
+  const priv = await S("POST", "/leads", {
+    title: `${PREFIX} Dom prywatny`,
+    privatePerson: true,
+    prospectName: `${PREFIX} Jan Prywatny`,
+    prospectPhone: "600700800",
+  });
+  ok("POST osoby prywatnej bez NIP-u → 201", priv.status === 201 && leadOf(priv).prospectNip === null, priv);
+
+  // --- opiekun: handlowiec zawsze na siebie, kierownik może wskazać
+  ok("POST handlowca bez salespersonId → opiekun = on", leadOf(priv).salespersonId === salesperson.id, priv.data);
+  const bossLead = await B("POST", "/leads", {
+    title: `${PREFIX} Szansa od kierownika`,
+    prospectName: `${PREFIX} Klient kierownika`,
+    prospectNip: prospectNip0,
+    salespersonId: otherSalesperson.id,
+  });
+  ok("POST kierownika: wskazany opiekun zostaje", bossLead.status === 201 && leadOf(bossLead).salespersonId === otherSalesperson.id, bossLead);
+  const bossOwn = await B("POST", "/leads", {
+    title: `${PREFIX} Szansa kierownika bez opiekuna`,
+    prospectName: `${PREFIX} Klient kierownika 2`,
+    prospectNip: prospectNip0,
+  });
+  ok("POST kierownika bez salespersonId → na siebie (nieprzypięty = brak opiekuna)", bossOwn.status === 201 && leadOf(bossOwn).salespersonId === null, bossOwn);
+
+  // --- wizja wzwyż: rodzaj obiektu + pinezka
+  const base = { prospectName: `${PREFIX} Wizja sp. z o.o.`, prospectNip: prospectNip0 };
+  const wNoKind = await S("POST", "/leads", { ...base, title: `${PREFIX} W1`, stage: "wizja", mapsUrl: PIN });
+  ok("POST etap wizja bez rodzaju obiektu → 400", wNoKind.status === 400 && /rodzaj obiektu/.test(wNoKind.error ?? ""), wNoKind);
+  const wNoPin = await S("POST", "/leads", { ...base, title: `${PREFIX} W2`, stage: "negocjacje", objectKind: "Inne" });
+  ok("POST etap negocjacje bez pinezki → 400", wNoPin.status === 400 && /pinezka/.test(wNoPin.error ?? ""), wNoPin);
+  const wLatLng = await S("POST", "/leads", { ...base, title: `${PREFIX} W3`, stage: "wizja", objectKind: "Inne", lat: 50.1, lng: 19.1 });
+  ok("POST etap wizja z rodzajem i samymi współrzędnymi → 201", wLatLng.status === 201, wLatLng);
+  const wOk = await S("POST", "/leads", { ...base, title: `${PREFIX} W4`, stage: "kontakt" });
+  ok("POST etap kontakt bez lokalizacji → 201 (opcjonalna)", wOk.status === 201, wOk);
+  const wOkId = leadOf(wOk).id;
+  ok(
+    "PATCH /stage kontakt → przegrany bez lokalizacji → 200",
+    (await S("PATCH", `/leads/${wOkId}/stage`, { stage: "przegrany", lostReason: "cena" })).status === 200
+  );
+  const wLatLngId = leadOf(wLatLng).id;
+  const clearPin = await S("PUT", `/leads/${wLatLngId}`, { lat: null, lng: null });
+  ok("PUT na etapie wizja czyszczący pinezkę → 400", clearPin.status === 400, clearPin);
+  ok("PUT na etapie wizja bez dotykania lokalizacji → 200", (await S("PUT", `/leads/${wLatLngId}`, { title: `${PREFIX} W3b` })).status === 200);
+  const putStage = await S("PUT", `/leads/${wOkId}`, { stage: "oferta" });
+  ok("PUT zmieniający etap na ofertę bez lokalizacji → 400", putStage.status === 400, putStage);
+
+  // --- nip-check + kontrahent kolegi
+  const nipR = freshNip();
+  const rivalContractor = db
+    .insert(schema.contractors)
+    .values({ name: `${PREFIX} Klient Piotra`, nip: nipR, city: "Bytom", phone: "500500500", email: "tajne@example.invalid", salespersonId: otherSalesperson.id })
+    .returning()
+    .get();
+  const rivalLead = await R("POST", "/leads", {
+    title: `${PREFIX} Szansa Piotra`,
+    contractorId: rivalContractor.id,
+  });
+  ok("kolega zakłada szansę na swojego klienta → 201", rivalLead.status === 201, rivalLead);
+
+  const check = await S("GET", `/leads/nip-check/${nipR}`);
+  const chk = check.data as {
+    contractor: Record<string, unknown> | null;
+    openLeads: { id: number | null; title: string | null; stage: string; salespersonName: string | null; mine: boolean }[];
+  };
+  ok("nip-check → 200 i znajduje kontrahenta spoza portfela", check.status === 200 && chk.contractor?.id === rivalContractor.id && chk.contractor?.mine === false, check);
+  ok(
+    "nip-check: kontrahent tylko w minimum (id, nazwa, miasto, aktywny, mine)",
+    JSON.stringify(Object.keys(chk.contractor ?? {}).sort()) === JSON.stringify(["active", "city", "id", "mine", "name"]),
+    chk.contractor
+  );
+  const dup = chk.openLeads[0];
+  ok(
+    "nip-check: cudza otwarta szansa = etap + handlowiec, bez id i tytułu",
+    chk.openLeads.length === 1 && dup.id === null && dup.title === null && dup.mine === false && dup.salespersonName === `Piotr ${PREFIX}Nowak` && dup.stage === "nowy",
+    chk.openLeads
+  );
+  const checkRival = await R("GET", `/leads/nip-check/${nipR}`);
+  const chkR = checkRival.data as typeof chk;
+  ok("nip-check u właściciela: mine=true i tytuł swojej szansy", chkR.contractor?.mine === true && chkR.openLeads[0]?.title === `${PREFIX} Szansa Piotra`, chkR);
+  const checkExcl = await R("GET", `/leads/nip-check/${nipR}?excludeLeadId=${leadOf(rivalLead).id}`);
+  ok("nip-check ?excludeLeadId pomija edytowaną szansę", (checkExcl.data as typeof chk).openLeads.length === 0, checkExcl.data);
+  const checkProspect = await S("GET", `/leads/nip-check/${prospectNip0}`);
+  const chkP = checkProspect.data as typeof chk;
+  ok(
+    "nip-check: prospekt bez kartoteki → contractor null, widzi duplikaty prospektów (własne z tytułem)",
+    chkP.contractor === null && chkP.openLeads.length >= 2 && chkP.openLeads.some((l) => l.mine && l.title !== null) && chkP.openLeads.some((l) => !l.mine && l.title === null),
+    chkP
+  );
+  ok("nip-check z błędnym NIP-em → 400", (await S("GET", "/leads/nip-check/1234567890")).status === 400);
+  ok("nip-check bez handlowy/* → 403", (await X("GET", `/leads/nip-check/${nipR}`)).status === 403);
+
+  // --- podpięcie klienta spoza portfela wyłącznie po NIP-ie
+  const byIdOnly = await S("POST", "/leads", { title: `${PREFIX} Po samym id`, contractorId: rivalContractor.id });
+  ok("POST z cudzym contractorId bez NIP-u → 400", byIdOnly.status === 400, byIdOnly);
+  const wrongNip = await S("POST", "/leads", { title: `${PREFIX} Zły NIP`, contractorId: rivalContractor.id, contractorNip: prospectNip0 });
+  ok("POST z cudzym contractorId i nie tym NIP-em → 400", wrongNip.status === 400, wrongNip);
+  const putForeign = await S("PUT", `/leads/${wOkId}`, { contractorId: rivalContractor.id });
+  ok("PUT z cudzym contractorId bez NIP-u → 400", putForeign.status === 400, putForeign);
+  // Po zapisie szansy klient staje się „mój” (sales-scope: mam z nim szansę).
+  const byNip = await S("POST", "/leads", { title: `${PREFIX} Po NIP-ie`, contractorId: rivalContractor.id, contractorNip: nipR });
+  ok("POST z cudzym contractorId + zgodny NIP → 201 (bez duplikatu prospekta)", byNip.status === 201 && leadOf(byNip).contractorId === rivalContractor.id && leadOf(byNip).prospectName === null, byNip);
+  ok("szansa po NIP-ie widoczna dla autora", (await S("GET", `/leads/${leadOf(byNip).id}`)).status === 200);
+  // Własny klient (opiekun) — po id, bez NIP-u.
+  const ownClient = await S("POST", "/leads", { title: `${PREFIX} Własny klient`, contractorId: contractor.id });
+  ok("POST z własnym klientem po samym id → 201", ownClient.status === 201, ownClient);
+  // Kierownik widzi cały dział — po id bez NIP-u.
+  ok("POST kierownika z dowolnym contractorId → 201", (await B("POST", "/leads", { title: `${PREFIX} Kierownik po id`, contractorId: rivalContractor.id })).status === 201);
+
+  // =========================================================================
+  // 12. Analityka handlowców „tylko swoje” (/analytics/lejek, /analytics/handlowcy)
+  // =========================================================================
+  {
+    type Funnel = { leads: number; bySalesperson: { salespersonId: number | null; leads: number }[] };
+    type Portfolio = { rows: { id: number }[]; unassigned: { objectsCount: number } };
+    const anaSales = makeUser("ana-sales", { "handlowy/leady": "edit", "analityka/handlowcy": "view" });
+    const anaSp = db
+      .insert(schema.salespeople)
+      .values({ firstName: "Celina", lastName: `${PREFIX}Analityczna`, userId: anaSales.id })
+      .returning()
+      .get();
+    const anaUnlinked = makeUser("ana-unlinked", { "handlowy/leady": "view", "analityka/handlowcy": "view" });
+    const anaBoard = makeUser("ana-board", { "analityka/handlowcy": "view" });
+    const anaMgr = makeUser("ana-mgr", { "handlowy/leady": "view", "handlowy/wszystkie": "view", "analityka/handlowcy": "view" });
+    db.insert(schema.leads)
+      .values([
+        { title: `${PREFIX} Analityka moja 1`, stage: "nowy", salespersonId: anaSp.id },
+        { title: `${PREFIX} Analityka moja 2`, stage: "oferta", salespersonId: anaSp.id },
+      ])
+      .run();
+    const AS = clientFor(anaSales);
+    const AU = clientFor(anaUnlinked);
+    const AB = clientFor(anaBoard);
+    const AM = clientFor(anaMgr);
+
+    const fS = await AS("GET", "/analytics/lejek");
+    const fSd = fS.data as Funnel;
+    ok("lejek handlowca: 200", fS.status === 200, fS);
+    ok("lejek handlowca: kohorta = tylko 2 własne szanse", fSd?.leads === 2, fSd?.leads);
+    ok(
+      "lejek handlowca: „Handlowcy” tylko on sam",
+      fSd?.bySalesperson.length === 1 && fSd.bySalesperson[0].salespersonId === anaSp.id,
+      fSd?.bySalesperson
+    );
+    const fSo = (await AS("GET", `/analytics/lejek?salespersonId=${otherSalesperson.id}`)).data as Funnel;
+    ok("lejek handlowca: filtr na kolegę NIE poszerza zasięgu (0)", fSo?.leads === 0, fSo?.leads);
+    const fU = (await AU("GET", "/analytics/lejek")).data as Funnel;
+    ok("lejek konta handlowego bez przypięcia: pusto", fU?.leads === 0 && fU.bySalesperson.length === 0, fU);
+    const fB = (await AB("GET", "/analytics/lejek")).data as Funnel;
+    const fM = (await AM("GET", "/analytics/lejek")).data as Funnel;
+    ok("lejek konta bez kluczy handlowych (zarząd): cały zespół", (fB?.leads ?? 0) > 2 && fB.bySalesperson.length > 1, fB?.leads);
+    ok("lejek kierownika = lejek zarządu", fM?.leads === fB?.leads, { m: fM?.leads, b: fB?.leads });
+    ok("lejek handlowca bez analityka/handlowcy → 403", (await S("GET", "/analytics/lejek")).status === 403);
+
+    const pS = (await AS("GET", "/analytics/handlowcy")).data as Portfolio;
+    ok(
+      "rentowność handlowców: handlowiec widzi tylko swój wiersz, bez portfela niczyjego",
+      pS?.rows.length === 1 && pS.rows[0].id === anaSp.id && pS.unassigned.objectsCount === 0,
+      pS
+    );
+    const pU = (await AU("GET", "/analytics/handlowcy")).data as Portfolio;
+    ok("rentowność handlowców: nieprzypięty → brak wierszy", pU?.rows.length === 0, pU?.rows);
+    const allSp = db.select({ id: schema.salespeople.id }).from(schema.salespeople).all().length;
+    const pB = (await AB("GET", "/analytics/handlowcy?limit=1000")).data as Portfolio;
+    const pM = (await AM("GET", "/analytics/handlowcy?limit=1000")).data as Portfolio;
+    ok("rentowność handlowców: zarząd widzi wszystkich handlowców", pB?.rows.length === allSp, { got: pB?.rows.length, allSp });
+    ok("rentowność handlowców: kierownik = zarząd", pM?.rows.length === pB?.rows.length, { m: pM?.rows.length, b: pB?.rows.length });
+  }
 } finally {
   cleanup();
 }

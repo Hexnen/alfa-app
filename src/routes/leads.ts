@@ -44,6 +44,7 @@ import {
   type LeadJson,
 } from "../lib/sales-leads.js";
 import { legacyObjectType } from "../lib/object-services.js";
+import { assertLeadVisible, contractorVisibleSql, leadVisibleSql, salesScope } from "../lib/sales-scope.js";
 import { computeOffer } from "../lib/offer-calc.js";
 import { getCompanyConfig } from "../lib/company-config.js";
 import { OFFER_SECTION_CATEGORIES } from "../db/schema.js";
@@ -64,6 +65,35 @@ const BOARD_LIMIT = 200;
 
 /** Ile dni wstecz pokazują zwinięte kolumny „Wygrane” i „Przegrane”. */
 const BOARD_CLOSED_DAYS = 30;
+
+/**
+ * Waga etapu (%) do „ważonego MRR” — zastępuje ręczne `probability`, które
+ * zniknęło z UI 2026-11-02 (docs/HANDLOWY-NOWA-SZANSA.md). Kolumna `probability`
+ * zostaje w bazie, ale nic jej już nie czyta. Lustro: `LEAD_STAGE_WEIGHT`
+ * w frontend/src/lib/sales-labels.ts.
+ */
+export const LEAD_STAGE_WEIGHT: Record<LeadStage, number> = {
+  nowy: 10,
+  kontakt: 20,
+  wizja: 40,
+  oferta: 60,
+  negocjacje: 80,
+  wygrany: 100,
+  przegrany: 0,
+};
+
+const STAGE_WEIGHT_SQL = sql.raw(
+  `(CASE leads.stage ${Object.entries(LEAD_STAGE_WEIGHT)
+    .map(([k, w]) => `WHEN '${k}' THEN ${w}`)
+    .join(" ")} ELSE 0 END)`
+);
+
+/**
+ * Etapy, od których szansa MUSI mieć rodzaj obiektu i pinezkę (decyzja właściciela
+ * 2026-11-02): od wizji lokalnej wzwyż — na wizję jedzie się pod konkretny adres.
+ * „Przegrany” celowo poza listą: zamknięcie przegranej nie może wymagać dojazdu.
+ */
+const LOCATION_REQUIRED_STAGES: readonly LeadStage[] = ["wizja", "oferta", "negocjacje", "wygrany"];
 
 // ---------------------------------------------------------------------------
 // Drobne parsery (wzorzec: src/routes/objects.ts, src/routes/salespeople.ts)
@@ -261,6 +291,11 @@ function listFilters(c: Context, user: User, now: string): ListFilters {
   const conditions: SQL[] = [];
   let empty = false;
 
+  // Handlowiec bez `handlowy/wszystkie` widzi wyłącznie SWOJE szanse (src/lib/sales-scope.ts).
+  // Ten sam filtr niesie lista, picker i agregat pod listą.
+  const own = leadVisibleSql(salesScope(user));
+  if (own) conditions.push(own);
+
   if (c.req.query("includeDeleted") !== "1") conditions.push(isNull(schema.leads.deletedAt));
 
   const q = (c.req.query("q") || "").trim();
@@ -383,7 +418,7 @@ app.get("/", async (c) => {
         count: sql<number>`count(*)`,
         monthly: sql<number | null>`sum(coalesce(leads.estimated_monthly, 0))`,
         setup: sql<number | null>`sum(coalesce(leads.estimated_setup, 0))`,
-        weighted: sql<number | null>`sum(coalesce(leads.estimated_monthly, 0) * coalesce(leads.probability, 0) / 100.0)`,
+        weighted: sql<number | null>`sum(coalesce(leads.estimated_monthly, 0) * ${STAGE_WEIGHT_SQL} / 100.0)`,
       })
       .from(schema.leads)
       .where(where)
@@ -435,7 +470,7 @@ app.get("/pick", async (c) => {
       ids = db
         .select({ id: schema.leads.id })
         .from(schema.leads)
-        .where(and(eq(schema.leads.id, id), isNull(schema.leads.deletedAt)))
+        .where(and(eq(schema.leads.id, id), isNull(schema.leads.deletedAt), leadVisibleSql(salesScope(user))))
         .all()
         .map((r) => r.id);
     } else {
@@ -480,6 +515,8 @@ app.get("/board", async (c) => {
     const user = getUser(c);
     const now = zonedNow();
     const base: SQL[] = [isNull(schema.leads.deletedAt)];
+    const own = leadVisibleSql(salesScope(user));
+    if (own) base.push(own);
 
     const sp = salespersonCondition(c.req.query("salespersonId"), user);
     if (sp.cond) base.push(sp.cond);
@@ -553,6 +590,9 @@ app.get("/stats/pipeline", async (c) => {
     const user = getUser(c);
     const now = zonedNow();
     const conds: SQL[] = [isNull(schema.leads.deletedAt)];
+    // Pulpit: agregaty liczone WYŁĄCZNIE z widocznych szans (src/lib/sales-scope.ts).
+    const own = leadVisibleSql(salesScope(user));
+    if (own) conds.push(own);
     const sp = salespersonCondition(c.req.query("salespersonId"), user);
     if (sp.cond) conds.push(sp.cond);
 
@@ -665,10 +705,15 @@ app.get("/stats/pipeline", async (c) => {
 // GET /leads/:id — karta szansy
 // ---------------------------------------------------------------------------
 
-/** Wiersz szansy albo 404. `includeDeleted` czyta też szanse z kosza (przywracanie). */
-function leadRow(id: number, includeDeleted = false) {
+/**
+ * Wiersz szansy albo 404. `includeDeleted` czyta też szanse z kosza (przywracanie).
+ * Cudza szansa (poza zasięgiem handlowca, src/lib/sales-scope.ts) = 404 jak nieistniejąca —
+ * dlatego KAŻDA trasa `/:id…` idzie przez tę funkcję z userem.
+ */
+function leadRow(id: number, user: User, includeDeleted = false) {
   const row = db.select().from(schema.leads).where(eq(schema.leads.id, id)).get();
   if (!row || (!includeDeleted && row.deletedAt)) throw new ApiError(404, "Szansa nie istnieje");
+  assertLeadVisible(user, id);
   return row;
 }
 
@@ -682,13 +727,122 @@ const ACTIVITY_FIELDS = {
   status: schema.calendarEvents.status,
 } as const;
 
+// ---------------------------------------------------------------------------
+// GET /leads/nip-check/:nip — „kto to jest” przy zakładaniu szansy po NIP-ie
+// ---------------------------------------------------------------------------
+
+/**
+ * Sprawdza NIP przed założeniem szansy: czy klient jest już w kartotece i czy ktoś
+ * nie prowadzi już z nim otwartej szansy (P2-1, duplikaty). Celowo PONAD
+ * widocznością „tylko swoje” — handlowiec nie widzi w słownikach klientów, z którymi
+ * nic go nie łączy, a właśnie wtedy musi się dowiedzieć, że klient istnieje.
+ *
+ * Dlatego zwraca MINIMUM:
+ *  - kontrahent: id (żeby podpiąć szansę), nazwa i miasto (te same dane są
+ *    publiczne w wykazie VAT MF) + `mine` — czy to już mój klient. Bez telefonów,
+ *    e-maili, adresów, obiektów, umów, kontaktów.
+ *  - otwarte szanse z tym NIP-em (kontrahent albo prospekt): etap i handlowiec.
+ *    Tytuł i id — wyłącznie dla szans, które pytający i tak widzi.
+ * `?excludeLeadId=` pomija edytowaną szansę (dialog edycji nie ostrzega sam przed sobą).
+ */
+app.get("/nip-check/:nip", async (c) => {
+  try {
+    const user = getUser(c);
+    const nip = normalizeNIP(c.req.param("nip"));
+    if (!validateNIP(nip)) throw new ApiError(400, "Nieprawidłowy NIP (błędna suma kontrolna)");
+    const excludeRaw = Number(c.req.query("excludeLeadId"));
+    const excludeId = Number.isInteger(excludeRaw) && excludeRaw > 0 ? excludeRaw : null;
+    const scope = salesScope(user);
+
+    // Kilka kartotek z tym samym NIP-em (stare duplikaty) — bierzemy aktywną, najstarszą.
+    const contractorRow = db
+      .select({
+        id: schema.contractors.id,
+        name: schema.contractors.name,
+        city: schema.contractors.city,
+        active: schema.contractors.active,
+      })
+      .from(schema.contractors)
+      .where(eq(schema.contractors.nip, nip))
+      .orderBy(desc(schema.contractors.active), asc(schema.contractors.id))
+      .get();
+
+    let mine = true;
+    if (contractorRow && !scope.all) {
+      mine = !!db
+        .select({ id: schema.contractors.id })
+        .from(schema.contractors)
+        .where(and(eq(schema.contractors.id, contractorRow.id), contractorVisibleSql(scope)))
+        .get();
+    }
+
+    const clientCond = contractorRow
+      ? or(eq(schema.leads.prospectNip, nip), eq(schema.leads.contractorId, contractorRow.id))
+      : eq(schema.leads.prospectNip, nip);
+    const rows = db
+      .select({
+        id: schema.leads.id,
+        title: schema.leads.title,
+        stage: schema.leads.stage,
+        spFirst: schema.salespeople.firstName,
+        spLast: schema.salespeople.lastName,
+      })
+      .from(schema.leads)
+      .leftJoin(schema.salespeople, eq(schema.salespeople.id, schema.leads.salespersonId))
+      .where(
+        and(
+          clientCond,
+          isNull(schema.leads.deletedAt),
+          inArray(schema.leads.stage, [...LEAD_OPEN_STAGES]),
+          excludeId ? sql`${schema.leads.id} <> ${excludeId}` : undefined
+        )
+      )
+      .orderBy(desc(schema.leads.updatedAt))
+      .limit(20)
+      .all();
+    const visibleIds = new Set(
+      rows.length && !scope.all
+        ? db
+            .select({ id: schema.leads.id })
+            .from(schema.leads)
+            .where(and(inArray(schema.leads.id, rows.map((r) => r.id)), leadVisibleSql(scope)))
+            .all()
+            .map((r) => r.id)
+        : rows.map((r) => r.id)
+    );
+
+    return c.json({
+      success: true,
+      data: {
+        nip,
+        contractor: contractorRow
+          ? { id: contractorRow.id, name: contractorRow.name, city: contractorRow.city ?? null, active: !!contractorRow.active, mine }
+          : null,
+        openLeads: rows.map((r) => {
+          const visible = visibleIds.has(r.id);
+          return {
+            id: visible ? r.id : null,
+            title: visible ? r.title : null,
+            stage: r.stage,
+            salespersonName: [r.spFirst, r.spLast].filter(Boolean).join(" ") || null,
+            mine: visible,
+          };
+        }),
+      },
+    });
+  } catch (error) {
+    return handleError(c, error, "sprawdzania NIP-u");
+  }
+});
+
 app.get("/:id{[0-9]+}", async (c) => {
   try {
     const id = idParam(c);
+    const user = getUser(c);
     const now = zonedNow();
     // `leadRow` odsiewa szanse z kosza (404) — `loadLeads` czyta po id i o soft
     // delete nic nie wie, bo obsługuje też listę z `includeDeleted=1`.
-    leadRow(id);
+    leadRow(id, user);
     const lead = loadLead(db, id, now);
     if (!lead) throw new ApiError(404, "Szansa nie istnieje");
 
@@ -861,6 +1015,9 @@ function parseLeadInput(b: Record<string, unknown>, partial: boolean): LeadPatch
   if (has("prospectName")) out.prospectName = optText(b.prospectName, "prospectName", 200);
   if (has("prospectNip")) {
     const nip = optText(b.prospectNip, "prospectNip", 20);
+    if (nip && !validateNIP(normalizeNIP(nip))) {
+      throw new ApiError(400, "Nieprawidłowy NIP prospekta (błędna suma kontrolna)");
+    }
     out.prospectNip = nip ? normalizeNIP(nip) : null;
   }
   if (has("prospectPhone")) out.prospectPhone = optText(b.prospectPhone, "prospectPhone", 60);
@@ -914,12 +1071,97 @@ function diffSnapshot(row: typeof schema.leads.$inferSelect): Record<string, unk
   };
 }
 
+/** Czy szansa ma pinezkę: link do mapy albo para współrzędnych. */
+function hasPin(row: { mapsUrl?: string | null; lat?: number | null; lng?: number | null }): boolean {
+  return !!row.mapsUrl?.trim() || (row.lat != null && row.lng != null);
+}
+
+/**
+ * Od wizji lokalnej wzwyż szansa musi mieć rodzaj obiektu i pinezkę (400 z listą
+ * braków). Wołane przy POST, przy PUT (gdy zmienia się etap albo lokalizacja)
+ * i przy `PATCH /stage` (gdy zmienia się etap).
+ */
+function assertLocationForStage(
+  stage: LeadStage,
+  row: { objectKind?: string | null; mapsUrl?: string | null; lat?: number | null; lng?: number | null }
+): void {
+  if (!LOCATION_REQUIRED_STAGES.includes(stage)) return;
+  const missing: string[] = [];
+  if (!row.objectKind?.trim()) missing.push("rodzaj obiektu");
+  if (!hasPin(row)) missing.push("pinezka na mapie");
+  if (missing.length) {
+    throw new ApiError(
+      400,
+      `Od etapu „Wizja lokalna” szansa wymaga rodzaju obiektu i pinezki — uzupełnij: ${missing.join(", ")}`
+    );
+  }
+}
+
+/** Pola lokalizacji w body — ich obecność w PUT uruchamia kontrolę etapu. */
+const LOCATION_KEYS = ["objectKind", "mapsUrl", "lat", "lng"] as const;
+
+/**
+ * Kontrahent podpinany do szansy przez konto zawężone (src/lib/sales-scope.ts):
+ * jeśli to jeszcze nie „mój klient”, wolno go wskazać WYŁĄCZNIE po NIP-ie
+ * (`contractorNip` w body = NIP z kartoteki). Inaczej handlowiec mógłby podpiąć
+ * dowolne id i przez to „przejąć” widoczność cudzego klienta bez znajomości
+ * nawet jego NIP-u. Konto widzące cały dział — bez ograniczeń.
+ */
+function assertContractorReachable(user: User, contractorId: number, b: Record<string, unknown>): void {
+  const scope = salesScope(user);
+  if (scope.all) return;
+  const own = db
+    .select({ id: schema.contractors.id })
+    .from(schema.contractors)
+    .where(and(eq(schema.contractors.id, contractorId), contractorVisibleSql(scope)))
+    .get();
+  if (own) return;
+  const row = db
+    .select({ nip: schema.contractors.nip })
+    .from(schema.contractors)
+    .where(eq(schema.contractors.id, contractorId))
+    .get();
+  const claimed = typeof b.contractorNip === "string" ? normalizeNIP(b.contractorNip) : "";
+  if (!row?.nip || !claimed || normalizeNIP(row.nip) !== claimed) {
+    throw new ApiError(400, "Klienta spoza Twojego portfela wskaż po NIP-ie");
+  }
+}
+
+/**
+ * Nowa szansa musi wskazywać klienta: kontrahenta z kartoteki ALBO prospekta
+ * z NIP-em. Wyjątek: osoba prywatna (`privatePerson: true`, np. dom prywatny) —
+ * bez NIP-u, ale z nazwą/nazwiskiem.
+ */
+function assertClient(patch: LeadPatch, b: Record<string, unknown>): void {
+  if (patch.contractorId != null) return;
+  if (!patch.prospectNip && b.privatePerson !== true) {
+    throw new ApiError(400, "Podaj NIP klienta (albo zaznacz osobę prywatną bez NIP-u)");
+  }
+  if (!patch.prospectName) {
+    throw new ApiError(400, b.privatePerson === true ? "Podaj imię i nazwisko klienta prywatnego" : "Podaj nazwę klienta");
+  }
+}
+
 app.post("/", async (c) => {
   try {
     const user = getUser(c);
     const b = await body(c);
     const patch = parseLeadInput(b, false);
     assertLeadRefs(db, patch);
+    const scope = salesScope(user);
+    // Opiekun nowej szansy: handlowiec zalogowanego konta. Wskazać innego może
+    // tylko konto widzące cały dział (admin / `handlowy/wszystkie`); bez podanego
+    // `salespersonId` także ono dostaje szansę na siebie.
+    const ownSid = salespersonIdForUser(db, user?.id);
+    if (!scope.all || !Object.prototype.hasOwnProperty.call(b, "salespersonId")) {
+      patch.salespersonId = ownSid;
+    }
+    assertClient(patch, b);
+    if (patch.contractorId != null) {
+      // Prospekt i kontrahent wykluczają się — dane klienta są w kartotece.
+      assertContractorReachable(user, patch.contractorId, b);
+    }
+    assertLocationForStage(patch.stage ?? "nowy", patch);
 
     const id = db.transaction((tx) => {
       const row = tx
@@ -974,17 +1216,35 @@ app.put("/:id{[0-9]+}", async (c) => {
   try {
     const user = getUser(c);
     const id = idParam(c);
-    const before = leadRow(id);
+    const before = leadRow(id, user);
     const b = await body(c);
     const patch = parseLeadInput(b, true);
     assertLeadRefs(db, patch);
+    if (patch.contractorId != null && patch.contractorId !== before.contractorId) {
+      assertContractorReachable(user, patch.contractorId, b);
+    }
+    // Edycja nie może „zgubić” klienta: szansa, która miała kontrahenta albo NIP,
+    // musi go mieć dalej (stare szanse bez NIP-u zapisują się jak dotąd).
+    const merged = { ...before, ...patch };
+    if ((before.contractorId != null || before.prospectNip) && merged.contractorId == null && !merged.prospectNip) {
+      assertClient({ contractorId: merged.contractorId, prospectNip: merged.prospectNip, prospectName: merged.prospectName }, b);
+    }
+    // Wymóg lokalizacji pilnujemy, gdy zapis zmienia etap albo dotyka lokalizacji
+    // (dialog wysyła ją zawsze). Częściowe PUT-y innych ekranów (np. samo
+    // podpięcie kontrahenta) nie blokują starych szans bez pinezki.
+    const stageChanged = patch.stage !== undefined && patch.stage !== before.stage;
+    if (stageChanged || LOCATION_KEYS.some((k) => Object.prototype.hasOwnProperty.call(b, k))) {
+      assertLocationForStage(patch.stage ?? before.stage, { ...before, ...patch });
+    }
 
     db.transaction((tx) => {
       tx.update(schema.leads)
         .set({ ...patch, updatedBy: user?.id ?? null, updatedAt: sql`(datetime('now'))` })
         .where(eq(schema.leads.id, id))
         .run();
-      const after = leadRow(id);
+      // Bez kontroli zasięgu: przepisanie szansy na kolegę jest dozwolone, a po nim
+      // szansa wypada z zasięgu autora zmiany — nie wolno wtedy wycofać zapisu.
+      const after = tx.select().from(schema.leads).where(eq(schema.leads.id, id)).get()!;
       logFieldDiffs(tx, {
         entityType: ENTITY,
         entityId: id,
@@ -1022,7 +1282,7 @@ app.patch("/:id{[0-9]+}/stage", async (c) => {
   try {
     const user = getUser(c);
     const id = idParam(c);
-    const before = leadRow(id);
+    const before = leadRow(id, user);
     const b = await body(c);
     const stage = oneOf(b.stage, LEAD_STAGES, "stage");
     if (!stage) throw new ApiError(400, "Etap jest wymagany");
@@ -1033,6 +1293,7 @@ app.patch("/:id{[0-9]+}/stage", async (c) => {
     if (stage === "przegrany" && !lostReason) {
       throw new ApiError(400, "Etap „przegrany” wymaga podania powodu");
     }
+    if (stage !== before.stage) assertLocationForStage(stage, before);
 
     db.transaction((tx) => {
       tx.update(schema.leads)
@@ -1099,7 +1360,7 @@ app.post("/:id{[0-9]+}/convert", async (c) => {
   try {
     const user = getUser(c);
     const id = idParam(c);
-    const lead = leadRow(id);
+    const lead = leadRow(id, user);
     const b = await body(c);
 
     const objRaw = b.object;
@@ -1275,8 +1536,9 @@ const SERVICE_TO_OBJECT: Record<LeadService, "kamery" | "sswin" | "wideorecepcja
 
 app.get("/:id{[0-9]+}/order-prefill", async (c) => {
   try {
+    const user = getUser(c);
     const id = idParam(c);
-    const lead = leadRow(id);
+    const lead = leadRow(id, user);
 
     // Osoba kontaktowa: główna u kontrahenta, a gdy jej nie ma — pierwsza szansy.
     const contact = db
@@ -1371,7 +1633,7 @@ app.delete("/:id{[0-9]+}", async (c) => {
   try {
     const user = getUser(c);
     const id = idParam(c);
-    const lead = leadRow(id);
+    const lead = leadRow(id, user);
     db.transaction((tx) => {
       tx.update(schema.leads)
         .set({ deletedAt: sql`(datetime('now'))`, updatedBy: user?.id ?? null, updatedAt: sql`(datetime('now'))` })
@@ -1395,7 +1657,7 @@ app.post("/:id{[0-9]+}/restore", async (c) => {
   try {
     const user = getUser(c);
     const id = idParam(c);
-    const lead = leadRow(id, true);
+    const lead = leadRow(id, user, true);
     if (!lead.deletedAt) throw new ApiError(409, "Szansa nie jest usunięta");
     db.transaction((tx) => {
       tx.update(schema.leads)

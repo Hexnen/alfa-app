@@ -33,7 +33,7 @@ import {
   ActivityList,
   splitActivities,
 } from "@/components/sales/ActivityList";
-import { SalesScopeToggle, useSalesScope } from "@/components/sales/SalesScopeToggle";
+import { SalesScopeToggle, SalesUnlinkedNotice, useSalesScope } from "@/components/sales/SalesScopeToggle";
 import {
   ChartCard,
   EmptyState,
@@ -94,7 +94,7 @@ export function HandlowyPulpit() {
   // Zakładka pulpitu jest do czytania; planowanie aktywności wymaga tego samego
   // prawa, co kalendarz handlowy (kalendarz ALBO leady) — jak na backendzie.
   const editable = SALES_CALENDAR.editTabs.some((t) => canEdit(t));
-  const { scope, setScope, salespersonId, hidden: scopeHidden } = useSalesScope();
+  const { scope, setScope, salespersonId, hidden: scopeHidden, unlinked: scopeUnlinked } = useSalesScope();
   const spFilter = scope === "mine" && salespersonId != null ? [salespersonId] : undefined;
 
   const [events, setEvents] = useState<CalendarEvent[]>([]);
@@ -221,6 +221,7 @@ export function HandlowyPulpit() {
           )}
         </div>
       </div>
+      {scopeUnlinked && <SalesUnlinkedNotice />}
 
       {!editable && <ReadOnlyBanner />}
 
@@ -271,7 +272,8 @@ export function HandlowyPulpit() {
         />
       </KpiRow>
 
-      <div className="grid gap-4 lg:grid-cols-2">
+      {/* [&>*]:min-w-0 — karty w siatce nie mogą rozpychać kolumny (na telefonie wiersze agendy wychodziły poza ekran i były ucinane). */}
+      <div className="grid gap-4 lg:grid-cols-2 [&>*]:min-w-0">
         {/* --- Agenda na dziś --- */}
         <Card data-testid="pulpit-agenda">
           <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-3">
@@ -387,7 +389,7 @@ export function HandlowyPulpit() {
         </Card>
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className="grid gap-4 lg:grid-cols-2 [&>*]:min-w-0">
         {/* --- Lejek --- */}
         <ChartCard
           title="Lejek"

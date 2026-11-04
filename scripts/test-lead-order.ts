@@ -263,8 +263,12 @@ try {
   // =========================================================================
   const created = await S("POST", "/leads", {
     title: `${PREFIX} Biurowiec Centrum`,
-    stage: "oferta",
+    // „kontakt”, nie „oferta”: od wizji wzwyż pinezka jest wymagana, a test
+    // prefillu sprawdza właśnie szansę BEZ pinezki (HANDLOWY-NOWA-SZANSA).
+    stage: "kontakt",
     contractorId: contractor.id,
+    // Kontrahent spoza portfela handlowca — podpinany po NIP-ie.
+    contractorNip: leadNip,
     city: "Katowice",
     address: "ul. Testowa 1",
     objectKind: "Biurowiec",
@@ -456,7 +460,12 @@ try {
   // =========================================================================
   // 5. Szansa usunięta / nieistniejąca → zlecenie nie powstaje
   // =========================================================================
-  const ghost = await S("POST", "/leads", { title: `${PREFIX} Duch`, salespersonId: salesperson.id });
+  const ghost = await S("POST", "/leads", {
+    title: `${PREFIX} Duch`,
+    privatePerson: true,
+    prospectName: `${PREFIX} Duch`,
+    salespersonId: salesperson.id,
+  });
   const ghostId = dataOf<{ id: number }>(ghost).id;
   await S("DELETE", `/leads/${ghostId}`);
   const ghostNip = freshNip();
@@ -481,6 +490,8 @@ try {
   // =========================================================================
   const publicLead = await S("POST", "/leads", {
     title: `${PREFIX} Cudza szansa`,
+    privatePerson: true,
+    prospectName: `${PREFIX} Cudzy klient`,
     salespersonId: salesperson.id,
   });
   const publicLeadId = dataOf<{ id: number }>(publicLead).id;
@@ -518,6 +529,8 @@ try {
     title: `${PREFIX} Szansa na ofertę`,
     stage: "oferta",
     contractorId: contractor.id,
+    objectKind: "Biurowiec",
+    mapsUrl: "https://www.google.com/maps?q=50.2649,19.0238",
     address: "ul. Ofertowa 7",
     city: "Gliwice",
     salespersonId: salesperson.id,

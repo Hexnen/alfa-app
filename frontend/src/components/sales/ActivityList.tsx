@@ -253,7 +253,8 @@ export function ActivityList({
                     className="inline-flex h-7 items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-muted disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <Check className="h-3.5 w-3.5" aria-hidden />
-                    <span className={compact ? "sr-only" : undefined}>Zrobione</span>
+                    {/* Na telefonie same ikony — z etykietami wiersz nie mieścił się w 390 px. */}
+                    <span className={compact ? "sr-only" : "sr-only sm:not-sr-only"}>Zrobione</span>
                   </button>
                 )}
                 {onPostpone && ev.status !== "done" && (
@@ -278,7 +279,7 @@ export function ActivityList({
                   >
                     <Timer className="h-3.5 w-3.5" aria-hidden />
                     <span className="sr-only">Przełóż o dzień</span>
-                    {!compact && <span aria-hidden>+1 dzień</span>}
+                    {!compact && <span aria-hidden className="hidden sm:inline">+1 dzień</span>}
                   </button>
                 )}
               </span>

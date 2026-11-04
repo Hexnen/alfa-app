@@ -41,6 +41,7 @@ import {
 import { ApiError } from "../lib/calendar-labels.js";
 import { getUser } from "../middleware/auth.js";
 import { fetchObjectPickCatalog } from "../lib/object-catalog.js";
+import { objectVisibleSql, restrictCatalogToOwn, salesScope } from "../lib/sales-scope.js";
 import { canEdit, canView } from "../lib/auth/permissions.js";
 import type { DbOrTx } from "../lib/activity-log.js";
 import {
@@ -239,7 +240,20 @@ app.get("/catalog", (c) => {
       return c.json({ success: false, error: "Nieprawidłowy contractorId" }, 400);
     }
   }
-  return c.json({ success: true, data: fetchObjectPickCatalog({ contractorId }) });
+  // Kontekst handlowy: handlowiec, który ma do słownika wyłącznie klucze handlowe,
+  // widzi tylko „swoje obiekty” (src/lib/sales-scope.ts). Inne moduły — pełny słownik.
+  const user = getUser(c);
+  const scope = restrictCatalogToOwn(user, [
+    "objects",
+    "technical/kalendarz",
+    "contracts",
+    "orders",
+    "technical/realizacje",
+    "contractors",
+  ])
+    ? objectVisibleSql(salesScope(user))
+    : undefined;
+  return c.json({ success: true, data: fetchObjectPickCatalog({ contractorId, scope }) });
 });
 
 // Get all objects with filtering

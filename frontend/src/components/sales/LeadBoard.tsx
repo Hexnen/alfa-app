@@ -393,9 +393,6 @@ function LeadCard({
         <span className="text-sm font-semibold tabular-nums">
           {lead.estimatedMonthly != null ? `${formatCurrency(lead.estimatedMonthly)}/mies.` : "—"}
         </span>
-        {lead.probability != null && (
-          <span className="text-[11px] tabular-nums text-muted-foreground">{lead.probability}%</span>
-        )}
       </div>
       {!compact && lead.estimatedSetup != null && lead.estimatedSetup > 0 && (
         <p className="text-[11px] tabular-nums text-muted-foreground">

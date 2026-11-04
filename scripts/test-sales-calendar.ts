@@ -222,7 +222,11 @@ const otherSalesUser = makeUser("sales2", { "handlowy/kalendarz": "edit" });
 /** Konto z OBOMA kalendarzami — sprawdza nazwę feedu ICS („Alfa — kalendarz”). */
 const bothUser = makeUser("both", { "handlowy/kalendarz": "edit", "technical/kalendarz": "edit" });
 
+/** Kierownik działu — klucz `handlowy/wszystkie` (widzi wydarzenia wszystkich handlowców). */
+const managerUser = makeUser("manager", { "handlowy/kalendarz": "edit", "handlowy/leady": "edit", "handlowy/wszystkie": "view" });
+
 const S = clientFor(salesUser);
+const M = clientFor(managerUser);
 const U = clientFor(looseUser);
 const T = clientFor(techUser);
 const O = clientFor(otherSalesUser);
@@ -427,8 +431,12 @@ try {
   ok("salespersonId=me: cudzego nie ma", !ids(mine).includes(foreignId), ids(mine));
   const looseMine = await U("GET", `/calendar/events${range}&salespersonId=me`);
   ok("salespersonId=me bez wiersza w słowniku → pusto (200)", looseMine.status === 200 && ids(looseMine).length === 0, looseMine);
-  const byId = await S("GET", `/calendar/events${range}&salespersonId=${otherSalesperson.id}`);
-  ok("salespersonId=<id>: zawęża do wskazanego handlowca", ids(byId).includes(foreignId) && !ids(byId).includes(meetingId), ids(byId));
+  // Filtr po wskazanym handlowcu działa dla kierownika (`handlowy/wszystkie`); zwykły
+  // handlowiec cudzych wydarzeń nie dostaje NIGDY (docs/HANDLOWY-WIDOCZNOSC.md).
+  const byId = await M("GET", `/calendar/events${range}&salespersonId=${otherSalesperson.id}`);
+  ok("kierownik: salespersonId=<id> zawęża do wskazanego handlowca", ids(byId).includes(foreignId) && !ids(byId).includes(meetingId), ids(byId));
+  const byIdSales = await S("GET", `/calendar/events${range}&salespersonId=${otherSalesperson.id}`);
+  ok("handlowiec: salespersonId=<cudzy> → pusto (cudzych nie widzi)", byIdSales.status === 200 && !ids(byIdSales).includes(foreignId), ids(byIdSales));
   const byLead = await S("GET", `/calendar/events${range}&leadId=${lead.id}`);
   ok("leadId: zawęża do aktywności szansy", ids(byLead).includes(meetingId) && !ids(byLead).includes(foreignId), ids(byLead));
 
@@ -614,10 +622,17 @@ try {
   // =========================================================================
   // 11. GET /analytics/lejek — dym po kohorcie własnego opiekuna
   // =========================================================================
+  // Szanse zakłada kierownik: zwykły handlowiec zakłada szansę zawsze na siebie
+  // (docs/HANDLOWY-NOWA-SZANSA.md), a kohorta ma należeć do osobnego opiekuna.
+  // Klient = osoba prywatna, lokalizacja od razu — przejście przez wizję jej wymaga.
   const mkLead = async (title: string, monthly: number) =>
-    S("POST", "/leads", {
+    M("POST", "/leads", {
       title: `${PREFIX} ${title}`,
       stage: "nowy",
+      privatePerson: true,
+      prospectName: `${PREFIX} Klient ${title}`,
+      objectKind: "Inne",
+      mapsUrl: "https://www.google.com/maps?q=50.2649,19.0238",
       salespersonId: funnelSalesperson.id,
       estimatedMonthly: monthly,
       estimatedSetup: monthly * 10,
@@ -628,13 +643,13 @@ try {
   ok("szanse lejka utworzone", wonLead > 0 && lostLead > 0 && openLead > 0, { wonLead, lostLead, openLead });
 
   for (const stage of ["kontakt", "wizja", "oferta", "wygrany"]) {
-    const r = await S("PATCH", `/leads/${wonLead}/stage`, { stage });
+    const r = await M("PATCH", `/leads/${wonLead}/stage`, { stage });
     ok(`PATCH etapu → ${stage}`, r.status === 200, r);
   }
-  await S("PATCH", `/leads/${lostLead}/stage`, { stage: "kontakt" });
-  const lostNoReason = await S("PATCH", `/leads/${lostLead}/stage`, { stage: "przegrany" });
+  await M("PATCH", `/leads/${lostLead}/stage`, { stage: "kontakt" });
+  const lostNoReason = await M("PATCH", `/leads/${lostLead}/stage`, { stage: "przegrany" });
   ok("przegrany bez powodu → 400", lostNoReason.status === 400, lostNoReason);
-  const lostOk = await S("PATCH", `/leads/${lostLead}/stage`, { stage: "przegrany", lostReason: "cena" });
+  const lostOk = await M("PATCH", `/leads/${lostLead}/stage`, { stage: "przegrany", lostReason: "cena" });
   ok("przegrany z powodem → 200", lostOk.status === 200, lostOk);
 
   const funnelRes = await S("GET", `/analytics/lejek?salespersonId=${funnelSalesperson.id}`);

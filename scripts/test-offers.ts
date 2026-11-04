@@ -165,6 +165,9 @@ function cleanup() {
   }
   db.delete(schema.services).where(like(schema.services.name, `${PREFIX}%`)).run();
   db.delete(schema.contractors).where(like(schema.contractors.name, `${PREFIX}%`)).run();
+  // Fikstury widoczności ofert (handlowcy i ich konta) — po ofertach, bo FK.
+  db.delete(schema.salespeople).where(like(schema.salespeople.lastName, `${PREFIX}%`)).run();
+  db.delete(schema.users).where(like(schema.users.email, `${PREFIX}%`)).run();
 
   // Wpisy dziennika po TESTOWYCH ofertach i pakietach — wyłącznie po ich id.
   // Kasowanie całego `entity_type = 'offer'` zabierałoby historię ofert
@@ -1492,6 +1495,67 @@ try {
   const ncReprice2 = await call("POST", `/offers/${ncId}/reprice`);
   const ncAfter = ncReprice2.data.items.find((i: any) => i.id === ncItem.id);
   ok("…a zapis przepisuje cenę i zostawia koszt 0", ncAfter?.unitPrice === 25 && ncAfter?.unitCost === 0, ncAfter);
+
+  // --- Widoczność „tylko swoje” vs klucz kosztowy (src/lib/sales-scope.ts) ---
+  // Handlowiec (klucze handlowe bez `handlowy/wszystkie`) widzi tylko swoje oferty
+  // NIEZALEŻNIE od `technical/oferty-koszty`; klucz kosztowy daje pola kosztów,
+  // nie cudze oferty. Konta czysto techniczne i kierownik — bez zmian.
+  {
+    const mkUser = (suffix: string, permissions: Record<string, "view" | "edit">): User =>
+      db
+        .insert(schema.users)
+        .values({
+          email: `${PREFIX}${suffix}@example.invalid`,
+          passwordHash: "x",
+          displayName: `${PREFIX}${suffix}`,
+          role: "user",
+          permissions: JSON.stringify(permissions),
+        })
+        .returning()
+        .get();
+    const SALES_COSTS = { "handlowy/leady": "edit", "technical/oferty": "edit", "technical/oferty-koszty": "edit" } as const;
+    const SALES_NO_COSTS = { "handlowy/leady": "edit", "technical/oferty": "edit" } as const;
+    const uA = mkUser("vis-a", SALES_COSTS);
+    const uANoCost = mkUser("vis-a2", SALES_NO_COSTS);
+    const uB = mkUser("vis-b", SALES_COSTS);
+    const uMgr = mkUser("vis-mgr", { ...SALES_COSTS, "handlowy/wszystkie": "view" });
+    const spA = db.insert(schema.salespeople).values({ firstName: "Ola", lastName: `${PREFIX}A`, userId: uA.id }).returning().get();
+    const spB = db.insert(schema.salespeople).values({ firstName: "Jan", lastName: `${PREFIX}B`, userId: uB.id }).returning().get();
+    // Drugie konto Oli bez klucza kosztowego, przypięte przez podmianę userId na czas sprawdzenia.
+    const offA = await call("POST", "/offers", { date: "2026-08-11", site: PREFIX, notes: `${PREFIX} vis A`, salespersonId: spA.id });
+    const offB = await call("POST", "/offers", { date: "2026-08-11", site: PREFIX, notes: `${PREFIX} vis B`, salespersonId: spB.id });
+    ok("oferty widoczności założone", offA.status === 201 && offB.status === 201, [offA.status, offB.status]);
+    const idA = offA.data.id;
+    const idB = offB.data.id;
+    const listIds = async (a: Hono) => ((await callOn(a, "GET", "/offers")).data as any[]).map((o) => o.id);
+
+    const appA = appAs(uA);
+    const idsA = await listIds(appA);
+    ok("handlowiec Z kluczem kosztowym: lista ma własną ofertę", idsA.includes(idA), idsA.length);
+    ok("handlowiec Z kluczem kosztowym: lista NIE ma cudzej", !idsA.includes(idB));
+    ok("handlowiec Z kluczem kosztowym: GET cudzej → 404", (await callOn(appA, "GET", `/offers/${idB}`)).status === 404);
+    ok("handlowiec Z kluczem kosztowym: PUT cudzej → 404", (await callOn(appA, "PUT", `/offers/${idB}`, { notes: `${PREFIX} hack` })).status === 404);
+    const ownA = await callOn(appA, "GET", `/offers/${idA}`);
+    ok("handlowiec Z kluczem kosztowym: własna oferta z polami kosztów", ownA.status === 200 && ownA.data.totals.margin !== undefined, ownA.data?.totals);
+
+    db.update(schema.salespeople).set({ userId: uANoCost.id }).where(eq(schema.salespeople.id, spA.id)).run();
+    const appA2 = appAs(uANoCost);
+    const idsA2 = await listIds(appA2);
+    ok("handlowiec BEZ klucza kosztowego: własna tak, cudza nie", idsA2.includes(idA) && !idsA2.includes(idB), idsA2.length);
+    const ownA2 = await callOn(appA2, "GET", `/offers/${idA}`);
+    ok("handlowiec BEZ klucza kosztowego: własna bez pól kosztów", ownA2.status === 200 && ownA2.data.totals.margin === undefined, ownA2.data?.totals);
+    ok("handlowiec BEZ klucza kosztowego: GET cudzej → 404", (await callOn(appA2, "GET", `/offers/${idB}`)).status === 404);
+    db.update(schema.salespeople).set({ userId: uA.id }).where(eq(schema.salespeople.id, spA.id)).run();
+
+    const idsB = await listIds(appAs(uB));
+    ok("drugi handlowiec: tylko swoja", idsB.includes(idB) && !idsB.includes(idA), idsB.length);
+    const idsMgr = await listIds(appAs(uMgr));
+    ok("kierownik (handlowy/wszystkie): obie", idsMgr.includes(idA) && idsMgr.includes(idB));
+    const idsTech = await listIds(app);
+    ok("konto techniczne z kluczem kosztowym (bez kluczy handlowych): obie", idsTech.includes(idA) && idsTech.includes(idB));
+    const idsTechNoCost = await listIds(appNoCosts);
+    ok("konto techniczne bez klucza kosztowego: obie", idsTechNoCost.includes(idA) && idsTechNoCost.includes(idB));
+  }
 
   // --- Limiter: twardy sufit kluczy i O(1) amortyzowane ---
   {

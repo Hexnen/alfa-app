@@ -134,7 +134,7 @@ import {
   type CalendarConfig,
 } from "@/lib/calendar-config";
 import { useAuth } from "@/auth/AuthProvider";
-import { SalesScopeToggle, useSalesScope, type SalesScope } from "@/components/sales/SalesScopeToggle";
+import { SalesScopeToggle, SalesUnlinkedNotice, useSalesScope, type SalesScope } from "@/components/sales/SalesScopeToggle";
 import {
   ACTIVITY_ACTION_META,
   ACTIVITY_FILTER_OPTIONS,
@@ -783,7 +783,7 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
    * handlowiec przełącza „Moje/Wszyscy” raz i to samo widzi na Pulpicie,
    * w Aktywnościach, na Leadach i w Kalendarzu (§5.11 planu).
    */
-  const { scope, setScope: storeScope } = useSalesScope();
+  const { scope, setScope: storeScope, hidden: scopeHidden, unlinked: scopeUnlinked } = useSalesScope();
   const setScope = useCallback(
     (next: SalesScope) => {
       storeScope(next);
@@ -2820,10 +2820,18 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
           <LeadFilter value={leadFilter} onChange={setLeadFilter} inline={mobile} />
         </>
       )}
-      {isSales && mySalespersonId != null && (
+      {/* Przełącznik tylko dla widzących cały dział (kierownik/admin) z własnym portfelem —
+          zwykłemu handlowcowi backend i tak zwraca wyłącznie jego wydarzenia. */}
+      {isSales && !scopeHidden && (
         <>
           <span className="hidden h-5 w-px bg-border md:block" aria-hidden />
           <SalesScopeToggle value={scope} onChange={setScope} />
+        </>
+      )}
+      {isSales && scopeUnlinked && (
+        <>
+          <span className="hidden h-5 w-px bg-border md:block" aria-hidden />
+          <SalesUnlinkedNotice compact />
         </>
       )}
     </>

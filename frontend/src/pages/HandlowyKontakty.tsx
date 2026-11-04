@@ -43,6 +43,7 @@ import {
 } from "@/components/ui/select";
 import { ReadOnlyBanner } from "@/components/ReadOnlyBanner";
 import { usePerms } from "@/auth/permissions";
+import { SalesUnlinkedNotice, useSalesScope } from "@/components/sales/SalesScopeToggle";
 import { ContactDialog } from "@/components/sales/ContactDialog";
 import {
   contactsApi,
@@ -88,6 +89,7 @@ const fullName = (c: Contact): string =>
 
 export function HandlowyKontakty() {
   const { canEdit } = usePerms();
+  const { unlinked: salesUnlinked } = useSalesScope();
   const editable = canEdit("handlowy/kontakty");
 
   const [rows, setRows] = useState<Contact[]>([]);
@@ -316,6 +318,7 @@ export function HandlowyKontakty() {
           </Button>
         )}
       </div>
+      {salesUnlinked && <SalesUnlinkedNotice />}
 
       {!editable && <ReadOnlyBanner />}
 
