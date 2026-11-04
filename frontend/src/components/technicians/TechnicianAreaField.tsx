@@ -239,22 +239,37 @@ export function TechnicianAreaField({ value, onChange, onPendingChange }: Techni
       <div>
         <div className="mb-1.5 flex items-center justify-between text-xs text-muted-foreground">
           <span data-testid="tech-regions-count">
-            Województwa: {regions.length ? `${regions.length} z 16` : "brak"}
+            Województwa: {regions.length === VOIVODESHIPS.length ? "cała Polska" : regions.length ? `${regions.length} z 16` : "brak"}
             {!touched && regions.length > 0 && " (województwo bazy)"}
           </span>
-          {regions.length > 0 && (
-            <button
-              type="button"
-              className="hover:text-foreground hover:underline"
-              onClick={() => {
-                ctl.markTouched();
-                onChange({ regions: [] });
-              }}
-              data-testid="tech-regions-clear"
-            >
-              Wyczyść
-            </button>
-          )}
+          <span className="flex items-center gap-3">
+            {regions.length < VOIVODESHIPS.length && (
+              <button
+                type="button"
+                className="font-medium text-foreground hover:underline"
+                onClick={() => {
+                  ctl.markTouched();
+                  onChange({ regions: normalizeRegions([...VOIVODESHIPS]) });
+                }}
+                data-testid="tech-regions-all"
+              >
+                Cała Polska
+              </button>
+            )}
+            {regions.length > 0 && (
+              <button
+                type="button"
+                className="hover:text-foreground hover:underline"
+                onClick={() => {
+                  ctl.markTouched();
+                  onChange({ regions: [] });
+                }}
+                data-testid="tech-regions-clear"
+              >
+                Wyczyść
+              </button>
+            )}
+          </span>
         </div>
         <div className="flex flex-wrap gap-1">
           {VOIVODESHIPS.map((code) => {

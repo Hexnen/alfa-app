@@ -63,7 +63,7 @@ export interface VersionUpdate {
  */
 export const UPDATES_CURRENT: VersionUpdate[] = [
   {
-    version: "1.24.0–1.24.1",
+    version: "1.24.0–1.24.2",
     date: "2026-11-04",
     title: "Technicy: obszar działania i mapa",
     entries: [
@@ -80,6 +80,11 @@ export const UPDATES_CURRENT: VersionUpdate[] = [
       {
         text: "W wydarzeniu lista techników zawęża się do tych w zasięgu obiektu, z czasem dojazdu i zakładkami Wew/Zew; panel „Więcej…” ma mapę, listę i dane obok siebie",
         type: "feat",
+        module: "techniczny",
+      },
+      {
+        text: "W ustawieniach technika przycisk „Cała Polska” zaznacza wszystkie województwa jednym kliknięciem, zamiast klikania w każde z osobna",
+        type: "tweak",
         module: "techniczny",
       },
       {
