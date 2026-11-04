@@ -274,6 +274,12 @@ export interface GeocodeOptions {
   dbx?: DbOrTx;
   /** true = tylko cache, nigdy sieć (np. hak po podpisaniu protokołu w trybie „nie czekaj”). */
   cacheOnly?: boolean;
+  /**
+   * true = odpowiedź 200, która nie jest tablicą (np. `{"error": "Unable to geocode"}`),
+   * to BŁĄD geokodera, a nie „nie znaleziono” (BUGHUNT-2026-11-E, E6). Domyślnie (false)
+   * zachowanie jak dotąd: taka odpowiedź liczy się jak pusty wynik. Tylko `geocode()`.
+   */
+  rejectMalformed?: boolean;
 }
 
 /** Skróty typu ulicy, które Nominatim traktuje jak część nazwy i przez to nic nie znajduje. */
@@ -321,6 +327,9 @@ export async function geocode(query: string, opts: GeocodeOptions = {}): Promise
       encodeURIComponent(variant);
     const res = await getJson(url, "Geokoder");
     if (isGeoError(res)) return res;
+    if (opts.rejectMalformed && !Array.isArray(res.json)) {
+      return { error: "Geokoder: nieprawidłowa odpowiedź (spróbuj za chwilę)" };
+    }
     const rows = Array.isArray(res.json) ? (res.json as NominatimRow[]) : [];
     const row = rows[0];
     const rlat = row ? Number(row.lat) : NaN;
@@ -362,14 +371,41 @@ export async function reverseAddress(
   point: { lat: number; lng: number },
   opts: GeocodeOptions = {}
 ): Promise<string | null> {
+  return (await reverseDetails(point, opts)).display;
+}
+
+export interface ReverseDetails {
+  /** Krótka linia adresu (jak `reverseAddress`) albo `null`. */
+  display: string | null;
+  /** Pole `address.state` z Nominatima („województwo świętokrzyskie”) albo `null`. */
+  state: string | null;
+}
+
+/**
+ * Jak `reverseAddress`, ale oddaje też `state` (województwo) — dla zakresu obszaru
+ * techników. Ten sam wpis cache `rev:`; od 2026-11-04 trzyma `{ display, state }`.
+ *
+ * `requireState: true` — starszy wpis bez klucza `state` (sprzed tej zmiany) nie
+ * wystarcza i idziemy do sieci, żeby go uzupełnić. Bez flagi (karta linku) stary
+ * wpis jest trafieniem, jak dotąd.
+ */
+export async function reverseDetails(
+  point: { lat: number; lng: number },
+  opts: GeocodeOptions & { requireState?: boolean } = {}
+): Promise<ReverseDetails> {
   const dbx = opts.dbx ?? db;
-  if (!Number.isFinite(point.lat) || !Number.isFinite(point.lng)) return null;
+  if (!Number.isFinite(point.lat) || !Number.isFinite(point.lng)) return { display: null, state: null };
 
   const key = reverseCacheKey(point);
-  const hit = geoCacheGet<{ display: string | null }>(key, dbx);
+  const hit = geoCacheGet<{ display: string | null; state?: string | null }>(key, dbx);
   // `{ display: null }` w cache'u to zapamiętane „tam nic nie ma" — też trafienie.
-  if (hit && typeof hit === "object" && "display" in hit) return hit.display ?? null;
-  if (opts.cacheOnly) return null;
+  const hitOk = hit && typeof hit === "object" && "display" in hit;
+  if (hitOk && (!opts.requireState || "state" in hit)) {
+    return { display: hit.display ?? null, state: typeof hit.state === "string" ? hit.state : null };
+  }
+  if (opts.cacheOnly) {
+    return hitOk ? { display: hit.display ?? null, state: null } : { display: null, state: null };
+  }
 
   const params = new URLSearchParams({
     format: "json",
@@ -380,7 +416,10 @@ export async function reverseAddress(
     "accept-language": "pl",
   });
   const res = await getJson(`${NOMINATIM_REVERSE_URL}?${params.toString()}`, "Geokoder (reverse)");
-  if (isGeoError(res)) return null; // błędów nie cache'ujemy (zasada modułu)
+  if (isGeoError(res)) {
+    // błędów nie cache'ujemy (zasada modułu); stary wpis bez `state` lepszy niż nic
+    return hitOk ? { display: hit.display ?? null, state: null } : { display: null, state: null };
+  }
 
   const body = res.json as { display_name?: unknown; address?: Record<string, unknown> } | null;
   const addr = (body?.address ?? {}) as Record<string, unknown>;
@@ -399,9 +438,27 @@ export async function reverseAddress(
       ? body.display_name.split(",").map((p) => p.trim()).filter(Boolean).slice(0, 2).join(", ")
       : "") ||
     null;
+  const state = pick(addr.state);
 
-  geoCacheSet(key, { display }, dbx);
-  return display;
+  geoCacheSet(key, { display, state }, dbx);
+  return { display, state };
+}
+
+/**
+ * Sam odczyt cache'u `rev:` (bez sieci), z rozróżnieniem „nie ma wpisu” (`null`)
+ * od zapamiętanego „tam nic nie ma” (`{ display: null }`). `requireState: true` —
+ * stary wpis bez klucza `state` liczy się jak brak wpisu (jak w `reverseDetails`).
+ * Dla tras, które chcą obsłużyć trafienie w cache przed limitami sieci.
+ */
+export function reverseDetailsCached(
+  point: { lat: number; lng: number },
+  opts: { dbx?: DbOrTx; requireState?: boolean } = {}
+): ReverseDetails | null {
+  if (!Number.isFinite(point.lat) || !Number.isFinite(point.lng)) return null;
+  const hit = geoCacheGet<{ display: string | null; state?: string | null }>(reverseCacheKey(point), opts.dbx ?? db);
+  if (!hit || typeof hit !== "object" || !("display" in hit)) return null;
+  if (opts.requireState && !("state" in hit)) return null;
+  return { display: hit.display ?? null, state: typeof hit.state === "string" ? hit.state : null };
 }
 
 // ---------------------------------------------------------------------------
@@ -806,6 +863,127 @@ export async function routeMatrix(
   }
 
   return done(gaps.length - filled, filled > 0);
+}
+
+// ---------------------------------------------------------------------------
+// Dojazd technika: wiele baz → jeden obiekt (OSRM Table sources/destinations)
+// ---------------------------------------------------------------------------
+//
+// Do wyboru techników w kalendarzu (docs/TECHNICY-ZAKRES.md, „Etap 3”). Celowo OSOBNY
+// cache (`ttravel:`, krótki TTL) i osobna funkcja: `routeDistanceKm` / `/company/travel`
+// i ich pary `route:` liczą rozliczenia — tu nic do nich nie piszemy. Zapytanie Table
+// z `sources`/`destinations` liczy tylko potrzebny wiersz (bazy → obiekt), nie kwadrat.
+
+/** Krótki cache czasów dojazdu techników (minuty) — drogi się nie zmieniają, ale bazy tak. */
+export const TRAVEL_CACHE_TTL_MINUTES = 24 * 60;
+/** Fallback bez OSRM: linia prosta przy ~50 km/h (wynik jawnie „szac.”). */
+export const TRAVEL_FALLBACK_KMH = 50;
+/** Ile baz w jednym zapytaniu Table (demo OSRM: --max-table-size 100; trzymamy się bezpiecznika). */
+export const TRAVEL_SOURCES_PER_REQUEST = MAX_MATRIX_POINTS - 1;
+
+export interface TravelLeg {
+  km: number;
+  minutes: number;
+  /** "osrm" = trasa po drogach; "straight" = linia prosta przy TRAVEL_FALLBACK_KMH (szacunek). */
+  source: "osrm" | "straight";
+}
+
+/** Klucz cache'u dojazdu technika: `ttravel:<baza>|<obiekt>` (5 miejsc ≈ 1 m). */
+export function travelCacheKey(from: { lat: number; lng: number }, to: { lat: number; lng: number }): string {
+  const p = (v: { lat: number; lng: number }) => `${v.lat.toFixed(5)},${v.lng.toFixed(5)}`;
+  return `ttravel:${p(from)}|${p(to)}`;
+}
+
+/** Szacunek bez OSRM: km w linii prostej, czas przy TRAVEL_FALLBACK_KMH (min. 1 min). */
+export function straightTravel(from: { lat: number; lng: number }, to: { lat: number; lng: number }): TravelLeg {
+  const km = haversineKm(from, to);
+  return { km: round1(km), minutes: Math.max(1, Math.round((km / TRAVEL_FALLBACK_KMH) * 60)), source: "straight" };
+}
+
+export interface TravelManyResult {
+  /** legs[i] — z sources[i] do celu; zawsze komplet (brak trasy = szacunek „straight”). */
+  legs: TravelLeg[];
+  /** Ile baz zostało na szacunku (brak w cache i brak odpowiedzi OSRM). */
+  missing: number;
+  /** true = coś przyszło w tym wywołaniu z sieci. */
+  fetched: boolean;
+}
+
+/** Odczyt z krótkiego cache'u (null = brak / przeterminowany / śmieci). */
+export function cachedTravel(
+  from: { lat: number; lng: number },
+  to: { lat: number; lng: number },
+  dbx: DbOrTx = db
+): TravelLeg | null {
+  const hit = geoCacheGet<{ km?: number; minutes?: number }>(travelCacheKey(from, to), dbx, TRAVEL_CACHE_TTL_MINUTES);
+  if (!hit || typeof hit.km !== "number" || !Number.isFinite(hit.km)) return null;
+  if (typeof hit.minutes !== "number" || !Number.isFinite(hit.minutes)) return null;
+  return { km: hit.km, minutes: Math.max(1, Math.round(hit.minutes)), source: "osrm" };
+}
+
+/**
+ * Czas i km dojazdu z wielu baz do jednego punktu. Najpierw krótki cache, braki jednym
+ * zapytaniem OSRM Table na paczkę ≤ TRAVEL_SOURCES_PER_REQUEST baz (przez wspólną kolejkę
+ * `throttled` — 1 req/s). Nigdy nie rzuca: bez sieci / przy błędzie / `null` w macierzy
+ * baza dostaje szacunek z linii prostej. Szacunków nie cache'ujemy.
+ */
+export async function travelManyToOne(
+  sources: { lat: number; lng: number }[],
+  target: { lat: number; lng: number },
+  opts: { dbx?: DbOrTx; cacheOnly?: boolean } = {}
+): Promise<TravelManyResult> {
+  const dbx = opts.dbx ?? db;
+  const legs: TravelLeg[] = sources.map((s) => cachedTravel(s, target, dbx) ?? straightTravel(s, target));
+  // Braki deduplikowane po kluczu — kilku techników z tej samej bazy to jedno źródło.
+  const pending = new Map<string, number[]>();
+  sources.forEach((s, i) => {
+    if (legs[i].source === "osrm") return;
+    const k = travelCacheKey(s, target);
+    const arr = pending.get(k) ?? [];
+    arr.push(i);
+    pending.set(k, arr);
+  });
+  const missingCount = () => legs.filter((l) => l.source !== "osrm").length;
+  if (pending.size === 0 || opts.cacheOnly || !geoNetworkEnabled()) {
+    return { legs, missing: missingCount(), fetched: false };
+  }
+
+  const groups = [...pending.values()];
+  let fetched = false;
+  for (let start = 0; start < groups.length; start += TRAVEL_SOURCES_PER_REQUEST) {
+    const chunk = groups.slice(start, start + TRAVEL_SOURCES_PER_REQUEST);
+    const pts = chunk.map((idx) => sources[idx[0]]);
+    const coords = [...pts, target].map((p) => `${p.lng},${p.lat}`).join(";");
+    const srcParam = pts.map((_, i) => i).join(";");
+    const url = `${OSRM_TABLE_URL}/${coords}?sources=${srcParam}&destinations=${pts.length}&annotations=duration,distance`;
+    const res = await getJson(url, "OSRM");
+    if (isGeoError(res)) continue;
+    const body = res.json as
+      | { code?: string; distances?: (number | null)[][]; durations?: (number | null)[][] }
+      | null;
+    if (body?.code !== "Ok" || !Array.isArray(body.distances) || !Array.isArray(body.durations)) continue;
+    const writes: { key: string; value: { km: number; minutes: number } }[] = [];
+    chunk.forEach((idx, row) => {
+      const meters = body.distances?.[row]?.[0];
+      const seconds = body.durations?.[row]?.[0];
+      if (typeof meters !== "number" || !Number.isFinite(meters)) return;
+      if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return;
+      const leg: TravelLeg = { km: round1(meters / 1000), minutes: Math.max(1, Math.round(seconds / 60)), source: "osrm" };
+      for (const i of idx) legs[i] = leg;
+      writes.push({ key: travelCacheKey(sources[idx[0]], target), value: { km: leg.km, minutes: leg.minutes } });
+    });
+    if (writes.length > 0) {
+      fetched = true;
+      if (dbx === db) {
+        db.transaction((tx) => {
+          for (const w of writes) geoCacheSet(w.key, w.value, tx);
+        });
+      } else {
+        for (const w of writes) geoCacheSet(w.key, w.value, dbx);
+      }
+    }
+  }
+  return { legs, missing: missingCount(), fetched };
 }
 
 // ---------------------------------------------------------------------------

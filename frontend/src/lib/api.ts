@@ -2373,9 +2373,19 @@ export interface Technician {
   employeeId: number | null;
   /** Nazwisko z Kadr doklejane przez API (null = brak powiązania). */
   employeeName?: string | null;
+  /** Baza technika: miasto (geokodowane) albo pinezka; null = brak bazy (wtedy base_* = null). */
+  baseKind: TechnicianBaseKind | null;
+  /** Czytelna etykieta bazy — miasto („Kielce”) albo adres z pinezki. */
+  baseLabel: string | null;
+  baseLat: number | null;
+  baseLng: number | null;
+  /** Zakres obszaru — kody województw z `@/lib/voivodeships` (`properties.nazwa` GeoJSON). */
+  regions: string[];
   createdAt: string;
   updatedAt: string;
 }
+
+export type TechnicianBaseKind = "city" | "pin";
 
 export interface TechnicianInput {
   firstName: string;
@@ -2391,6 +2401,60 @@ export interface TechnicianInput {
   priceListId?: number | null;
   /** Powiązanie z kartoteką kadrową; null czyści powiązanie. */
   employeeId?: number | null;
+  /** Brak bazy = baseKind null (backend zeruje wszystkie base_*); baseKind wymaga lat+lng. */
+  baseKind?: TechnicianBaseKind | null;
+  baseLabel?: string | null;
+  baseLat?: number | null;
+  baseLng?: number | null;
+  /** Kody województw; duplikaty i nieznane kody backend odrzuca/zdejmuje. */
+  regions?: string[];
+}
+
+/** Wynik `GET /technicians/geocode` — `voivodeship` = kod z listy albo null. */
+export interface TechnicianGeocodeResult {
+  label: string;
+  lat: number;
+  lng: number;
+  voivodeship: string | null;
+}
+
+/** Wynik `GET /technicians/reverse`. */
+export interface TechnicianReverseResult {
+  label: string;
+  voivodeship: string | null;
+}
+
+/** Geokodowanie miasta bazy po stronie serwera (Nominatim + cache). */
+export async function geocodeTechnicianBase(q: string) {
+  return request<ApiResponse<TechnicianGeocodeResult | null>>(
+    `/technicians/geocode?q=${encodeURIComponent(q)}`
+  );
+}
+
+/** Adres pinezki bazy (reverse geocoding po stronie serwera). */
+export async function reverseTechnicianBase(lat: number, lng: number) {
+  return request<ApiResponse<TechnicianReverseResult | null>>(
+    `/technicians/reverse?lat=${encodeURIComponent(String(lat))}&lng=${encodeURIComponent(String(lng))}`
+  );
+}
+
+/** Czas dojazdu baza → obiekt (Etap 3): OSRM albo szacunek z linii prostej („straight”). */
+export interface TechnicianTravelItem {
+  technicianId: number;
+  minutes: number;
+  km: number;
+  source: "osrm" | "straight";
+}
+
+/**
+ * `GET /technicians/travel` — GET, bo to odczyt (wystarcza `technical/kalendarz: view`).
+ * `pending: true` = backend nie zdążył w budżecie, liczy w tle — warto zapytać ponownie.
+ */
+export async function getTechnicianTravel(lat: number, lng: number, ids?: readonly number[]) {
+  const q = `lat=${encodeURIComponent(String(lat))}&lng=${encodeURIComponent(String(lng))}`;
+  return request<ApiResponse<TechnicianTravelItem[]> & { pending?: boolean }>(
+    `/technicians/travel?${q}${ids?.length ? `&ids=${ids.join(",")}` : ""}`
+  );
 }
 
 export async function getTechnicians(onlyActive = false) {

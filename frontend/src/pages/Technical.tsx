@@ -17,6 +17,8 @@ import { autofillFieldsFor, markAutofilled } from "@/components/realization/auto
 import { RealizationsMap } from "@/components/realization/RealizationsMap";
 import { TechnicianForm } from "@/components/TechnicianForm";
 import { TechnicalObjects } from "@/components/TechnicalObjects";
+import { TechniciansMap } from "@/components/technicians/TechniciansMap";
+import { normalizeRegions, voivodeshipShort } from "@/lib/voivodeships";
 import { PriceListTab } from "@/components/pricelist/PriceListTab";
 import { ProtocolForm } from "@/components/ProtocolForm";
 import { QuoteForm } from "@/components/QuoteForm";
@@ -41,6 +43,7 @@ import {
   Printer,
   Wand2,
   X,
+  Map as MapIcon,
 } from "lucide-react";
 import { Link } from "react-router-dom";
 import {
@@ -263,7 +266,8 @@ type TechnicianSortKey =
   | "phone"
   | "email"
   | "company"
-  | "nip";
+  | "nip"
+  | "area";
 
 /** Kartoteka osób — same teksty, więc wszystkie kolumny startują alfabetycznie. */
 const TECHNICIAN_DEFAULT_DIR: Record<TechnicianSortKey, "asc" | "desc"> = {
@@ -276,6 +280,15 @@ const TECHNICIAN_DEFAULT_DIR: Record<TechnicianSortKey, "asc" | "desc"> = {
   email: "asc",
   company: "asc",
   nip: "asc",
+  area: "asc",
+};
+
+/** Kolumna „Obszar”: baza + skrócone województwa (16 = „cała Polska”). */
+const technicianAreaText = (t: Technician): string => {
+  const regions = normalizeRegions(t.regions);
+  const r =
+    regions.length === 16 ? "cała Polska" : regions.map(voivodeshipShort).join(", ");
+  return [t.baseLabel?.trim(), r].filter(Boolean).join(" · ");
 };
 
 /** Etykiety statusu protokołu — te same, co plakietki w tabeli. */
@@ -502,6 +515,8 @@ export function Technical() {
   const [techFormOpen, setTechFormOpen] = useState(false);
   const [editingTech, setEditingTech] = useState<Technician | null>(null);
   const [techView, setTechView] = useState<"active" | "archived">("active");
+  /** Pod-zakładki Technicy: tabela albo mapa zakresów. */
+  const [techPane, setTechPane] = useState<"list" | "map">("list");
   // Filtry i sortowanie zakładki Technicy (client-side). Podział na aktywnych
   // i archiwalnych zostaje na zakładkach — filtry działają wewnątrz obu.
   const [techSearch, setTechSearch] = useState("");
@@ -678,6 +693,11 @@ export function Technical() {
               <TechSortHeader label="E-mail" sortKey="email" />
               <TechSortHeader label="Firma" sortKey="company" />
               <TechSortHeader label="NIP" sortKey="nip" />
+              <TechSortHeader
+                label="Obszar"
+                sortKey="area"
+                title="Baza technika i województwa z zakresu działania"
+              />
               <th className="px-3 py-2 font-medium">Notatka</th>
               <th className="px-3 py-2"></th>
             </tr>
@@ -746,6 +766,32 @@ export function Technical() {
                 </td>
                 <td className="whitespace-nowrap px-3 py-2 tabular-nums">
                   {tech.nip || "—"}
+                </td>
+                <td
+                  className="max-w-56 px-3 py-2 text-xs"
+                  data-testid={`technicy-area-${tech.id}`}
+                  title={
+                    [tech.baseLabel, normalizeRegions(tech.regions).join(", ")]
+                      .filter(Boolean)
+                      .join("\n") || undefined
+                  }
+                >
+                  {tech.baseLabel || (tech.regions?.length ?? 0) > 0 ? (
+                    <div className="space-y-0.5">
+                      {tech.baseLabel && (
+                        <div className="truncate font-medium">{tech.baseLabel}</div>
+                      )}
+                      {(tech.regions?.length ?? 0) > 0 && (
+                        <div className="truncate text-muted-foreground">
+                          {normalizeRegions(tech.regions).length === 16
+                            ? "cała Polska"
+                            : normalizeRegions(tech.regions).map(voivodeshipShort).join(", ")}
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <span className="text-muted-foreground">—</span>
+                  )}
                 </td>
                 <td
                   className="max-w-72 truncate px-3 py-2 text-muted-foreground"
@@ -820,7 +866,18 @@ export function Technical() {
     const list = technicians.filter((t) => {
       if (
         q &&
-        ![t.firstName, t.lastName, t.phone, t.email, t.company, t.nip, t.notes, t.employeeName]
+        ![
+          t.firstName,
+          t.lastName,
+          t.phone,
+          t.email,
+          t.company,
+          t.nip,
+          t.notes,
+          t.employeeName,
+          t.baseLabel,
+          ...(t.regions ?? []),
+        ]
           .filter(Boolean)
           .some((v) => String(v).toLowerCase().includes(q))
       ) {
@@ -865,6 +922,8 @@ export function Technical() {
           return t.company ?? "";
         case "nip":
           return t.nip ?? "";
+        case "area":
+          return technicianAreaText(t);
         default:
           return t.lastName ?? "";
       }
@@ -3365,10 +3424,32 @@ export function Technical() {
             )}
           </div>
 
+          {/* Pod-zakładki: tabela kartoteki | mapa baz i zakresów województw. */}
+          <Tabs
+            value={techPane}
+            onValueChange={(v) => setTechPane(v as "list" | "map")}
+          >
+            <TabsList>
+              <TabsTrigger value="list" data-testid="technicy-pane-list">
+                Lista
+              </TabsTrigger>
+              <TabsTrigger value="map" data-testid="technicy-pane-map">
+                <MapIcon className="mr-1.5 h-4 w-4" />
+                Mapa techników
+              </TabsTrigger>
+            </TabsList>
+            <TabsContent value="map" className="mt-4">
+              <TechniciansMap
+                technicians={technicians}
+                loading={techLoading}
+                onEdit={editable ? openTechEdit : undefined}
+              />
+            </TabsContent>
+            <TabsContent value="list" className="mt-4 space-y-4">
           {/* Filtry kartoteki: szukajka, rodzaj, cennik i powiązanie z kadrami. */}
           <div className="flex flex-wrap items-center gap-2">
             <Input
-              placeholder="Szukaj po nazwisku, firmie, telefonie…"
+              placeholder="Szukaj po nazwisku, firmie, mieście, województwie…"
               data-testid="technicy-filter-search"
               value={techSearch}
               onChange={(e) => setTechSearch(e.target.value)}
@@ -3459,6 +3540,8 @@ export function Technical() {
                   )}
                 </CardContent>
               </Card>
+            </TabsContent>
+          </Tabs>
             </TabsContent>
           </Tabs>
         </TabsContent>

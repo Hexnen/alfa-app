@@ -165,6 +165,21 @@ import { ActivityTimeline } from "@/components/ActivityTimeline";
 import { tip } from "@/components/ui/tooltip";
 import { RichText } from "@/components/RichText";
 import { ShareEventDialog } from "@/components/calendar/ShareEventDialog";
+import { RangeBadge, TechnicianPickerDialog } from "@/components/calendar/TechnicianPickerDialog";
+import { useTechnicianRange } from "@/lib/use-technician-range";
+import {
+  TECH_TAB_LABEL,
+  initialWhoTab,
+  matchesTab,
+  mergeStickyIds,
+  rangeFallbackText,
+  rangeSummary,
+  sameIdSet,
+  selectedInOtherTab,
+  techPickerResetKey,
+  visibleAssignees as rangeVisibleAssignees,
+  type TechTypeTab,
+} from "@/lib/technician-range";
 import { looksLikeMailNote } from "@/lib/richtext";
 
 export type CalendarDialogMode = "create" | "edit" | "view";
@@ -2101,7 +2116,10 @@ export function CalendarEventDialog({
   const dirty = useMemo(
     () =>
       !readOnly &&
-      (JSON.stringify(form) !== JSON.stringify(initialRef.current) ||
+      // assigneeIds porównujemy jako zbiór — sama zmiana kolejności nie brudzi formularza (Bughunt D3).
+      (JSON.stringify({ ...form, assigneeIds: null }) !==
+        JSON.stringify({ ...initialRef.current, assigneeIds: null }) ||
+        !sameIdSet(form.assigneeIds, initialRef.current.assigneeIds) ||
         firstNote.trim() !== "" ||
         firstNoteFiles.length > 0 ||
         !!firstNoteMail),
@@ -2327,6 +2345,48 @@ export function CalendarEventDialog({
 
   /** Dojazd — pole informacyjne, poza FormState: nie zapisuje się z wydarzeniem. */
   const { travel, loading: travelLoading } = useTravel(form.objectId, open && cfg.features.routePlanner && !isUrlop && !isNote);
+  /**
+   * Zasięg techników (docs/TECHNICY-ZAKRES.md, „Etap 2”) — tylko dział techniczny i tylko
+   * przy edycji. Współrzędne obiektu biorą się z dojazdu (`travel.to`); bez nich lista
+   * zostaje pełna, jak dotąd, i nie ma żadnego komunikatu.
+   */
+  const rangeEnabled = open && !readOnly && cfg.department === "technical" && !isUrlop && !isNote;
+  const objectPoint =
+    rangeEnabled && form.objectId && travel?.to && travel.objectId === Number(form.objectId)
+      ? { lat: travel.to.lat, lng: travel.to.lng, label: travel.to.label }
+      : null;
+  const range = useTechnicianRange(objectPoint, rangeEnabled);
+  const [techPickerOpen, setTechPickerOpen] = useState(false);
+  // Inne wydarzenie albo zniknięcie obiektu → panel zamknięty (nie wyskoczy sam później; Bughunt D8).
+  const techPickerKey = techPickerResetKey(event?.id, open, !!range.target);
+  const [techPickerKeySeen, setTechPickerKeySeen] = useState(techPickerKey);
+  if (techPickerKeySeen !== techPickerKey) {
+    setTechPickerKeySeen(techPickerKey);
+    if (techPickerOpen) setTechPickerOpen(false);
+  }
+  /**
+   * Etap 3 — zakładki Wew/Zew w „Kto” (null = jeszcze nie ustalona: startuje Zew, gdy wśród
+   * wybranych jest zewnętrzny) i Bughunt F2 — „lepcy” wybrani: kto był zaznaczony w tej sesji
+   * dialogu, zostaje na liście chipów po odznaczeniu. Oba zerowane przy innym wydarzeniu.
+   */
+  const whoKey = `${event?.id ?? "new"}:${open ? 1 : 0}`;
+  const [whoKeySeen, setWhoKeySeen] = useState(whoKey);
+  const [whoTab, setWhoTab] = useState<TechTypeTab | null>(null);
+  const [stickyIds, setStickyIds] = useState<number[]>([]);
+  if (whoKeySeen !== whoKey) {
+    setWhoKeySeen(whoKey);
+    setWhoTab(null);
+    setStickyIds([]);
+  } else {
+    const nextSticky = mergeStickyIds(stickyIds, form.assigneeIds);
+    if (nextSticky !== stickyIds) setStickyIds(nextSticky);
+  }
+  const typeOfTech = (id: number) => range.typeById.get(id);
+  const whoTabsOn = rangeEnabled && range.technicians.length > 0;
+  if (whoTabsOn && whoTab == null && whoKeySeen === whoKey) {
+    setWhoTab(initialWhoTab(form.assigneeIds, (id) => range.typeById.get(id)));
+  }
+  const whoTabEff: TechTypeTab = whoTab ?? "internal";
   /** Protokół widoczny w formularzu: wybrany z listy / przypięty / z realizacji (gdy nic nie przypięto). */
   const formProtocol: CalendarEventProtocol | null =
     form.protocolId != null
@@ -3053,6 +3113,25 @@ export function CalendarEventDialog({
     : event
       ? assigneesOf(event, cfg).map((a) => ({ ...a, active: true }))
       : [];
+  /**
+   * Z obiektem o znanych współrzędnych chipy pokazują tylko techników w zasięgu (po
+   * dystansie) plus już wybranych spoza niego — inaczej nie dałoby się ich odznaczyć.
+   * Reszta jest w panelu „Więcej…”. Gdy nikt nie ma obszaru albo nikt nie jest w zasięgu —
+   * pełna lista z dyskretną informacją (Bughunt D1).
+   */
+  // Etap 3: zakładka Wew/Zew zawęża i chipy, i zasięg (tryb liczony w obrębie zakładki).
+  const tabAssignees = whoTabsOn
+    ? assigneeList.filter((a) => matchesTab(typeOfTech(a.id), whoTabEff))
+    : assigneeList;
+  const tabRanked = whoTabsOn ? range.ranked.filter((r) => matchesTab(r.t.type, whoTabEff)) : range.ranked;
+  const visibleAssignees: AssigneeRef[] = range.target
+    ? rangeVisibleAssignees(tabAssignees, tabRanked, form.assigneeIds, stickyIds)
+    : tabAssignees;
+  const rangeSum = range.target ? rangeSummary(tabRanked, form.assigneeIds) : null;
+  const rangeFallback = rangeSum ? rangeFallbackText(rangeSum.mode) : null;
+  const otherTab: TechTypeTab = whoTabEff === "internal" ? "external" : "internal";
+  const otherTabSelected = whoTabsOn ? selectedInOtherTab(form.assigneeIds, whoTabEff, typeOfTech) : 0;
+  const tabCount = (tab: TechTypeTab) => assigneeList.filter((a) => typeOfTech(a.id) === tab).length;
 
   // ---------------------------------------------------------------------------
 
@@ -3988,8 +4067,84 @@ export function CalendarEventDialog({
       {/* Kto (kafelek notatki nie ma przypisanych) */}
       {!isNote && (
       <Section id="sec-who" icon={Users} title={isUrlop ? "Kto *" : "Kto"}>
+        {whoTabsOn && (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <div
+              role="tablist"
+              aria-label="Rodzaj technika"
+              data-testid="cal-tech-tabs"
+              className="inline-flex rounded-md border bg-muted/40 p-0.5"
+            >
+              {(["internal", "external"] as const).map((tab) => (
+                <button
+                  key={tab}
+                  type="button"
+                  role="tab"
+                  aria-selected={whoTabEff === tab}
+                  data-testid={`cal-tech-tab-${tab}`}
+                  onClick={() => setWhoTab(tab)}
+                  className={cn(
+                    "rounded px-2.5 py-0.5 font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                    whoTabEff === tab ? "bg-background text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground"
+                  )}
+                >
+                  {TECH_TAB_LABEL[tab]} <span className="tabular-nums opacity-70">{tabCount(tab)}</span>
+                </button>
+              ))}
+            </div>
+            {otherTabSelected > 0 && (
+              <button
+                type="button"
+                data-testid="cal-tech-other-selected"
+                onClick={() => setWhoTab(otherTab)}
+                className="rounded-full border border-primary/40 bg-primary/10 px-2 py-0.5 font-medium text-primary hover:bg-primary/15"
+                {...tip(`Wybrani w zakładce „${TECH_TAB_LABEL[otherTab]}” — kliknij, by przejść`)}
+              >
+                +{otherTabSelected} w {TECH_TAB_LABEL[otherTab]}
+              </button>
+            )}
+          </div>
+        )}
+        {range.target && rangeSum && (
+          <div
+            data-testid="cal-tech-range"
+            className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground"
+          >
+            <MapPin className="h-3.5 w-3.5 shrink-0 text-rose-600" aria-hidden />
+            <span className="min-w-0 flex-1">
+              {rangeSum.showCount ? (
+                <>
+                  W zasięgu obiektu{range.target.voivodeship ? ` (woj. ${range.target.voivodeship})` : ""}:{" "}
+                  <b className="font-semibold text-foreground">{rangeSum.inRange}</b> z {rangeSum.total}
+                  {rangeSum.extraSelected > 0 && <> · {rangeSum.extraSelected} wybranych spoza zasięgu</>}
+                  {rangeFallback && <span data-testid="cal-tech-fallback"> · {rangeFallback}</span>}
+                </>
+              ) : (
+                <span data-testid="cal-tech-fallback">Nikt nie ma ustawionego obszaru</span>
+              )}
+              {range.travelLoading && rangeSum.showBadges && (
+                <span data-testid="cal-tech-travel-loading"> · czas dojazdu: liczę…</span>
+              )}
+            </span>
+            <Button
+              type="button"
+              variant="link"
+              size="sm"
+              data-testid="cal-tech-more"
+              className="ml-auto h-auto p-0 text-xs"
+              onClick={() => setTechPickerOpen(true)}
+            >
+              Więcej…
+            </Button>
+          </div>
+        )}
         {assigneeList.length === 0 ? (
           <p className="text-xs text-muted-foreground">{cfg.assignees.labels.empty}.</p>
+        ) : whoTabsOn && visibleAssignees.length === 0 ? (
+          <p data-testid="cal-tech-tab-empty" className="rounded-md border p-2 text-xs text-muted-foreground">
+            {whoTabEff === "external" ? "Brak techników zewnętrznych" : "Brak techników wewnętrznych"}
+            {range.target ? " — inni są w panelu „Więcej…”." : "."}
+          </p>
         ) : (
           <div
             role="group"
@@ -4000,10 +4155,11 @@ export function CalendarEventDialog({
               fieldErrors.assignees && "border-destructive"
             )}
           >
-            {assigneeList.map((t, idx) => {
+            {visibleAssignees.map((t, idx) => {
               const checked = form.assigneeIds.includes(t.id);
               const leave = onLeave.get(t.id);
               const name = `${t.firstName} ${t.lastName}`;
+              const rInfo = range.target && rangeSum?.showBadges ? range.byId.get(t.id) : undefined;
               return (
                 <button
                   key={t.id}
@@ -4013,7 +4169,9 @@ export function CalendarEventDialog({
                   aria-checked={checked}
                   onClick={() => toggleAssignee(t.id)}
                   className={cn(
-                    "inline-flex items-center gap-1.5 rounded-full border py-0.5 pl-0.5 pr-2.5 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
+                    // `flex-wrap` + nazwisko bez łamania: na wąskim ekranie plakietka (czas · km · powód)
+                    // schodzi pod nazwisko, zamiast łamać imię i nazwisko na dwie linie.
+                    "inline-flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-[1.25rem] border py-0.5 pl-0.5 pr-2.5 text-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring motion-reduce:transition-none",
                     checked
                       ? "border-primary bg-primary text-primary-foreground"
                       : "hover:bg-muted"
@@ -4026,7 +4184,18 @@ export function CalendarEventDialog({
                       checked && "bg-primary-foreground/20 text-primary-foreground"
                     )}
                   />
-                  {name}
+                  <span className="whitespace-nowrap">{name}</span>
+                  {rInfo && (
+                    <RangeBadge
+                      info={rInfo}
+                      voivodeship={range.target?.voivodeship ?? null}
+                      travel={range.travel.get(t.id)}
+                      className={cn(
+                        "flex-row gap-1 text-[10px]",
+                        checked ? "text-primary-foreground/80 dark:text-primary-foreground/80" : undefined
+                      )}
+                    />
+                  )}
                   {checked && <Check className="h-3.5 w-3.5" aria-hidden />}
                   {leave && (
                     <span
@@ -4894,6 +5063,25 @@ export function CalendarEventDialog({
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+
+      {range.target && (
+        <TechnicianPickerDialog
+          open={techPickerOpen}
+          onOpenChange={setTechPickerOpen}
+          range={range}
+          selectedIds={form.assigneeIds}
+          stickyIds={stickyIds}
+          onApply={(ids) => {
+            if (!sameIdSet(ids, form.assigneeIds)) set("assigneeIds", ids);
+          }}
+          leaveText={(id) => {
+            const l = onLeave.get(id);
+            return l ? `urlop: ${l.leaves.map((x) => fmtRange(x.startAt, x.endAt, x.allDay)).join(", ")}` : null;
+          }}
+          day={form.start ? form.start.slice(0, 10) : null}
+          excludeEventId={event?.id}
+        />
+      )}
 
       {event && isEdit && cfg.department === "technical" && (
         <ShareEventDialog

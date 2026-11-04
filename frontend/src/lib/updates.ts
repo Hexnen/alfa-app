@@ -63,6 +63,33 @@ export interface VersionUpdate {
  */
 export const UPDATES_CURRENT: VersionUpdate[] = [
   {
+    version: "1.24.0",
+    date: "2026-11-04",
+    title: "Technicy: obszar działania i mapa",
+    entries: [
+      {
+        text: "Technik ma bazę (miasto albo pinezkę) i zakres województw zaznaczany na mapce, zamiast trzymania tego w głowie koordynatora",
+        type: "feat",
+        module: "techniczny",
+      },
+      {
+        text: "Nowa zakładka „Mapa techników” pokazuje, kto obsługuje które województwo i skąd wyjeżdża",
+        type: "feat",
+        module: "techniczny",
+      },
+      {
+        text: "W wydarzeniu lista techników zawęża się do tych w zasięgu obiektu, z czasem dojazdu i zakładkami Wew/Zew; panel „Więcej…” ma mapę, listę i dane obok siebie",
+        type: "feat",
+        module: "techniczny",
+      },
+      {
+        text: "Archiwalny technik nie wraca na listę po zapisaniu zmian",
+        type: "fix",
+        module: "techniczny",
+      },
+    ],
+  },
+  {
     version: "1.23.0",
     date: "2026-11-04",
     title: "Handlowy: każdy widzi swoje",

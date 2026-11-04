@@ -4,6 +4,7 @@ import { Input } from "./ui/input";
 import { Label } from "./ui/label";
 import { Textarea } from "./ui/textarea";
 import { NIPField } from "./NIPField";
+import { TechnicianAreaField } from "./technicians/TechnicianAreaField";
 import {
   Dialog,
   DialogContent,
@@ -39,6 +40,9 @@ export function TechnicianForm({
   employees = [],
 }: TechnicianFormProps) {
   const [loading, setLoading] = useState(false);
+  /** Ostrzeżenie z sekcji obszaru (E5): wpisane, a nieustawione miasto blokuje zapis. */
+  const [areaWarning, setAreaWarning] = useState<string | null>(null);
+  const [submitTried, setSubmitTried] = useState(false);
   const [formData, setFormData] = useState<TechnicianInput>({
     firstName: technician?.firstName || "",
     lastName: technician?.lastName || "",
@@ -51,10 +55,21 @@ export function TechnicianForm({
     active: technician?.active ?? true,
     priceListId: technician?.priceListId ?? null,
     employeeId: technician?.employeeId ?? null,
+    baseKind: technician?.baseKind ?? null,
+    baseLabel: technician?.baseLabel ?? null,
+    baseLat: technician?.baseLat ?? null,
+    baseLng: technician?.baseLng ?? null,
+    regions: technician?.regions ?? [],
   });
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (areaWarning) {
+      // Zapis wziąłby starą bazę, choć w polu widać inne miasto — nie zgadujemy.
+      setSubmitTried(true);
+      document.getElementById("tech-base-city")?.focus();
+      return;
+    }
     setLoading(true);
     try {
       await onSubmit(formData);
@@ -68,7 +83,7 @@ export function TechnicianForm({
 
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-md">
+      <DialogContent className="max-h-[92vh] overflow-y-auto sm:max-w-2xl">
         <DialogHeader>
           <DialogTitle>
             {technician ? "Edytuj technika" : "Nowy technik"}
@@ -234,6 +249,19 @@ export function TechnicianForm({
             </p>
           </div>
 
+          {/* Baza + zakres województw — z tego korzysta podzakładka „Mapa techników”. */}
+          <TechnicianAreaField
+            value={{
+              baseKind: formData.baseKind ?? null,
+              baseLabel: formData.baseLabel ?? null,
+              baseLat: formData.baseLat ?? null,
+              baseLng: formData.baseLng ?? null,
+              regions: formData.regions ?? [],
+            }}
+            onChange={(patch) => setFormData((p) => ({ ...p, ...patch }))}
+            onPendingChange={setAreaWarning}
+          />
+
           <div className="space-y-2">
             <Label htmlFor="tech-notes">Notatka</Label>
             <Textarea
@@ -257,6 +285,12 @@ export function TechnicianForm({
             />
             Aktywny
           </label>
+
+          {submitTried && areaWarning && (
+            <p className="text-sm text-destructive" role="alert" data-testid="tech-form-area-warning">
+              {areaWarning}
+            </p>
+          )}
 
           <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>

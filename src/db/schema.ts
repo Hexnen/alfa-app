@@ -963,6 +963,16 @@ export const technicians = sqliteTable(
      * Jeden użytkownik = najwyżej jeden technik (unikalny indeks częściowy).
      */
     userId: integer("user_id").references(() => users.id),
+    /**
+     * Obszar działania (docs/TECHNICY-ZAKRES.md, migracja 0122). Baza: miasto
+     * z geokodera albo pinezka z mapy; brak bazy = wszystkie base_* NULL.
+     */
+    baseKind: text("base_kind", { enum: ["city", "pin"] }),
+    baseLabel: text("base_label"),
+    baseLat: real("base_lat"),
+    baseLng: real("base_lng"),
+    /** JSON: tablica kodów województw z `src/lib/voivodeships.ts`. */
+    regions: text("regions").default("[]").notNull(),
     createdAt: text("created_at")
       .default(sql`(datetime('now'))`)
       .notNull(),
