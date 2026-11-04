@@ -123,7 +123,55 @@ function inPolygon(lng: number, lat: number, rings: Ring[]): boolean {
   return true;
 }
 
-/** Synchronicznie, gdy GeoJSON jest już w ręku. Poza Polską → null. */
+/**
+ * Tolerancja (km) dla punktów tuż za krawędzią uproszczonego GeoJSON-u — porty, mola,
+ * miasta nad rzeką graniczną (Ustka port, Gubin nad Nysą) wypadają poza wielokąt o kilkaset
+ * metrów. Punkt poza wszystkimi wielokątami dostaje województwo najbliższej krawędzi, o ile
+ * jest ona ≤ tej odległości; dalej (zagranica, otwarte morze) nadal null.
+ */
+export const VOIVODESHIP_EDGE_TOLERANCE_KM = 5;
+
+const KM_PER_DEG_LAT = 110.574;
+const KM_PER_DEG_LNG_EQ = 111.32;
+
+/**
+ * Odległość (km) punktu od pierścienia: minimum po odcinkach, w lokalnym rzucie
+ * równoodległościowym wokół punktu (długość × cos(lat)) — przy ≤ kilkunastu km błąd pomijalny.
+ */
+function ringDistanceKm(lng: number, lat: number, ring: Ring): number {
+  const kx = KM_PER_DEG_LNG_EQ * Math.cos((lat * Math.PI) / 180);
+  const ky = KM_PER_DEG_LAT;
+  let best = Infinity;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const ax = (ring[j][0] - lng) * kx;
+    const ay = (ring[j][1] - lat) * ky;
+    const bx = (ring[i][0] - lng) * kx;
+    const by = (ring[i][1] - lat) * ky;
+    const dx = bx - ax;
+    const dy = by - ay;
+    const len2 = dx * dx + dy * dy;
+    // Rzut punktu (0,0) na odcinek AB, przycięty do [0,1].
+    const t = len2 > 0 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len2)) : 0;
+    const px = ax + t * dx;
+    const py = ay + t * dy;
+    const d = px * px + py * py;
+    if (d < best) best = d;
+  }
+  return Math.sqrt(best);
+}
+
+/** Odległość (km) punktu od krawędzi wielokąta (zewnętrznego pierścienia i dziur). */
+function polygonDistanceKm(lng: number, lat: number, rings: Ring[]): number {
+  let best = Infinity;
+  for (const ring of rings) best = Math.min(best, ringDistanceKm(lng, lat, ring));
+  return best;
+}
+
+/**
+ * Synchronicznie, gdy GeoJSON jest już w ręku. Najpierw point-in-polygon; gdy punkt nie
+ * leży w żadnym wielokącie — województwo najbliższej krawędzi w promieniu
+ * `VOIVODESHIP_EDGE_TOLERANCE_KM`. Dalej (poza Polską) → null.
+ */
 export function findVoivodeshipIn(
   geo: VoivodeshipCollection,
   lat: number,
@@ -138,10 +186,24 @@ export function findVoivodeshipIn(
         : g.coordinates.some((poly) => inPolygon(lng, lat, poly));
     if (hit && isVoivodeshipCode(f.properties.nazwa)) return f.properties.nazwa;
   }
-  return null;
+  let nearest: VoivodeshipCode | null = null;
+  let nearestKm = VOIVODESHIP_EDGE_TOLERANCE_KM;
+  for (const f of geo.features) {
+    if (!isVoivodeshipCode(f.properties.nazwa)) continue;
+    const g = f.geometry;
+    const polys = g.type === "Polygon" ? [g.coordinates] : g.coordinates;
+    for (const poly of polys) {
+      const d = polygonDistanceKm(lng, lat, poly);
+      if (d <= nearestKm) {
+        nearestKm = d;
+        nearest = f.properties.nazwa;
+      }
+    }
+  }
+  return nearest;
 }
 
-/** Województwo punktu (point-in-polygon po GeoJSON); błąd ładowania / poza Polską → null. */
+/** Województwo punktu (point-in-polygon po GeoJSON + tolerancja krawędzi); błąd ładowania / poza Polską → null. */
 export async function findVoivodeship(lat: number, lng: number): Promise<VoivodeshipCode | null> {
   try {
     return findVoivodeshipIn(await loadVoivodeshipsGeo(), lat, lng);

@@ -63,7 +63,7 @@ export interface VersionUpdate {
  */
 export const UPDATES_CURRENT: VersionUpdate[] = [
   {
-    version: "1.24.0",
+    version: "1.24.0–1.24.1",
     date: "2026-11-04",
     title: "Technicy: obszar działania i mapa",
     entries: [
@@ -80,6 +80,11 @@ export const UPDATES_CURRENT: VersionUpdate[] = [
       {
         text: "W wydarzeniu lista techników zawęża się do tych w zasięgu obiektu, z czasem dojazdu i zakładkami Wew/Zew; panel „Więcej…” ma mapę, listę i dane obok siebie",
         type: "feat",
+        module: "techniczny",
+      },
+      {
+        text: "Obiekty i bazy w portach oraz tuż przy granicy dostają właściwe województwo, zamiast zostawać bez zasięgu",
+        type: "fix",
         module: "techniczny",
       },
       {
