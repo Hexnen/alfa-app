@@ -21,6 +21,7 @@ import {
   statusLabels,
   todayIsoLocal,
 } from "@/lib/utils";
+import { SERVICE_REGISTRY } from "@/lib/serviceRegistry";
 import {
   getAnalyticsObjects,
   type AnalyticsObjectRow,
@@ -82,11 +83,8 @@ const load = (
  * (`hasCameras`) — helpery etykiet mówią językiem kartoteki, więc tłumaczymy tu.
  */
 const servicesOfRow = (r: AnalyticsObjectRow) => ({
-  hasCameras: r.services?.cameras,
   cameraCount: r.services?.cameraCount,
-  hasSswin: r.services?.sswin,
-  hasVideoreception: r.services?.videoreception,
-  hasOfi: r.services?.ofi,
+  ...Object.fromEntries(SERVICE_REGISTRY.map((d) => [d.flag, r.services?.[d.analyticsField]])),
 });
 
 type SortKey =
@@ -808,10 +806,7 @@ export function ObiektyView({
             headers: [
               "Miesiąc",
               "Aktywne obiekty",
-              "Kamery",
-              "SSWiN",
-              "Wideorecepcja",
-              "OFI",
+              ...objectServiceKeys.map((k) => objectServiceLabels[k]),
               "Rozpoczęte",
               "Zakończone",
               "Przychód",
@@ -819,7 +814,7 @@ export function ObiektyView({
             rows: timeline.map((p) => [
               monthCell(p.month),
               nf(p.activeObjects),
-              ...objectServiceKeys.map((k) => nf(p.activeUnits[k])),
+              ...objectServiceKeys.map((k) => nf(p.activeUnits[k] ?? 0)),
               nf(p.started),
               nf(p.ended),
               plnFull(p.revenue),
@@ -886,7 +881,7 @@ export function ObiektyView({
                   active={sort === "services"}
                   dir={dir}
                   onToggle={toggleSort}
-                  tip="Kamery, SSWiN, wideorecepcja i OFI są niezależne — obiekt może mieć kilka naraz. Druga linia: okresy AKTYWNYCH usług"
+                  tip="Usługi (kamery, SSWiN, wideorecepcja, wideoweryfikacja, kontrola dostępu, OFI, grupa interwencyjna) są niezależne — obiekt może mieć kilka naraz. Druga linia: okresy AKTYWNYCH usług"
                 />
                 <SortHeader
                   label="Przew. zakończenie"

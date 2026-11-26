@@ -842,7 +842,9 @@ async function main() {
     near(cmaRow("CAM4")?.personnelCmaCost, 2 * cmaRow("CAM2")?.personnelCmaCost, CENT),
     { cam4: cmaRow("CAM4")?.personnelCmaCost, cam2: cmaRow("CAM2")?.personnelCmaCost });
   ok("CAM4: jednostki = 4, udział = 4 × perUnit",
-    cmaRow("CAM4")?.serviceUnits === 4 && near(cmaRow("CAM4")?.personnelCmaCost, 4 * cma.perUnit, CENT),
+    // `perUnit` w odpowiedzi jest zaokrąglony do grosza, a udział liczony z dokładnego —
+    // 4 × zaokrąglony różni się do 4 × 0,005 zł (było czerwone już na HEAD).
+    cmaRow("CAM4")?.serviceUnits === 4 && near(cmaRow("CAM4")?.personnelCmaCost, 4 * cma.perUnit, 4 * 0.005 + CENT),
     cmaRow("CAM4"));
 
   // (b) SSWiN i wideorecepcja po JEDNYM
@@ -925,9 +927,10 @@ async function main() {
 
   // (f) przekrój po usługach — kubełki NIE są rozłączne
   const svc = (k: string) => cmaView.byService.find((b: any) => b.key === k);
-  ok("byService ma cztery stałe kubełki (ofi, kamery, sswin, wideorecepcja)",
-    cmaView.byService.length === 4 &&
-      ["ofi", "kamery", "sswin", "wideorecepcja"].every((k) => svc(k) !== undefined),
+  // Faza 2: kubełki = 7 usług z rejestru (src/lib/service-registry.ts).
+  ok("byService ma siedem stałych kubełków (ofi, gi, kamery, sswin, wideorecepcja, wideoweryfikacja, kd)",
+    cmaView.byService.length === 7 &&
+      ["ofi", "gi", "kamery", "sswin", "wideorecepcja", "wideoweryfikacja", "kd"].every((k) => svc(k) !== undefined),
     cmaView.byService?.map((b: any) => b.key));
   ok("Obiekt z dwiema usługami wpada do DWÓCH kubełków (podział nierozłączny)",
     (svc("sswin")?.count ?? 0) >= 3 && (svc("kamery")?.count ?? 0) >= 4 && (svc("ofi")?.count ?? 0) >= 1,
@@ -1007,6 +1010,16 @@ async function main() {
     monthlyCost: 100,
     hasOfi: true,
   });
+  // R5: grupa interwencyjna — osobna linia (widok „gi”) obok kamer.
+  obj({
+    name: `${PREFIX}KAMERY_GI`,
+    contractorId: c6.id,
+    monthlyZdw: 700,
+    monthlyGi: 300,
+    hasCameras: true,
+    cameraCount: 2,
+    hasGi: true,
+  });
   const [hroMix] = db
     .insert(schema.hrObjects)
     .values({ name: `${PREFIX}POSTERUNEK_MIX`, objectId: oMix.id })
@@ -1021,8 +1034,12 @@ async function main() {
   const vAll = await serviceView("all");
   const vZdv = await serviceView("zdv");
   const vOfi = await serviceView("ofi");
+  const vGi = await serviceView("gi");
   const row = (v: any, n: string) => v.rows.find((r: any) => r.name === `${PREFIX}${n}`);
-  const isZdv = (r: any) => r.services.cameras || r.services.sswin || r.services.videoreception;
+  // R5: linia „zdv” = kamery, SSWiN, wideorecepcja, wideoweryfikacja, KD (matchesService w analytics.ts).
+  const isZdv = (r: any) =>
+    r.services.cameras || r.services.sswin || r.services.videoreception || r.services.videoverification || r.services.kd;
+  const hasLine = (r: any) => r.services.ofi || r.services.gi || isZdv(r);
 
   ok("service jest echem w odpowiedzi (kontrakt dla UI)",
     vAll.service === "all" && vZdv.service === "zdv" && vOfi.service === "ofi",
@@ -1043,7 +1060,11 @@ async function main() {
   ok("Obiekt mieszany (OFI + kamera) jest w OBU przekrojach",
     !!row(vOfi, "MIESZANY") && !!row(vZdv, "MIESZANY"));
   ok("Obiekt bez ani jednej usługi (O1) nie wchodzi do żadnego przekroju",
-    !row(vOfi, "O1") && !row(vZdv, "O1") && !!row(vAll, "O1"));
+    !row(vOfi, "O1") && !row(vZdv, "O1") && !row(vGi, "O1") && !!row(vAll, "O1"));
+  ok("service=gi zwraca WYŁĄCZNIE obiekty z grupą interwencyjną; KAMERY_GI jest w „gi” i „zdv”, nie w „ofi”",
+    vGi.service === "gi" && vGi.rows.every((r: any) => r.services.gi === true) &&
+      row(vGi, "KAMERY_GI")?.revenue === 300 && row(vZdv, "KAMERY_GI")?.revenue === 700 && !row(vOfi, "KAMERY_GI"),
+    { gi: row(vGi, "KAMERY_GI"), zdv: row(vZdv, "KAMERY_GI") });
   /*
    * Bilans liczby obiektów. NIE porównujemy z „all": w kartotece są obiekty bez
    * ANI JEDNEJ usługi (stare wpisy, wersje robocze) i te nie należą do żadnej
@@ -1051,16 +1072,19 @@ async function main() {
    * suma obu przekrojów = obiekty z jakąkolwiek usługą PLUS te policzone dwa
    * razy, czyli mieszane.
    */
-  const withAnyService = vAll.rows.filter((r: any) => r.services.ofi || isZdv(r)).length;
-  const mixedCount = vAll.rows.filter((r: any) => r.services.ofi && isZdv(r)).length;
-  ok("zdv + ofi = obiekty z usługami + mieszane (te liczą się dwa razy)",
-    mixedCount > 0 &&
-      vZdv.totals.objects + vOfi.totals.objects === withAnyService + mixedCount,
+  // R5: trzy linie (zdv/ofi/gi) — obiekt liczy się w każdej, do której należy.
+  const lineCount = (r: any) => Number(!!isZdv(r)) + Number(!!r.services.ofi) + Number(!!r.services.gi);
+  const withAnyService = vAll.rows.filter(hasLine).length;
+  const extraCount = vAll.rows.reduce((s: number, r: any) => s + Math.max(0, lineCount(r) - 1), 0);
+  ok("zdv + ofi + gi = obiekty z usługami + dodatkowe przynależności obiektów wieloliniowych",
+    extraCount > 0 &&
+      vZdv.totals.objects + vOfi.totals.objects + vGi.totals.objects === withAnyService + extraCount,
     {
       zdv: vZdv.totals.objects,
       ofi: vOfi.totals.objects,
+      gi: vGi.totals.objects,
       withAnyService,
-      mixedCount,
+      extraCount,
     });
 
   /* (b) przychód: NIE MA już podwójnego liczenia mieszanych.
@@ -1070,24 +1094,43 @@ async function main() {
    * jedyną różnicą wobec „all" są obiekty bez ANI JEDNEJ usługi — nie należą do
    * żadnej linii, więc ich przychód nie pojawia się w żadnym przekroju.
    */
-  const noServiceRevenue = vAll.rows
-    .filter((r: any) => !r.services.ofi && !isZdv(r))
-    .reduce((s: number, r: any) => s + r.revenue, 0);
-  ok("Przychód zdv + ofi = przychód all − obiekty bez żadnej usługi",
-    near(
-      vZdv.totals.revenue + vOfi.totals.revenue,
-      vAll.totals.revenue - noServiceRevenue,
-      0.011
-    ),
+  /*
+   * R5: przychód, który nie trafia do ŻADNEGO przekroju, to (1) obiekty bez żadnej usługi
+   * i (2) „osierocone” linie — kwota linii na obiekcie, który tej usługi nie ma (np. monthlyGi
+   * po wygaśnięciu GI, monthlyOfi bez OFI). Liczymy to z wierszy „all” (revenueZdw/Ofi/Gi).
+   */
+  const noServiceRevenue = vAll.rows.filter((r: any) => !hasLine(r)).reduce((s: number, r: any) => s + r.revenue, 0);
+  // Wiersze API nie niosą rozbicia na linie — kwoty linii bierzemy z kartoteki (te same reguły co analytics.ts).
+  const lineRows = new Map(
+    db
+      .select({ id: schema.objects.id, zdw: schema.objects.monthlyZdw, rental: schema.objects.monthlyRental, ofi: schema.objects.monthlyOfi, gi: schema.objects.monthlyGi })
+      .from(schema.objects)
+      .all()
+      .map((o) => [o.id, o])
+  );
+  const orphanRevenue = vAll.rows.filter(hasLine).reduce((s: number, r: any) => {
+    const o = lineRows.get(r.id)!;
+    return (
+      s +
+      (isZdv(r) ? 0 : (o.zdw ?? 0) + (o.rental ?? 0)) +
+      (r.services.ofi ? 0 : o.ofi ?? 0) +
+      (r.services.gi ? 0 : o.gi ?? 0)
+    );
+  }, 0);
+  const linesRevenue = vZdv.totals.revenue + vOfi.totals.revenue + vGi.totals.revenue;
+  ok("Przychód zdv + ofi + gi = przychód all − obiekty bez usług − linie osierocone",
+    near(linesRevenue, vAll.totals.revenue - noServiceRevenue - orphanRevenue, 0.011),
     {
       zdv: vZdv.totals.revenue,
       ofi: vOfi.totals.revenue,
+      gi: vGi.totals.revenue,
       all: vAll.totals.revenue,
       noServiceRevenue,
+      orphanRevenue,
     });
-  ok("Przychód zdv + ofi NIE przekracza przychodu all (koniec podwójnego liczenia)",
-    vZdv.totals.revenue + vOfi.totals.revenue <= vAll.totals.revenue + 0.001,
-    { zdv: vZdv.totals.revenue, ofi: vOfi.totals.revenue, all: vAll.totals.revenue });
+  ok("Przychód zdv + ofi + gi NIE przekracza przychodu all (koniec podwójnego liczenia)",
+    linesRevenue <= vAll.totals.revenue + 0.001,
+    { lines: linesRevenue, all: vAll.totals.revenue });
   ok("Obiekt mieszany dzieli przychód między linie (3 000 + 2 000 = 5 000), koszt pozostały zostaje w całości",
     row(vAll, "MIESZANY")?.revenue === 5000 &&
       row(vZdv, "MIESZANY")?.revenue === 3000 &&

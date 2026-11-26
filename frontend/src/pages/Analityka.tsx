@@ -74,7 +74,7 @@ export function AnalitykaRedirect() {
 }
 
 /** Dozwolone wartości przekroju — cokolwiek innego w URL-u czytamy jako „oba". */
-const SERVICES: AnalyticsService[] = ["zdv", "ofi", "all"];
+const SERVICES: AnalyticsService[] = ["zdv", "ofi", "gi", "all"];
 
 /** Pamięć ostatniego wyboru — patrz komentarz przy efekcie w `Analityka`. */
 const SERVICE_STORAGE_KEY = "analityka.service";

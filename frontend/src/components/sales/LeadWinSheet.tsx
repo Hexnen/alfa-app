@@ -1,0 +1,1241 @@
+/**
+ * ARKUSZ „WYGRANA — UTWÓRZ ZLECENIE” (Faza 1, kontrakt: docs/PIPELINE-FAZA-1-KONTRAKT.md §C).
+ *
+ * Jedne drzwi do wygranej — zastępuje w module handlowym trzy dawne: „Wygrana”
+ * (konwersja), „Utwórz zlecenie” (kreator biura) i „Akceptuj” w ofercie.
+ *
+ * Zasada: handlowiec WYBIERA, a nie przepisuje. Wartości przychodzą gotowe
+ * z `GET /leads/:id/win-prefill` (oferta > obiekt z kartoteki > szansa >
+ * kontrahent), każde pole mówi, skąd ma wartość, a na wierzchu stoi tylko pięć
+ * rzeczy, które naprawdę się decyduje: oferta, start usług, długość umowy,
+ * abonament, liczba kamer i kontakt na obiekcie. Reszta (płatnik, obiekt,
+ * zlecający) jest zwinięta z podsumowaniem — rozwija się sama, gdy czegoś
+ * w niej brakuje. Braki są na czerwono, bo tu blokują zapis.
+ *
+ * Wysyłamy tylko pola zmienione ręcznie — resztę backend uzupełnia z prefillu
+ * sam (ta sama funkcja liczy prefill i zapis, więc nie ma dwóch prawd).
+ *
+ * Telefon (~390 px): pełnoekranowy arkusz, przewijane wnętrze, przyklejona
+ * stopka z jedną główną akcją; pola h-11, właściwe klawiatury (tel/email/numeric).
+ *
+ * FAZA 2 (R2): istniejący obiekt → tabelka „było → będzie” (usługi, kamery,
+ * abonament, koniec umowy; stan DOCELOWY podaje handlowiec, przyrost pokazujemy
+ * wyliczony), pola znane z kartoteki tylko do odczytu. Odnowienie (`mode:
+ * renewal`) = „Wygrana — zmień warunki”: bez zlecenia, tylko „od kiedy”, długość
+ * umowy i tabelka. Braki bramki wygranej z `missingItems` (klucze ReadinessItem
+ * mapowane na pola arkusza; te, których arkusz nie ma — lista „uzupełnij na karcie”).
+ *
+ * [zm. R3] (Faza 3, F3): `writeBlock` — odnowienie na obiekcie spoza portfela:
+ * zamiast martwego przycisku komunikat „zatwierdza opiekun klienta lub biuro”;
+ * `canEditChanges: false` — tabelka „było → będzie” tylko do odczytu, liczona
+ * na żywo z pól arkusza (oferta, abonament, kamery), body bez `changes`;
+ * `earliestChangeDate` — minimum pola daty; linie „Abonament GI/OFI”
+ * (`monthlyGi`/`monthlyOfi`, część łącznego abonamentu) przy usługach gi/ofi.
+ */
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Link } from "react-router-dom";
+import {
+  AlertTriangle,
+  Building2,
+  CheckCircle2,
+  ClipboardList,
+  FileText,
+  Loader2,
+  Lock,
+  MapPin,
+  Pencil,
+  Trophy,
+  User,
+  Users,
+} from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
+import { Checkbox } from "@/components/ui/checkbox";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Section } from "@/components/ui/section";
+import { usePerms } from "@/auth/permissions";
+import {
+  apiErrorCode,
+  apiErrorMissing,
+  apiErrorMissingItems,
+  apiErrorStatus,
+  leadsApi,
+  type ReadinessItem,
+  type ServiceState,
+  type LeadWinInput,
+  type LeadWinOfferOption,
+  type LeadWinPrefill,
+  type LeadWinResult,
+  type LeadWinValues,
+  type WinSource,
+} from "@/lib/api";
+import { INVOICE_ISSUERS, OBJECT_KINDS } from "@/lib/orderIntakeSteps";
+import { OFFER_STATUS_META } from "@/components/offers/offersShared";
+import { pillClass } from "@/lib/calendar-labels";
+import { cn, formatCurrency, formatDate } from "@/lib/utils";
+import { SERVICE_BY_KEY, serviceLabel } from "@/lib/serviceRegistry";
+import { WIN_KEY_FROM_READINESS, endDateFor, monthlyTotalOf, targetFromWinValues } from "@/lib/leadReadiness";
+import { ServiceChangesTable } from "./ServiceChangesTable";
+
+type Key = keyof LeadWinValues;
+
+/**
+ * [zm. R4, W3-3] Warunki, które przy `termsLocked` biorą się wyłącznie z prefillu (oferta >
+ * projekt > szansa) — pola tylko do odczytu, inne wartości odrzuca backend (403).
+ */
+const TERM_KEYS: ReadonlySet<Key> = new Set<Key>([
+  "cameraCount",
+  "monthlyAmount",
+  "monthlyGi",
+  "monthlyOfi",
+  "contractLengthMonths",
+  "rentalAmount",
+  "rentalLengthMonths",
+]);
+
+/** Etykiety pól — te same słowa, co w formularzu zlecenia biura. */
+const FIELD_LABEL: Partial<Record<Key, string>> = {
+  requesterName: "Osoba zlecająca",
+  requesterPhone: "Telefon zlecającego",
+  requesterEmail: "E-mail zlecającego",
+  payerName: "Płatnik",
+  payerNip: "NIP płatnika",
+  payerInvoiceEmail: "E-mail do faktur",
+  objectName: "Nazwa obiektu",
+  objectKind: "Rodzaj obiektu",
+  objectAddress: "Adres obiektu",
+  objectCity: "Miasto",
+  objectLocationUrl: "Pinezka (link do mapy)",
+  contactPerson: "Kontakt na obiekcie",
+  contactPhone: "Telefon na obiekcie",
+  contactEmail: "E-mail na obiekcie",
+  isCameraInstallation: "Montaż kamer",
+  cameraCount: "Liczba kamer",
+  interventionGroup: "Grupa interwencyjna",
+  videoReception: "Wideorecepcja",
+  monthlyAmount: "Abonament (zł/mies.)",
+  monthlyGi: "w tym grupa interwencyjna (zł/mies.)",
+  monthlyOfi: "w tym ochrona fizyczna (zł/mies.)",
+  contractLengthMonths: "Długość umowy (mies.)",
+  rentalAmount: "Dzierżawa (zł/mies.)",
+  rentalLengthMonths: "Okres dzierżawy (mies.)",
+  invoiceIssuer: "Wystawca faktury",
+  serviceStartDate: "Start usług",
+  installationStartDate: "Start montażu",
+  notes: "Uwagi do zlecenia",
+  objectInstallationType: "Instalacja",
+  objectServices: "Usługi obiektu",
+  contractorAddress: "Adres płatnika",
+  contractorCity: "Miasto płatnika",
+  contractorPostalCode: "Kod pocztowy płatnika",
+  contractorPhone: "Telefon płatnika",
+  contractorEmail: "E-mail płatnika",
+};
+
+const SOURCE_LABEL: Record<WinSource, string> = {
+  offer: "z oferty",
+  project: "z projektu CCTV",
+  object: "z kartoteki obiektu",
+  lead: "z szansy",
+  contractor: "z kartoteki klienta",
+  default: "domyślnie",
+};
+
+const isEmpty = (v: unknown): boolean =>
+  v == null || (typeof v === "string" && v.trim() === "") || (Array.isArray(v) && v.length === 0);
+
+const numOrNull = (v: string): number | null => {
+  const n = parseFloat(v.replace(",", "."));
+  return Number.isFinite(n) ? n : null;
+};
+
+/** Pole o wysokości przyjaznej dotykowi: 44 px na telefonie, 36 px od `sm`. */
+const FIELD_H = "h-11 sm:h-9";
+
+const LEASE_LABEL: Record<LeadWinOfferOption["leaseMode"], string> = {
+  none: "zakup",
+  y1: "dzierżawa 12 mies.",
+  y2: "dzierżawa 24 mies.",
+  custom: "dzierżawa",
+};
+
+/** Etykieta + źródło + znacznik braku wokół jednego pola arkusza. */
+function WinField({
+  k,
+  label,
+  children,
+  hint,
+  miss,
+  source,
+  req,
+}: {
+  k: Key;
+  label?: string;
+  children: ReactNode;
+  hint?: ReactNode;
+  miss: boolean;
+  source?: WinSource;
+  req: boolean;
+}) {
+  return (
+    <div className="min-w-0 space-y-1" data-missing={miss ? "1" : undefined} data-testid={`win-field-${k}`}>
+      <Label htmlFor={`win-${k}`} className={cn("flex flex-wrap items-baseline gap-x-1.5 text-xs", miss && "text-destructive")}>
+        {label ?? FIELD_LABEL[k] ?? k}
+        {req && <span className="text-destructive">*</span>}
+        {source && !miss && <span className="font-normal text-muted-foreground">· {SOURCE_LABEL[source]}</span>}
+        {miss && <span className="font-normal">· uzupełnij</span>}
+      </Label>
+      {children}
+      {hint && <p className="text-[11px] text-muted-foreground">{hint}</p>}
+    </div>
+  );
+}
+
+export function LeadWinSheet({
+  open,
+  leadId,
+  initialOfferId,
+  onClose,
+  onWon,
+}: {
+  open: boolean;
+  leadId: number;
+  /** Oferta wybrana z góry (np. „Wygrana” przy wierszu oferty albo z edytora). */
+  initialOfferId?: number | null;
+  onClose: () => void;
+  /** Po udanym zapisie — rodzic przeładowuje kartę/tablicę. */
+  onWon: (result: LeadWinResult) => void;
+}) {
+  const { canView } = usePerms();
+  const [prefill, setPrefill] = useState<LeadWinPrefill | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  /** Wartości formularza (start: prefill) i lista pól zmienionych ręcznie. */
+  const [values, setValues] = useState<LeadWinValues | null>(null);
+  const [touched, setTouched] = useState<Set<Key>>(new Set());
+  const [offerId, setOfferId] = useState<number | null>(initialOfferId ?? null);
+  const [noOffer, setNoOffer] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  /** Braki zgłoszone przez backend (400 z `missing`) — doklejane do liczonych lokalnie. */
+  const [serverMissing, setServerMissing] = useState<Key[]>([]);
+  const [attempted, setAttempted] = useState(false);
+  const [result, setResult] = useState<LeadWinResult | null>(null);
+  const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
+  /** Pola kluczowe z wartością z oferty są „zatwierdzone” — ✎ odsłania input. */
+  const [editing, setEditing] = useState<Set<Key>>(new Set());
+  /** „Było → będzie”: stan docelowy z tabelki i klucze poprawione ręcznie (→ `changes` w body). */
+  const [changesAfter, setChangesAfter] = useState<ServiceState | null>(null);
+  const [changesTouched, setChangesTouched] = useState<Set<keyof ServiceState>>(new Set());
+  const changesTouchedRef = useRef(changesTouched);
+  changesTouchedRef.current = changesTouched;
+  const changesAfterRef = useRef(changesAfter);
+  changesAfterRef.current = changesAfter;
+  const [noChanges, setNoChanges] = useState(false);
+  /** Braki z bramki, których arkusz nie ma jako pól (np. obiekt z kartoteki) — do uzupełnienia na karcie. */
+  const [externalItems, setExternalItems] = useState<ReadinessItem[]>([]);
+  /** [zm. R3] 403 `OBJECT_OWNER_ONLY` z zapisu (prefill mógł go nie znać — np. zmiana opiekuna w międzyczasie). */
+  const [blockFromError, setBlockFromError] = useState<string | null>(null);
+  /** [zm. R3] 403 `CHANGES_NEED_OBJECTS_EDIT` — ręczne poprawki tabelki ponad ofertę. */
+  const [overrideRejected, setOverrideRejected] = useState(false);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const touchedRef = useRef(touched);
+  touchedRef.current = touched;
+  const valuesRef = useRef(values);
+  valuesRef.current = values;
+
+  const load = useCallback(
+    async (forOfferId: number | null, keepEdits: boolean, withoutOffer = false) => {
+      setLoading(true);
+      setLoadError(null);
+      try {
+        const res = await leadsApi.winPrefill(leadId, forOfferId, withoutOffer);
+        const data = res.data ?? null;
+        setPrefill(data);
+        if (data) {
+          // Zmiana oferty przelicza prefill, ale nie kasuje tego, co handlowiec
+          // już poprawił ręcznie (np. datę startu).
+          const prev = valuesRef.current;
+          const next = { ...data.values };
+          if (keepEdits && prev) {
+            for (const k of touchedRef.current) {
+              // [zm. R4] Warunki zablokowane — zawsze świeże z oferty, nie z wcześniejszej edycji.
+              if (data.termsLocked && TERM_KEYS.has(k)) continue;
+              (next as Record<string, unknown>)[k] = prev[k];
+            }
+          }
+          setValues(next);
+          // Tabelka „było → będzie”: świeże wyliczenie serwera, ręczne poprawki zostają.
+          if (data.changes) {
+            const after = { ...data.changes.after };
+            const prevAfter = changesAfterRef.current;
+            if (keepEdits && prevAfter) {
+              for (const k of changesTouchedRef.current) (after as Record<string, unknown>)[k] = prevAfter[k];
+            }
+            setChangesAfter(after);
+          } else {
+            setChangesAfter(null);
+          }
+          setExternalItems((data.missingItems ?? []).filter((i) => !(i.key in data.values) && !WIN_KEY_FROM_READINESS[i.key]));
+          if (!keepEdits) {
+            setOfferId(data.selectedOfferId);
+            setNoOffer(data.offers.filter((o) => o.selectable).length === 0);
+          }
+          // Grupa z brakami otwiera się sama — nie trzeba szukać, czego chce zapis.
+          const miss = new Set(data.missing);
+          setOpenGroups((g) => ({
+            ...g,
+            requester: g.requester || ["requesterName", "requesterPhone", "requesterEmail"].some((k) => miss.has(k as Key)),
+            payer:
+              g.payer ||
+              [
+                "payerName",
+                "payerNip",
+                "payerInvoiceEmail",
+                "invoiceIssuer",
+                "contractorAddress",
+                "contractorCity",
+                "contractorPostalCode",
+                "contractorPhone",
+                "contractorEmail",
+              ].some((k) => miss.has(k as Key)),
+            object:
+              g.object ||
+              ["objectName", "objectKind", "objectAddress", "objectCity", "objectLocationUrl", "installationStartDate", "objectInstallationType"].some(
+                (k) => miss.has(k as Key)
+              ),
+            extra: g.extra || ["rentalAmount", "rentalLengthMonths", "contactEmail", "notes"].some((k) => miss.has(k as Key)),
+          }));
+        }
+      } catch (e) {
+        const st = apiErrorStatus(e);
+        setLoadError(
+          st === 404
+            ? "Arkusz wygranej nie jest jeszcze dostępny (backend bez trasy /win-prefill albo szansa niewidoczna). Odśwież stronę po aktualizacji serwera."
+            : e instanceof Error
+              ? e.message
+              : "Nie udało się wczytać danych do zlecenia."
+        );
+      } finally {
+        setLoading(false);
+      }
+    },
+    [leadId]
+  );
+
+  useEffect(() => {
+    if (!open) return;
+    void load(initialOfferId ?? null, false);
+  }, [open, load, initialOfferId]);
+
+  const set = <K extends Key>(key: K, value: LeadWinValues[K]) => {
+    setValues((v) => (v ? { ...v, [key]: value } : v));
+    setTouched((t) => (t.has(key) ? t : new Set(t).add(key)));
+    setServerMissing((m) => m.filter((x) => x !== key));
+  };
+
+  const pickOffer = (id: number | null) => {
+    if (id == null) {
+      setNoOffer(true);
+      setOfferId(null);
+      // Prefill „bez oferty” — kwoty i okresy wracają do szansy/obiektu, ręczne poprawki zostają.
+      void load(null, true, true);
+      return;
+    }
+    setNoOffer(false);
+    setOfferId(id);
+    void load(id, true);
+  };
+
+  const objectExisting = prefill?.object.mode === "existing";
+  const contractorExisting = prefill?.contractor.mode === "existing";
+  const hasCameras =
+    !!values &&
+    (values.isCameraInstallation || values.objectServices.some((s) => s.service === "kamery"));
+
+  const isRenewal = prefill?.mode === "renewal";
+  /** Istniejący obiekt z różnicą „było → będzie”. */
+  const withChanges = !!prefill?.changes && !!changesAfter;
+  /** [zm. R3] Kolumnę „po zmianie” poprawia ręcznie tylko admin / `objects: edit` (starszy backend: wolno). */
+  const canEditChanges = prefill?.canEditChanges !== false && !overrideRejected;
+  /** Kamery i kwoty idą przez tabelkę tylko, gdy wolno ją edytować — inaczej przez pola arkusza. */
+  const changesViaTable = withChanges && canEditChanges;
+  const writeBlockMessage = prefill?.writeBlock?.message ?? blockFromError;
+  /** [zm. R5, W4-1] Odnowienie zapisuje tylko biuro (admin / `objects: edit`) — inny tekst pomocniczy. */
+  const officeOnly = prefill?.writeBlock?.code === "RENEWAL_NEEDS_OFFICE" || (!!blockFromError && /zatwierdza biuro/.test(blockFromError));
+  /** [zm. R4, W3-3] Kwoty, kamery i długość umowy tylko z oferty — bez prawa edycji obiektów. */
+  const termsLocked = !!prefill?.termsLocked && !canEditChanges;
+  /** [zm. R4] Odnowienie bez oferty zapisuje tylko biuro. */
+  const earliestDate = prefill?.earliestChangeDate ?? null;
+  /** Usługi docelowe (arkusz + tabelka) — pola linii GI/OFI pokazujemy tylko przy tych usługach. */
+  const hasService = (k: "gi" | "ofi") =>
+    !!values && (values.objectServices.some((x) => x.service === k) || !!changesAfter?.services.includes(k) || !!prefill?.changes?.before.services.includes(k));
+
+  /** Tabelka tylko do odczytu: stan docelowy liczony na żywo z pól arkusza (lustro serwera). */
+  const readOnlyAfter = useMemo(() => {
+    if (!prefill?.changes || !values || canEditChanges) return null;
+    return targetFromWinValues(prefill.changes.before, {
+      services: values.objectServices.map((x) => x.service),
+      cameraCount: values.cameraCount,
+      monthlyTotal: values.monthlyAmount,
+      monthlyRental: values.rentalAmount,
+      contractMonths: values.contractLengthMonths,
+      effectiveDate: values.serviceStartDate || prefill.changes.effectiveDate,
+      monthlyGi: values.monthlyGi ?? null,
+      monthlyOfi: values.monthlyOfi ?? null,
+    });
+  }, [prefill, values, canEditChanges]);
+
+  /** Wymagane: lista z backendu + przy „bez oferty” abonament (kwota musi skądś przyjść). */
+  const required = useMemo(() => {
+    const r = new Set<Key>(prefill?.required ?? []);
+    // Przy istniejącym obiekcie kwota docelowa jest w tabelce (linie ZDW/OFI/GI).
+    if (noOffer && !changesViaTable && !termsLocked) r.add("monthlyAmount");
+    if (!hasCameras) r.delete("cameraCount");
+    return r;
+  }, [prefill, noOffer, hasCameras, changesViaTable, termsLocked]);
+
+  const missing = useMemo(() => {
+    if (!values) return new Set<Key>();
+    const m = new Set<Key>();
+    for (const k of required) if (isEmpty(values[k])) m.add(k);
+    for (const raw of serverMissing) {
+      // Backend podaje klucze pól arkusza albo klucze braków bramki (ReadinessItem).
+      const keys = (raw in values ? [raw] : WIN_KEY_FROM_READINESS[raw] ?? []) as Key[];
+      for (const k of keys) if (isEmpty(values[k]) || !touched.has(k)) m.add(k);
+    }
+    return m;
+  }, [values, required, serverMissing, touched]);
+
+  const isMissing = (k: Key) => missing.has(k);
+  const src = (k: Key): WinSource | undefined => (touched.has(k) ? undefined : prefill?.sources[k]);
+
+  const selectedOffer = prefill?.offers.find((o) => o.id === offerId) ?? null;
+
+  const submit = async () => {
+    if (!values || !prefill || writeBlockMessage) return;
+    setAttempted(true);
+    if (earliestDate && values.serviceStartDate && values.serviceStartDate < earliestDate) {
+      setServerMissing((m) => (m.includes("serviceStartDate") ? m : [...m, "serviceStartDate"]));
+      setError(`Data zmiany najwcześniej ${formatDate(earliestDate)} — starszą zmianę wprowadza biuro w kartotece obiektu.`);
+      return;
+    }
+    if (missing.size > 0) {
+      setError(`Do uzupełnienia: ${missing.size} — pola zaznaczone na czerwono.`);
+      focusFirstMissing();
+      return;
+    }
+    if (!noOffer && offerId == null) {
+      setError("Wybierz ofertę, którą klient przyjął, albo „Bez oferty”.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    const patch: Partial<LeadWinValues> = {};
+    for (const k of touched) (patch as Record<string, unknown>)[k] = values[k];
+    // Data startu i liczba kamer ciągną za sobą okresy usług obiektu — inaczej
+    // kartoteka dostałaby start z prefillu, a zlecenie inną datę.
+    if (touched.has("serviceStartDate") || touched.has("cameraCount")) {
+      patch.objectServices = values.objectServices.map((s) => ({
+        ...s,
+        startDate: touched.has("serviceStartDate") ? values.serviceStartDate : s.startDate,
+        startEstimated: touched.has("serviceStartDate") ? false : s.startEstimated,
+        cameraCount: s.service === "kamery" && touched.has("cameraCount") ? values.cameraCount : s.cameraCount,
+      }));
+    }
+    const body: LeadWinInput = noOffer ? { ...patch, noOffer: true } : { ...patch, offerId: offerId as number };
+    // [zm. R3] Bez prawa poprawiania tabelki `changes` nie idzie — stan docelowy wynika z pól arkusza.
+    if (canEditChanges && changesAfter && changesTouched.size > 0) {
+      const ch: Partial<ServiceState> = {};
+      for (const k of changesTouched) (ch as Record<string, unknown>)[k] = changesAfter[k];
+      body.changes = ch;
+    }
+    setNoChanges(false);
+    try {
+      const res = await leadsApi.win(leadId, body);
+      if (!res.data) throw new Error("Serwer nie zwrócił zlecenia.");
+      setResult(res.data);
+      onWon(res.data);
+    } catch (e) {
+      const miss = apiErrorMissing(e) as Key[];
+      if (miss.length) {
+        setServerMissing(miss);
+        setTimeout(focusFirstMissing, 0);
+      }
+      const items = apiErrorMissingItems(e);
+      if (items.length && values) {
+        setExternalItems(items.filter((i) => !(i.key in values) && !WIN_KEY_FROM_READINESS[i.key]));
+      }
+      const code = apiErrorCode(e);
+      // [zm. R5, W4-1] RENEWAL_NEEDS_OFFICE: odnowienie zapisuje wyłącznie biuro.
+      if (code === "OBJECT_OWNER_ONLY" || code === "RENEWAL_NEEDS_OFFICE") {
+        setBlockFromError(
+          e instanceof Error
+            ? e.message
+            : code === "RENEWAL_NEEDS_OFFICE"
+              ? "Zmianę warunków na obiekcie zatwierdza biuro — przekaż szansę do zatwierdzenia"
+              : "Zmianę warunków na tym obiekcie zatwierdza opiekun klienta lub biuro"
+        );
+        setError(null);
+        return;
+      }
+      if (code === "CHANGES_NEED_OBJECTS_EDIT") {
+        // Tabelka wraca do wyliczenia z oferty/pól arkusza — handlowiec poprawia ofertę albo kwoty wyżej.
+        setOverrideRejected(true);
+        setChangesTouched(new Set());
+        // [zm. R4, W3-3] Kwoty/kamery/długość umowy wracają do wartości z oferty (prefill).
+        const fromPrefill = prefill.values;
+        setValues((v) => {
+          if (!v) return v;
+          const next = { ...v };
+          for (const k of TERM_KEYS) (next as Record<string, unknown>)[k] = fromPrefill[k];
+          return next;
+        });
+        setTouched((t) => new Set([...t].filter((k) => !TERM_KEYS.has(k))));
+        setEditing((s) => new Set([...s].filter((k) => !TERM_KEYS.has(k))));
+        setError(
+          `${e instanceof Error ? e.message : "Warunki inne niż w ofercie zatwierdza biuro."}. Pola wróciły do wartości z oferty — inne warunki: popraw ofertę albo poproś biuro.`
+        );
+        return;
+      }
+      if (code === "NO_CHANGES") {
+        setNoChanges(true);
+        setTimeout(() => document.querySelector("[data-testid='win-changes']")?.scrollIntoView({ block: "center", behavior: "smooth" }), 0);
+      }
+      setError(e instanceof Error ? e.message : isRenewal ? "Nie udało się zapisać nowych warunków." : "Nie udało się utworzyć zlecenia.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const focusFirstMissing = () => {
+    const root = bodyRef.current;
+    if (!root) return;
+    const el = root.querySelector<HTMLElement>("[data-missing='1'] input, [data-missing='1'] select, [data-missing='1'] textarea, [data-missing='1'] button");
+    if (el) {
+      el.scrollIntoView({ block: "center", behavior: "smooth" });
+      el.focus({ preventScroll: true });
+    }
+  };
+
+  // Grupy otwierają się po nieudanej próbie, gdy brak siedzi w środku.
+  useEffect(() => {
+    if (!attempted || missing.size === 0) return;
+    const has = (keys: Key[]) => keys.some((k) => missing.has(k));
+    setOpenGroups((g) => ({
+      requester: g.requester || has(["requesterName", "requesterPhone", "requesterEmail"]),
+      payer:
+        g.payer ||
+        has(["payerName", "payerNip", "payerInvoiceEmail", "invoiceIssuer", "contractorAddress", "contractorCity", "contractorPostalCode", "contractorPhone", "contractorEmail"]),
+      object: g.object || has(["objectName", "objectKind", "objectAddress", "objectCity", "objectLocationUrl", "installationStartDate", "objectInstallationType"]),
+      extra: g.extra || has(["rentalAmount", "rentalLengthMonths", "contactEmail", "notes"]),
+    }));
+  }, [attempted, missing]);
+
+  const title = isRenewal ? "Wygrana — zmień warunki" : prefill?.resume ? "Dokończ zlecenie" : "Wygrana — utwórz zlecenie";
+
+  /** Zmiana w tabelce „było → będzie”: kamery i suma linii idą też do pól zlecenia. */
+  const changeTable = (next: ServiceState, changed: (keyof ServiceState)[]) => {
+    setChangesAfter(next);
+    setChangesTouched((t) => {
+      const n = new Set(t);
+      for (const k of changed) n.add(k);
+      return n;
+    });
+    setNoChanges(false);
+    if (changed.includes("cameraCount")) set("cameraCount", next.cameraCount);
+    if (changed.some((k) => k === "monthlyZdw" || k === "monthlyOfi" || k === "monthlyGi")) {
+      set("monthlyAmount", monthlyTotalOf(next));
+    }
+    if (changed.includes("monthlyGi")) set("monthlyGi", next.monthlyGi);
+    if (changed.includes("monthlyOfi")) set("monthlyOfi", next.monthlyOfi);
+    if (changed.includes("monthlyRental")) set("rentalAmount", next.monthlyRental);
+  };
+
+  /*
+   * Data startu / długość umowy zmienione w arkuszu → „Koniec umowy” w tabelce
+   * (i lista zmian pod nią) liczy się od nowa, jak zrobi to serwer — dopóki nikt
+   * nie wpisał końca ręcznie (QA D9: lista pokazywała koniec ze starej daty).
+   */
+  const startForEnd = values?.serviceStartDate ?? "";
+  const monthsForEnd = values?.contractLengthMonths ?? null;
+  const endInputsTouched = touched.has("serviceStartDate") || touched.has("contractLengthMonths");
+  useEffect(() => {
+    if (!canEditChanges || !endInputsTouched || changesTouched.has("expectedEndDate")) return;
+    const cur = changesAfterRef.current;
+    if (!cur || !startForEnd || !monthsForEnd) return;
+    const end = endDateFor(startForEnd, Number(monthsForEnd));
+    if (end && end !== cur.expectedEndDate) setChangesAfter({ ...cur, expectedEndDate: end });
+  }, [canEditChanges, endInputsTouched, changesTouched, startForEnd, monthsForEnd]);
+
+  // --------------------------------------------------------------------------
+  // Klocki pól
+  // --------------------------------------------------------------------------
+  /** Props pola wspólne dla `WinField` — liczone tutaj, komponent stoi poza renderem (bez remountu inputów). */
+  const fp = (k: Key) => ({ k, miss: isMissing(k), source: src(k), req: required.has(k) });
+
+  const text = (
+    k: Key,
+    opts: { type?: string; inputMode?: React.HTMLAttributes<HTMLInputElement>["inputMode"]; autoComplete?: string; placeholder?: string; readOnly?: boolean; label?: string; hint?: ReactNode } = {}
+  ) => (
+    <WinField {...fp(k)} label={opts.label} hint={opts.hint}>
+      <Input
+        id={`win-${k}`}
+        type={opts.type ?? "text"}
+        inputMode={opts.inputMode}
+        autoComplete={opts.autoComplete}
+        placeholder={opts.placeholder}
+        readOnly={opts.readOnly}
+        className={cn(FIELD_H, isMissing(k) && "border-destructive ring-1 ring-destructive/40", opts.readOnly && "bg-muted/50")}
+        value={values ? String((values[k] as string | number | null) ?? "") : ""}
+        onChange={(e) => set(k, e.target.value as never)}
+      />
+    </WinField>
+  );
+
+  const num = (k: Key, opts: { decimal?: boolean; suffix?: string; label?: string; hint?: ReactNode } = {}) => (
+    <WinField {...fp(k)} label={opts.label} hint={opts.hint}>
+      <Input
+        id={`win-${k}`}
+        inputMode={opts.decimal ? "decimal" : "numeric"}
+        className={cn(FIELD_H, "tabular-nums", isMissing(k) && "border-destructive ring-1 ring-destructive/40")}
+        value={values && values[k] != null ? String(values[k]) : ""}
+        onChange={(e) => set(k, numOrNull(e.target.value) as never)}
+      />
+    </WinField>
+  );
+
+  /**
+   * Pole kluczowe z wartością z oferty: pokazujemy WARTOŚĆ (do zatwierdzenia
+   * wzrokiem), a nie input do przepisania. ✎ odsłania edycję.
+   */
+  const keyValue = (k: Key, display: string, input: ReactNode) => {
+    // [zm. R4, W3-3] Warunek zablokowany — sama wartość z oferty, bez ✎.
+    if (termsLocked && TERM_KEYS.has(k)) return lockedValue(k, display);
+    const fromOffer = src(k) === "offer" && !isMissing(k) && !editing.has(k);
+    if (!fromOffer) return input;
+    return (
+      <WinField {...fp(k)}>
+        <div className={cn("flex items-center justify-between gap-2 rounded-md border bg-muted/30 px-3", FIELD_H)}>
+          <span className="truncate text-sm font-medium tabular-nums">{display}</span>
+          <button
+            type="button"
+            onClick={() => setEditing((s) => new Set(s).add(k))}
+            className="-mr-2 inline-flex h-10 w-10 shrink-0 items-center justify-center rounded text-muted-foreground hover:bg-muted hover:text-foreground"
+            aria-label={`Zmień: ${FIELD_LABEL[k]}`}
+            data-testid={`win-edit-${k}`}
+          >
+            <Pencil className="h-4 w-4" />
+          </button>
+        </div>
+      </WinField>
+    );
+  };
+
+  /** [zm. R4] Pole warunku tylko do odczytu (kłódka) — inne warunki zatwierdza biuro. */
+  const lockedValue = (k: Key, display: string) => (
+    <WinField
+      {...fp(k)}
+      hint={
+        isEmpty(values?.[k])
+          ? "Brak w ofercie — uzupełnij w ofercie (albo na karcie szansy); inne warunki zatwierdza biuro."
+          : "Z oferty — inne warunki zatwierdza biuro."
+      }
+    >
+      <div
+        className={cn("flex items-center justify-between gap-2 rounded-md border bg-muted/30 px-3", FIELD_H)}
+        data-testid={`win-locked-${k}`}
+      >
+        <span className="truncate text-sm font-medium tabular-nums">{display}</span>
+        <Lock className="h-4 w-4 shrink-0 text-muted-foreground" aria-label="Wartość z oferty" />
+      </div>
+    </WinField>
+  );
+  /** Pole liczbowe albo — przy zablokowanych warunkach — wartość tylko do odczytu. */
+  const termNum = (k: Key, display: string, opts: Parameters<typeof num>[1] = {}) =>
+    termsLocked && TERM_KEYS.has(k) ? lockedValue(k, display) : num(k, opts);
+
+  const groupSummary = (keys: Key[]) => {
+    if (!values) return "";
+    const miss = keys.filter((k) => missing.has(k)).length;
+    const parts = keys
+      .map((k) => values[k])
+      .filter((v) => typeof v === "string" && v.trim())
+      .slice(0, 2) as string[];
+    return miss > 0 ? `brakuje ${miss}` : parts.join(" · ") || "wypełnione";
+  };
+
+  const toggle = (g: string) => setOpenGroups((s) => ({ ...s, [g]: !s[g] }));
+
+  // --------------------------------------------------------------------------
+  // Render
+  // --------------------------------------------------------------------------
+  const body = (() => {
+    if (loading && !prefill) {
+      return (
+        <div className="flex flex-1 items-center justify-center py-10 text-sm text-muted-foreground">
+          <Loader2 className="mr-2 h-4 w-4 animate-spin" /> Zbieram dane z oferty i szansy…
+        </div>
+      );
+    }
+    if (loadError || !prefill || !values) {
+      return (
+        <div className="m-4 flex items-start gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive" role="alert" data-testid="win-load-error">
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+          {loadError ?? "Brak danych do zlecenia."}
+        </div>
+      );
+    }
+    if (result) {
+      return (
+        <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 py-10 text-center" data-testid="win-done">
+          <CheckCircle2 className="h-10 w-10 text-emerald-600" />
+          {result.orderId == null ? (
+            <>
+              <p className="text-lg font-semibold">Wygrana! Nowe warunki zapisane na obiekcie.</p>
+              {result.changes && result.changes.labels.length > 0 && (
+                <ul className="space-y-0.5 text-left text-sm text-muted-foreground" data-testid="win-done-changes">
+                  {result.changes.labels.map((l) => (
+                    <li key={l}>• {l}</li>
+                  ))}
+                </ul>
+              )}
+              <p className="text-sm text-muted-foreground">Zlecenie nie powstaje — odnowienie zmienia tylko warunki (wpis w historii obiektu).</p>
+            </>
+          ) : (
+            <p className="text-lg font-semibold">Wygrana! Zlecenie {result.orderNumber} utworzone.</p>
+          )}
+          <p className="text-sm text-muted-foreground">
+            {[
+              result.createdContractor ? "założono klienta w kartotece" : null,
+              result.orderId == null ? null : result.createdObject ? "założono obiekt" : "obiekt z kartoteki",
+              result.acceptedOfferId ? "oferta zaakceptowana" : null,
+              result.closedOfferIds.length ? `pozostałe oferty zamknięte (${result.closedOfferIds.length})` : null,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+          </p>
+        </div>
+      );
+    }
+    if (prefill.leadOrderId != null) {
+      return (
+        <div className="m-4 space-y-2 rounded-md border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-900 dark:border-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-200" data-testid="win-has-order">
+          <p className="font-medium">
+            Szansa ma już zlecenie {prefill.leadOrderNumber ?? `#${prefill.leadOrderId}`} — drugiego nie zakładamy.
+          </p>
+          {canView("orders") && (
+            <Link to={`/orders/${prefill.leadOrderId}`} className="font-semibold underline underline-offset-2">
+              Otwórz zlecenie →
+            </Link>
+          )}
+        </div>
+      );
+    }
+
+    const selectable = prefill.offers.filter((o) => o.selectable);
+    return (
+      <div ref={bodyRef} className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4 sm:px-6" data-testid="win-body">
+        {writeBlockMessage && (
+          <div
+            className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
+            role="status"
+            data-testid="win-write-block"
+          >
+            <Lock className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
+            <span>
+              <span className="block font-medium">{writeBlockMessage}</span>
+              <span className="block text-xs opacity-90">
+                {officeOnly
+                  ? "Możesz przejrzeć warunki niżej. Szansa zostaje na obecnym etapie — nowe warunki zapisze w kartotece biuro."
+                  : "Możesz przejrzeć warunki niżej. Szansa zostaje na obecnym etapie — poproś opiekuna obiektu albo biuro o zapis nowych warunków."}
+              </span>
+            </span>
+          </div>
+        )}
+        {prefill.resume && (
+          <p className="rounded-md border border-amber-300 bg-amber-50 p-2.5 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200">
+            Szansa jest już wygrana, ale zlecenie nie powstało. Sprawdź dane i dokończ — obiekt nie zostanie założony drugi raz.
+          </p>
+        )}
+
+        {/* --- 1. Która oferta --- */}
+        <fieldset className="space-y-2" data-testid="win-offers">
+          <legend className="mb-1 text-sm font-semibold">Która oferta została przyjęta?</legend>
+          {prefill.offers.map((o) => {
+            const meta = OFFER_STATUS_META[o.status];
+            const checked = !noOffer && offerId === o.id;
+            return (
+              <label
+                key={o.id}
+                className={cn(
+                  "flex min-h-[44px] cursor-pointer items-start gap-3 rounded-md border p-2.5 text-sm transition-colors",
+                  checked && "border-primary bg-primary/5",
+                  !o.selectable && "cursor-not-allowed opacity-60"
+                )}
+                data-testid={`win-offer-${o.id}`}
+              >
+                <input
+                  type="radio"
+                  name="win-offer"
+                  className="mt-1 h-4 w-4 accent-primary"
+                  checked={checked}
+                  disabled={!o.selectable || loading}
+                  onChange={() => pickOffer(o.id)}
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-medium">{o.number}</span>
+                    {meta && <span className={pillClass(meta.tone, { compact: true })}>{meta.label}</span>}
+                    <span className="text-xs text-muted-foreground">{formatDate(o.date)}</span>
+                  </span>
+                  <span className="block text-xs text-muted-foreground">
+                    {[
+                      `${formatCurrency(o.monthlyNet + o.leaseMonthlyNet)}/mies.`,
+                      LEASE_LABEL[o.leaseMode],
+                      o.oneTimeNet > 0 ? `jednorazowo ${formatCurrency(o.oneTimeNet)}` : null,
+                      o.contractMonths ? `umowa ${o.contractMonths} mies.` : null,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </span>
+                  {!o.selectable && o.reason && <span className="block text-xs text-destructive">{o.reason}</span>}
+                </span>
+              </label>
+            );
+          })}
+          <label
+            className={cn(
+              "flex min-h-[44px] cursor-pointer items-center gap-3 rounded-md border p-2.5 text-sm",
+              noOffer && "border-primary bg-primary/5"
+            )}
+            data-testid="win-no-offer"
+          >
+            <input
+              type="radio"
+              name="win-offer"
+              className="h-4 w-4 accent-primary"
+              checked={noOffer}
+              onChange={() => pickOffer(null)}
+            />
+            <span>
+              Bez oferty
+              <span className="block text-xs text-muted-foreground">
+                {selectable.length === 0 ? "Szansa nie ma oferty do wyboru — kwotę wpiszesz niżej." : "Kwotę abonamentu wpiszesz niżej."}
+              </span>
+            </span>
+          </label>
+          {loading && (
+            <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              <Loader2 className="h-3 w-3 animate-spin" /> Przeliczam z wybranej oferty…
+            </p>
+          )}
+        </fieldset>
+
+        {externalItems.length > 0 && (
+          <div className="space-y-1 rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm" role="alert" data-testid="win-external-missing">
+            <p className="font-medium text-destructive">Najpierw uzupełnij na karcie szansy (panel „Co dalej”):</p>
+            <ul className="space-y-0.5 text-destructive">
+              {externalItems.map((i) => (
+                <li key={`${i.key}-${i.contactId ?? ""}`}>• {i.label}</li>
+              ))}
+            </ul>
+          </div>
+        )}
+
+        {/* --- 2. Kluczowe pola --- */}
+        <div className="grid gap-3 sm:grid-cols-2">
+          <WinField
+            {...fp("serviceStartDate")}
+            label={isRenewal ? "Od kiedy nowe warunki" : withChanges ? "Start usług (od kiedy zmiana)" : undefined}
+            hint={earliestDate ? `Najwcześniej ${formatDate(earliestDate)} — starszą zmianę wprowadza biuro.` : undefined}
+          >
+            <Input
+              id="win-serviceStartDate"
+              type="date"
+              min={earliestDate ?? undefined}
+              className={cn(FIELD_H, isMissing("serviceStartDate") && "border-destructive ring-1 ring-destructive/40")}
+              value={values.serviceStartDate}
+              onChange={(e) => set("serviceStartDate", e.target.value)}
+              data-testid="win-start"
+            />
+          </WinField>
+          {keyValue(
+            "contractLengthMonths",
+            values.contractLengthMonths ? `${values.contractLengthMonths} mies.` : "—",
+            num("contractLengthMonths")
+          )}
+          {/* Istniejący obiekt z edytowalną tabelką: kwoty i kamery jako STAN DOCELOWY w tabelce niżej. */}
+          {!changesViaTable &&
+            keyValue(
+              "monthlyAmount",
+              values.monthlyAmount != null ? `${formatCurrency(values.monthlyAmount)}/mies.` : "—",
+              num("monthlyAmount", { decimal: true, label: withChanges ? "Abonament po zmianie — łącznie (zł/mies.)" : undefined })
+            )}
+          {hasCameras &&
+            !changesViaTable &&
+            keyValue(
+              "cameraCount",
+              values.cameraCount != null ? `${values.cameraCount} kamer` : "—",
+              num("cameraCount", { label: withChanges ? "Liczba kamer po zmianie — łącznie" : undefined })
+            )}
+          {/* [zm. R3] W2-4: osobne linie abonamentu — część łącznej kwoty. */}
+          {!changesViaTable &&
+            hasService("gi") &&
+            termNum("monthlyGi", values.monthlyGi != null ? `${formatCurrency(values.monthlyGi)}/mies.` : "—", {
+              decimal: true,
+              hint: "Część abonamentu na osobnej linii GI (liczona niezależnie).",
+            })}
+          {!changesViaTable &&
+            hasService("ofi") &&
+            termNum("monthlyOfi", values.monthlyOfi != null ? `${formatCurrency(values.monthlyOfi)}/mies.` : "—", {
+              decimal: true,
+              hint: "Część abonamentu na linii OFI.",
+            })}
+        </div>
+
+        {withChanges && prefill.changes && changesAfter && (
+          <section className="space-y-2 rounded-md border p-3">
+            <p className="flex items-center gap-1.5 text-sm font-semibold">
+              <Building2 className="h-4 w-4 text-muted-foreground" />
+              Na obiekcie: było → będzie
+            </p>
+            <p className="text-xs text-muted-foreground">
+              {canEditChanges
+                ? "Wpisz stan po zmianie (łącznie) — przyrost policzymy sami."
+                : "Stan po zmianie wynika z oferty i pól wyżej (abonament, kamery). Ręczne poprawki tej kolumny wprowadza biuro."}
+              {isRenewal ? " Zmiana zapisze się od razu na obiekcie." : " Do kartoteki trafi ze zlecenia przyciskiem „Wprowadź do kartoteki”."}
+            </p>
+            {/* [zm. R5, D4-8] Łączna kwota z oferty obejmuje linie GI/OFI, których oferta nie wymienia osobno. */}
+            {(() => {
+              const a = canEditChanges ? changesAfter : readOnlyAfter ?? changesAfter;
+              const parts: string[] = [];
+              if (values.monthlyGi == null && (a.monthlyGi ?? 0) > 0) parts.push(`GI ${formatCurrency(a.monthlyGi ?? 0)}`);
+              if (values.monthlyOfi == null && (a.monthlyOfi ?? 0) > 0) parts.push(`OFI ${formatCurrency(a.monthlyOfi ?? 0)}`);
+              if (!parts.length || values.monthlyAmount == null) return null;
+              return (
+                <p className="text-xs text-muted-foreground" data-testid="win-lines-note">
+                  Łączny abonament {formatCurrency(values.monthlyAmount)} obejmuje {parts.join(" i ")} → ZDW {formatCurrency(a.monthlyZdw ?? 0)}.
+                  {" "}Inny podział: popraw kolumnę „po zmianie” albo dodaj w ofercie sekcję GI/OFI.
+                </p>
+              );
+            })()}
+            <ServiceChangesTable
+              before={prefill.changes.before}
+              after={canEditChanges ? changesAfter : readOnlyAfter ?? changesAfter}
+              effectiveDate={values.serviceStartDate || prefill.changes.effectiveDate}
+              contractMonths={values.contractLengthMonths}
+              onChange={canEditChanges ? changeTable : undefined}
+              emptyError={noChanges}
+              testId="win-changes"
+            />
+          </section>
+        )}
+
+        {!isRenewal && (
+        <div className="space-y-2 rounded-md border p-3" data-testid="win-contact">
+          <p className="flex items-center gap-1.5 text-sm font-semibold">
+            <User className="h-4 w-4 text-muted-foreground" /> Kontakt na obiekcie
+          </p>
+          <div className="grid gap-3 sm:grid-cols-2">
+            {text("contactPerson", { label: "Imię i nazwisko", autoComplete: "name" })}
+            {text("contactPhone", { label: "Telefon", type: "tel", inputMode: "tel", autoComplete: "tel" })}
+          </div>
+          {values.requesterName && values.contactPerson !== values.requesterName && (
+            <button
+              type="button"
+              className="min-h-[44px] text-left text-xs text-primary underline-offset-2 hover:underline sm:min-h-0"
+              onClick={() => {
+                set("contactPerson", values.requesterName);
+                set("contactPhone", values.requesterPhone);
+                set("contactEmail", values.requesterEmail);
+              }}
+            >
+              Ta sama osoba co zlecający ({values.requesterName})
+            </button>
+          )}
+        </div>
+        )}
+
+        {/* --- 3. Reszta: zwinięta, z podsumowaniem (odnowienie: tylko gdy czegoś brakuje) --- */}
+        {(!isRenewal || [...missing].some((k) => k !== "serviceStartDate" && k !== "contractLengthMonths")) && (
+        <div className="space-y-3 rounded-md border p-3">
+          <Section
+            id="win-g-payer"
+            icon={Users}
+            title="Płatnik i faktura"
+            summary={groupSummary(["payerName", "payerNip", "payerInvoiceEmail", "invoiceIssuer"])}
+            open={!!openGroups.payer}
+            onToggle={() => toggle("payer")}
+          >
+            <div className="grid gap-3 sm:grid-cols-2">
+              {text("payerName", { readOnly: contractorExisting, hint: contractorExisting ? "z kartoteki — zmienia się w kartotece klienta" : undefined })}
+              {text("payerNip", { inputMode: "numeric", readOnly: contractorExisting })}
+              {text("payerInvoiceEmail", { type: "email", inputMode: "email", autoComplete: "email" })}
+              <WinField {...fp("invoiceIssuer")}>
+                <select
+                  id="win-invoiceIssuer"
+                  className={cn(
+                    "flex w-full rounded-md border border-input bg-background px-2 text-sm",
+                    FIELD_H,
+                    isMissing("invoiceIssuer") && "border-destructive"
+                  )}
+                  value={values.invoiceIssuer}
+                  onChange={(e) => set("invoiceIssuer", e.target.value)}
+                >
+                  <option value="">— wybierz —</option>
+                  {INVOICE_ISSUERS.map((i) => (
+                    <option key={i} value={i}>
+                      {i}
+                    </option>
+                  ))}
+                </select>
+              </WinField>
+              {!contractorExisting && (
+                <>
+                  <p className="text-xs text-muted-foreground sm:col-span-2">
+                    Klient trafi do kartoteki przy zapisie (opiekun: handlowiec szansy).
+                  </p>
+                  {text("contractorAddress", { autoComplete: "street-address" })}
+                  {text("contractorPostalCode", { inputMode: "numeric", autoComplete: "postal-code", placeholder: "00-000" })}
+                  {text("contractorCity", { autoComplete: "address-level2" })}
+                  {text("contractorPhone", { type: "tel", inputMode: "tel", autoComplete: "tel" })}
+                  {text("contractorEmail", { type: "email", inputMode: "email" })}
+                </>
+              )}
+            </div>
+          </Section>
+
+          <Section
+            id="win-g-object"
+            icon={Building2}
+            title={objectExisting ? "Obiekt z kartoteki" : "Nowy obiekt"}
+            summary={groupSummary(["objectName", "objectAddress", "objectCity", "objectKind"])}
+            open={!!openGroups.object}
+            onToggle={() => toggle("object")}
+          >
+            <div className="grid gap-3 sm:grid-cols-2">
+              {objectExisting && (
+                <p className="flex items-start gap-1.5 text-xs text-muted-foreground sm:col-span-2">
+                  <MapPin className="mt-0.5 h-3 w-3 shrink-0" />
+                  Zlecenie pójdzie na istniejący obiekt — nazwa i adres są z kartoteki, nowy obiekt nie powstanie.
+                </p>
+              )}
+              {text("objectName", { readOnly: objectExisting })}
+              <WinField {...fp("objectKind")}>
+                <select
+                  id="win-objectKind"
+                  disabled={objectExisting}
+                  className={cn(
+                    "flex w-full rounded-md border border-input bg-background px-2 text-sm disabled:bg-muted/50",
+                    FIELD_H,
+                    isMissing("objectKind") && "border-destructive"
+                  )}
+                  value={values.objectKind}
+                  onChange={(e) => set("objectKind", e.target.value)}
+                >
+                  <option value="">— nieokreślony —</option>
+                  {OBJECT_KINDS.map((k) => (
+                    <option key={k} value={k}>
+                      {k}
+                    </option>
+                  ))}
+                </select>
+              </WinField>
+              {text("objectAddress", { readOnly: objectExisting, autoComplete: "street-address" })}
+              {text("objectCity", { readOnly: objectExisting })}
+              {text("objectLocationUrl", { readOnly: objectExisting, inputMode: "url" })}
+              <WinField {...fp("installationStartDate")}>
+                <Input
+                  id="win-installationStartDate"
+                  type="date"
+                  className={cn(FIELD_H, isMissing("installationStartDate") && "border-destructive")}
+                  value={values.installationStartDate}
+                  onChange={(e) => set("installationStartDate", e.target.value)}
+                />
+              </WinField>
+              {!objectExisting && (
+                <WinField {...fp("objectInstallationType")}>
+                  <div className="flex gap-2">
+                    {(["new", "takeover"] as const).map((t) => (
+                      <button
+                        key={t}
+                        type="button"
+                        onClick={() => set("objectInstallationType", t)}
+                        aria-pressed={values.objectInstallationType === t}
+                        className={cn(
+                          "flex-1 rounded-md border px-2 text-sm",
+                          FIELD_H,
+                          values.objectInstallationType === t && "border-primary bg-primary/10 font-medium text-primary"
+                        )}
+                      >
+                        {t === "new" ? "Nowa instalacja" : "Przejęcie"}
+                      </button>
+                    ))}
+                  </div>
+                </WinField>
+              )}
+              <div className="flex flex-wrap gap-x-4 gap-y-2 sm:col-span-2">
+                {(["isCameraInstallation", "interventionGroup", "videoReception"] as const).map((k) => (
+                  <label key={k} className="flex min-h-[44px] items-center gap-2 text-sm sm:min-h-0">
+                    <Checkbox checked={!!values[k]} onCheckedChange={(v) => set(k, v === true)} />
+                    {FIELD_LABEL[k]}
+                  </label>
+                ))}
+              </div>
+              {/* Usługi, które wejdą do kartoteki obiektu (okresy) — z szansy i kategorii
+                  sekcji oferty, wg rejestru usług. OFI i grupa interwencyjna osobno. */}
+              {values.objectServices.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1 sm:col-span-2" data-testid="win-object-services">
+                  <span className="mr-1 text-xs text-muted-foreground">{FIELD_LABEL.objectServices}:</span>
+                  {values.objectServices.map((s, i) => {
+                    const def = SERVICE_BY_KEY[s.service];
+                    const Icon = def?.icon;
+                    return (
+                      <span key={`${s.service}-${i}`} className={pillClass(def?.tone ?? "muted", { compact: true })}>
+                        {Icon && <Icon className="h-2.5 w-2.5" aria-hidden />}
+                        {serviceLabel(s.service)}
+                        {s.service === "kamery" && s.cameraCount != null ? ` ${s.cameraCount}` : ""}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </Section>
+
+          <Section
+            id="win-g-requester"
+            icon={User}
+            title="Osoba zlecająca"
+            summary={groupSummary(["requesterName", "requesterPhone", "requesterEmail"])}
+            open={!!openGroups.requester}
+            onToggle={() => toggle("requester")}
+          >
+            <div className="grid gap-3 sm:grid-cols-2">
+              {text("requesterName", { label: "Imię i nazwisko", autoComplete: "name" })}
+              {text("requesterPhone", { label: "Telefon", type: "tel", inputMode: "tel", autoComplete: "tel" })}
+              {text("requesterEmail", { label: "E-mail", type: "email", inputMode: "email", autoComplete: "email" })}
+            </div>
+          </Section>
+
+          <Section
+            id="win-g-extra"
+            icon={FileText}
+            title="Dzierżawa i uwagi"
+            summary={
+              values.rentalAmount
+                ? `dzierżawa ${formatCurrency(values.rentalAmount)}/mies.${values.rentalLengthMonths ? ` · ${values.rentalLengthMonths} mies.` : ""}`
+                : groupSummary(["notes"]) || "brak"
+            }
+            open={!!openGroups.extra}
+            onToggle={() => toggle("extra")}
+          >
+            <div className="grid gap-3 sm:grid-cols-2">
+              {termNum("rentalAmount", values.rentalAmount != null ? `${formatCurrency(values.rentalAmount)}/mies.` : "—", { decimal: true })}
+              {termNum("rentalLengthMonths", values.rentalLengthMonths ? `${values.rentalLengthMonths} mies.` : "—")}
+              {text("contactEmail", { type: "email", inputMode: "email" })}
+              <div className="sm:col-span-2">
+                <WinField {...fp("notes")}>
+                  <Textarea id="win-notes" rows={3} value={values.notes} onChange={(e) => set("notes", e.target.value)} />
+                </WinField>
+              </div>
+            </div>
+          </Section>
+        </div>
+        )}
+
+        {selectedOffer && prefill.offers.filter((o) => o.selectable && o.id !== selectedOffer.id && (o.status === "draft" || o.status === "sent")).length > 0 && (
+          <p className="text-xs text-muted-foreground">
+            Pozostałe otwarte oferty tej szansy zostaną zamknięte jako odrzucone (z wpisem „zamknięta po wygranej”).
+          </p>
+        )}
+      </div>
+    );
+  })();
+
+  const canSubmit =
+    !!prefill && !!values && !result && prefill.leadOrderId == null && !loadError && !writeBlockMessage;
+
+  return (
+    <Dialog open={open} onOpenChange={(o) => !o && !busy && onClose()}>
+      <DialogContent
+        className={cn(
+          // Telefon: pełny ekran (arkusz), desktop: duży dialog. Wnętrze się
+          // przewija, a stopka z akcją stoi przyklejona na dole.
+          "flex h-[100dvh] max-h-[100dvh] w-full max-w-none flex-col gap-0 rounded-none p-0",
+          "sm:h-auto sm:max-h-[92vh] sm:max-w-2xl sm:rounded-lg"
+        )}
+        data-testid="win-sheet"
+      >
+        <DialogHeader className="border-b px-4 py-3 pr-12 text-left sm:px-6">
+          <DialogTitle className="flex items-center gap-2">
+            <Trophy className="h-4 w-4 text-emerald-600" aria-hidden />
+            {title}
+          </DialogTitle>
+          <DialogDescription className="truncate">
+            {/* Tytuł szansy równy nazwie klienta — raz, nie „X · X” (QA D6). */}
+            {prefill
+              ? [prefill.leadTitle, prefill.contractor.name || "klient"]
+                  .filter((v, i, a) => i === 0 || v.trim().toLocaleLowerCase("pl") !== a[0].trim().toLocaleLowerCase("pl"))
+                  .join(" · ")
+              : "Dane zlecenia z oferty i szansy"}
+          </DialogDescription>
+        </DialogHeader>
+
+        {body}
+
+        <div className="border-t bg-background px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-6">
+          {error && (
+            <p className="mb-2 flex items-start gap-1.5 text-sm text-destructive" role="alert" data-testid="win-error">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              {error}
+            </p>
+          )}
+          {result ? (
+            <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+              {canView("orders") && result.orderId != null && (
+                <Button asChild variant="outline" className="h-11 sm:h-9">
+                  <Link to={`/orders/${result.orderId}`}>
+                    <ClipboardList className="mr-1.5 h-4 w-4" /> Otwórz zlecenie
+                  </Link>
+                </Button>
+              )}
+              <Button className="h-11 sm:h-9" onClick={onClose} data-testid="win-close">
+                Wróć do szansy
+              </Button>
+            </div>
+          ) : (
+            <div className="flex flex-col-reverse gap-2 sm:flex-row sm:items-center sm:justify-end">
+              <Button variant="outline" className="h-11 sm:h-9" onClick={onClose} disabled={busy}>
+                Anuluj
+              </Button>
+              {writeBlockMessage && !result && (
+                <p className="text-xs text-muted-foreground sm:mr-auto" data-testid="win-write-block-footer">
+                  {officeOnly ? "Zapis nowych warunków: biuro." : "Zapis nowych warunków: opiekun klienta lub biuro."}
+                </p>
+              )}
+              {canSubmit && (
+                <Button className="h-11 sm:h-9" onClick={() => void submit()} disabled={busy || loading} data-testid="win-submit">
+                  {busy ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <Trophy className="mr-1.5 h-4 w-4" />}
+                  {isRenewal ? "Wygrana — zapisz nowe warunki" : prefill?.resume ? "Dokończ zlecenie" : "Wygrana — utwórz zlecenie"}
+                  {missing.size > 0 && attempted && <span className="ml-1.5 opacity-80">({missing.size})</span>}
+                </Button>
+              )}
+            </div>
+          )}
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export default LeadWinSheet;

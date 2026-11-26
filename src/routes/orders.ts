@@ -23,6 +23,19 @@ import { sendMail } from "../services/mail-sender.js";
 import { logActivity } from "../lib/activity-log.js";
 import { getUser } from "../middleware/auth.js";
 import { readObjectServices } from "../lib/object-services.js";
+import { canSeeLead } from "../lib/sales-scope.js";
+import { canEdit, isAdmin } from "../lib/auth/permissions.js";
+import {
+  applyServiceChangesToObject,
+  objectServiceState,
+  parseServiceChanges,
+  rebaseServiceChanges,
+  sameServiceState,
+  serviceStateDiffLabels,
+} from "../lib/lead-readiness.js";
+import { createHash } from "node:crypto";
+import { amountError, firstError, termDateError } from "../lib/term-limits.js";
+import type { ServiceChanges } from "../lib/lead-readiness.js";
 
 const app = new Hono();
 
@@ -296,6 +309,20 @@ app.get("/object-services/:objectId", (c) => {
 });
 
 // Get order by ID
+/** „26.11.2026, 12:09” (czas polski) ze znacznika ISO; niepoprawny → bez zmian. */
+function formatStampPl(v: string): string {
+  const d = new Date(v);
+  if (Number.isNaN(d.getTime())) return v;
+  return d.toLocaleString("pl-PL", {
+    timeZone: "Europe/Warsaw",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
+
 app.get("/:id", async (c) => {
   const id = parseInt(c.req.param("id"));
 
@@ -323,8 +350,40 @@ app.get("/:id", async (c) => {
   }
 
   const row = order[0];
+  const appliedBy =
+    row.order.appliedBy != null
+      ? db
+          .select({ label: sql<string | null>`coalesce(nullif(${schema.users.displayName}, ''), ${schema.users.email})` })
+          .from(schema.users)
+          .where(eq(schema.users.id, row.order.appliedBy))
+          .get()
+      : undefined;
+  const serviceChanges = parseServiceChanges(row.order.serviceChanges);
+  /*
+   * QA D10 (B5): linie abonamentu zlecenia (ZDW / OFI / GI). Zlecenie trzyma jedną łączną
+   * kwotę; rozbicie jest w „po zmianie” (zlecenie „zmiana”) albo na obiekcie założonym
+   * z tego zlecenia (`nowy_obiekt` — stan kartoteki, `source: "object"`). Bez migracji.
+   */
+  let abonamentLines: { source: "changes" | "object"; monthlyZdw: number | null; monthlyOfi: number | null; monthlyGi: number | null } | null = null;
+  if (serviceChanges && !serviceChanges.empty) {
+    const a = serviceChanges.after;
+    abonamentLines = { source: "changes", monthlyZdw: a.monthlyZdw ?? null, monthlyOfi: a.monthlyOfi ?? null, monthlyGi: a.monthlyGi ?? null };
+  } else if (row.order.kind === "nowy_obiekt" && row.order.objectId != null) {
+    const o = db
+      .select({ zdw: schema.objects.monthlyZdw, ofi: schema.objects.monthlyOfi, gi: schema.objects.monthlyGi })
+      .from(schema.objects)
+      .where(eq(schema.objects.id, row.order.objectId))
+      .get();
+    if (o) abonamentLines = { source: "object", monthlyZdw: o.zdw ?? null, monthlyOfi: o.ofi ?? null, monthlyGi: o.gi ?? null };
+  }
   const data = {
     ...row.order,
+    // „Było → będzie” (Faza 2): sparsowany JSON + kto wprowadził do kartoteki.
+    serviceChanges,
+    abonamentLines,
+    monthlyGi: abonamentLines?.monthlyGi ?? null,
+    monthlyOfi: abonamentLines?.monthlyOfi ?? null,
+    appliedByLabel: appliedBy?.label ?? null,
     salespersonName:
       row.salespersonLastName || row.salespersonFirstName
         ? `${row.salespersonFirstName ?? ""} ${row.salespersonLastName ?? ""}`.trim()
@@ -336,6 +395,196 @@ app.get("/:id", async (c) => {
     success: true,
     data,
   });
+});
+
+/**
+ * „Wprowadź do kartoteki” (Faza 2, R2): stosuje zapisaną na zleceniu różnicę „było →
+ * będzie” do obiektu — nowe usługi i przyrost kamer jako OSOBNE okresy od daty zmiany
+ * (stary okres zostaje: suma okresów = łączna liczba, bez podwajania — ANALIZA-D2 pkt 5),
+ * kwoty i koniec umowy = stan „po”, sync flag, historia obiektu. Jawne kliknięcie
+ * (decyzja właściciela), jednorazowe (409 przy ponownym), dla `orders` edit (bramka
+ * zakładki) ORAZ admina albo `objects` edit.
+ */
+/**
+ * „Wprowadź do kartoteki” (W2-1, R3). Różnica liczona względem AKTUALNEGO stanu obiektu
+ * AKTUALNIE przypisanego do zlecenia; celem jest stan docelowy z migawki wygranej
+ * (`rebaseServiceChanges`: przyrost kamer od stanu bieżącego, nowe usługi tylko gdy ich
+ * nie ma, kwoty tylko w liniach, które zlecenie zmienia). Gdy obiekt różni się od migawki
+ * „było” (inne zlecenie wprowadzone wcześniej, ręczna zmiana biura, inny obiekt po
+ * `PUT /orders`) — 409 `SNAPSHOT_STALE` z aktualnym stanem, nową różnicą i `stateToken`;
+ * ponowne wywołanie `{ confirmCurrent: true, stateToken }` zapisuje tę różnicę (token
+ * pilnuje, by nie potwierdzić w ciemno stanu, który znów się zmienił).
+ */
+function stateToken(orderId: number, objectId: number, state: unknown, changes: ServiceChanges): string {
+  // D3-8 (R4): token wiąże ZLECENIE i potwierdzaną różnicę, nie tylko stan obiektu — token z 409
+  // zlecenia X nie potwierdzi różnicy zlecenia Y na tym samym obiekcie i stanie.
+  return createHash("sha1")
+    .update(JSON.stringify([orderId, objectId, state, changes.after, changes.ops, changes.effectiveDate]))
+    .digest("hex")
+    .slice(0, 16);
+}
+
+const fmtZl = (n: number | null) => (n == null ? "—" : `${n.toLocaleString("pl-PL")} zł`);
+
+/**
+ * D3-9 (R4): obniżki i skrócenia w różnicy „było → będzie” — niższa linia abonamentu albo
+ * dzierżawy, usunięta usługa, wcześniejszy koniec umowy, mniej kamer. „Wprowadź do kartoteki”
+ * z obniżką wymaga jawnego `confirmReductions: true` (to jedyna kontrola wygranej spoza
+ * portfela, K2-1 — biuro musi świadomie zobaczyć „ZDW 900 → 50”).
+ */
+function reductionLabels(ch: ServiceChanges): string[] {
+  const out: string[] = [];
+  const b = ch.before;
+  const a = ch.after;
+  const lines = [
+    ["monthlyZdw", "Abonament ZDW"],
+    ["monthlyOfi", "Abonament OFI"],
+    ["monthlyGi", "Abonament GI"],
+    ["monthlyRental", "Dzierżawa"],
+  ] as const;
+  for (const [k, label] of lines) {
+    const x = b[k] ?? 0;
+    const y = a[k] ?? 0;
+    if (Math.round(y * 100) < Math.round(x * 100)) out.push(`${label}: ${fmtZl(b[k])} → ${fmtZl(a[k])}`);
+  }
+  if (b.cameraCount != null && a.cameraCount != null && a.cameraCount < b.cameraCount) {
+    out.push(`Kamery: ${b.cameraCount} → ${a.cameraCount}`);
+  }
+  const removed = b.services.filter((s) => !a.services.includes(s));
+  if (removed.length) out.push(`Usługi usunięte: ${removed.join(", ")}`);
+  if (b.expectedEndDate && a.expectedEndDate && a.expectedEndDate < b.expectedEndDate) {
+    out.push(`Koniec umowy wcześniej: ${b.expectedEndDate} → ${a.expectedEndDate}`);
+  }
+  return out;
+}
+
+app.post("/:id{[0-9]+}/apply-to-object", async (c) => {
+  const user = getUser(c);
+  if (!user || !(isAdmin(user) || canEdit(user, "objects"))) {
+    return c.json<ApiResponse<null>>(
+      { success: false, error: "Do kartoteki obiektów wprowadza osoba z prawem edycji obiektów" },
+      403
+    );
+  }
+  const id = Number(c.req.param("id"));
+  let body: Record<string, unknown> = {};
+  try {
+    const raw = await c.req.json();
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) body = raw as Record<string, unknown>;
+  } catch {
+    body = {};
+  }
+  const confirm = body.confirmCurrent === true;
+  const confirmReductions = body.confirmReductions === true;
+  const token = typeof body.stateToken === "string" ? body.stateToken : null;
+  const order = db.select().from(schema.orders).where(eq(schema.orders.id, id)).get();
+  if (!order) return c.json<ApiResponse<null>>({ success: false, error: "Nie znaleziono zlecenia" }, 404);
+  if (order.appliedAt) {
+    // QA D9 (B5): data po polsku w komunikacie, surowy ISO osobno (`appliedAt`) dla frontu.
+    return c.json({ success: false, error: `Zmiany z tego zlecenia wprowadzono już ${formatStampPl(order.appliedAt)}`, appliedAt: order.appliedAt }, 409);
+  }
+  const snap = parseServiceChanges(order.serviceChanges);
+  if (!snap || order.objectId == null || snap.empty) {
+    return c.json<ApiResponse<null>>({ success: false, error: "Zlecenie nie ma zmian do wprowadzenia do kartoteki" }, 409);
+  }
+  const objectId = order.objectId;
+  try {
+    const result = db.transaction((tx) => {
+      // Stan obiektu czytany W TRANSAKCJI — dwa kliknięcia / dwa zlecenia nie przeplotą się.
+      const fresh = tx.select().from(schema.orders).where(eq(schema.orders.id, id)).get();
+      if (!fresh || fresh.appliedAt) throw Object.assign(new Error("Zmiany z tego zlecenia wprowadzono już"), { status: 409 });
+      const obj = tx.select().from(schema.objects).where(eq(schema.objects.id, objectId)).get();
+      if (!obj) throw Object.assign(new Error("Obiekt zlecenia nie istnieje"), { status: 409 });
+      const current = objectServiceState(obj);
+      const reasons: string[] = [];
+      if (snap.objectId != null && snap.objectId !== objectId) {
+        reasons.push(`Zlecenie wskazuje teraz inny obiekt niż przy wygranej („${obj.name}”)`);
+      } else if (!sameServiceState(current, snap.before)) {
+        reasons.push(...serviceStateDiffLabels(snap.before, current));
+      }
+      const changes = rebaseServiceChanges(snap, current, objectId, { sameObject: snap.objectId == null || snap.objectId === objectId });
+      const tok = stateToken(id, objectId, current, changes);
+      if (reasons.length && !(confirm && token === tok)) {
+        return { stale: true as const, current, changes, tok, reasons };
+      }
+      if (changes.empty) {
+        if (!confirm) return { stale: true as const, current, changes, tok, reasons: ["Kartoteka ma już stan docelowy ze zlecenia"] };
+      }
+      // W3-3 (R4): zakresy jak przy wygranej (zlecenia sprzed limitów też nie wpiszą 2126 ani miliardów).
+      const rangeErr = firstError(
+        amountError(changes.after.monthlyZdw, "Abonament ZDW"),
+        amountError(changes.after.monthlyOfi, "Abonament OFI"),
+        amountError(changes.after.monthlyGi, "Abonament GI"),
+        amountError(changes.after.monthlyRental, "Dzierżawa"),
+        termDateError(changes.after.expectedEndDate, "Koniec umowy", "end"),
+        termDateError(changes.effectiveDate, "Data zmiany", "start")
+      );
+      if (rangeErr) throw Object.assign(new Error(`${rangeErr} — popraw zlecenie przed wprowadzeniem`), { status: 400 });
+      const reductions = changes.empty ? [] : reductionLabels(changes);
+      if (reductions.length && !confirmReductions) {
+        return { reductions, changes, tok, current } as const;
+      }
+      const periodIds = changes.empty
+        ? []
+        : applyServiceChangesToObject(tx, objectId, changes, {
+            user,
+            note: `Zlecenie ${order.orderNumber}`,
+            description: `Zmiana ze zlecenia ${order.orderNumber} od ${changes.effectiveDate}`,
+          });
+      const appliedAt = new Date().toISOString();
+      // D-7 (R3): `updated_at` — formularz zlecenia otwarty wcześniej dostanie 409 przy zapisie.
+      tx.update(schema.orders).set({ appliedAt, appliedBy: user.id, updatedAt: appliedAt }).where(eq(schema.orders.id, id)).run();
+      logActivity(tx, {
+        entityType: "order",
+        entityId: id,
+        objectId,
+        user,
+        action: "updated",
+        summary: changes.empty
+          ? "Oznaczono jako wprowadzone do kartoteki (kartoteka miała już stan docelowy)"
+          : `Wprowadzono do kartoteki: ${changes.labels.join("; ")}${reasons.length ? " (po potwierdzeniu aktualnego stanu)" : ""}`,
+      });
+      return { stale: false as const, appliedAt, periodIds, changes };
+    });
+    if ("reductions" in result && result.reductions) {
+      return c.json(
+        {
+          success: false,
+          error: `Zlecenie obniża warunki na obiekcie — potwierdź: ${result.reductions.join("; ")}`,
+          code: "REDUCTIONS_NEED_CONFIRM",
+          objectId,
+          reductions: result.reductions,
+          current: result.current,
+          changes: result.changes,
+          stateToken: result.tok,
+        },
+        409
+      );
+    }
+    if (result.stale) {
+      return c.json(
+        {
+          success: false,
+          error: `Kartoteka obiektu zmieniła się od wygranej — sprawdź nową różnicę i potwierdź: ${result.reasons.join("; ")}`,
+          code: "SNAPSHOT_STALE",
+          objectId,
+          current: result.current,
+          changes: result.changes,
+          stateToken: result.tok,
+          reasons: result.reasons,
+        },
+        409
+      );
+    }
+    return c.json({
+      success: true,
+      data: { orderId: id, objectId, appliedAt: result.appliedAt, periodIds: result.periodIds, changes: result.changes },
+    });
+  } catch (e) {
+    const st = (e as { status?: unknown }).status;
+    if (st === 400 || st === 409) return c.json<ApiResponse<null>>({ success: false, error: (e as Error).message }, st);
+    throw e;
+  }
 });
 
 /**
@@ -545,9 +794,21 @@ app.post("/", async (c) => {
     throw err;
   }
 
+  /*
+   * CUDZA SZANSA = 404 (Faza 0, pkt 8; ADWERSARZ-1 §4a). Bez tej bramki konto z kluczem
+   * `orders` znające samo id szansy kolegi podpinało pod nią swoje zlecenie — szansa
+   * dostawała `order_id`, a przez `COALESCE` także obiekt innego klienta, i jej
+   * „Utwórz zlecenie” było już na zawsze 409. Kod jak przy nieistniejącym wierszu,
+   * żeby po odpowiedzi nie dało się zgadywać, które id należą do kolegów.
+   */
+  const user = getUser(c);
+  if (body.leadId !== undefined && !canSeeLead(user, body.leadId)) {
+    return c.json<ApiResponse<null>>({ success: false, error: "Szansa nie istnieje" }, 404);
+  }
+
   try {
     // Autor trafia do wpisu w dzienniku szansy („Utworzono zlecenie … z szansy”).
-    const result = await createOrderFromInput(body, { user: getUser(c) });
+    const result = await createOrderFromInput(body, { user });
 
     if (!result.ok) {
       return c.json<ApiResponse<null>>(

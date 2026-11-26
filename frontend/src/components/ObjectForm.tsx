@@ -90,6 +90,7 @@ import {
   departmentLabels,
   formatCurrency,
 } from "@/lib/utils";
+import { CMA_SERVICE_KEYS, OBJECT_KINDS, SERVICE_BY_KEY } from "@/lib/serviceRegistry";
 
 /**
  * Ton paska i kafelka nagłówka. Bierzemy gotowy zestaw z kalendarza
@@ -167,7 +168,15 @@ const orNull = (v: string | null | undefined): string | null => {
  */
 type ObjectFormState = Omit<
   ObjectInput,
-  "hasCameras" | "hasSswin" | "hasVideoreception" | "hasOfi" | "cameraCount" | "monthlyValue"
+  | "hasCameras"
+  | "hasSswin"
+  | "hasVideoreception"
+  | "hasVideoverification"
+  | "hasKd"
+  | "hasOfi"
+  | "hasGi"
+  | "cameraCount"
+  | "monthlyValue"
 > & {
   services: ObjectServiceInput[];
 };
@@ -197,6 +206,7 @@ function initialState(
     services: servicesOfObject(object),
     expectedEndDate: object?.expectedEndDate ?? "",
     installationType: object?.installationType || "new",
+    objectKind: object?.objectKind ?? null,
     status: object?.status || "pending",
     department: object?.department || "sales",
     // `?? null`, nie `|| undefined`: pusty abonament musi POJECHAĆ do backendu
@@ -206,6 +216,7 @@ function initialState(
     // polem wyliczanym po stronie backendu i formularz go nie wysyła.
     monthlyZdw: object?.monthlyZdw ?? null,
     monthlyOfi: object?.monthlyOfi ?? null,
+    monthlyGi: object?.monthlyGi ?? null,
     monthlyRental: object?.monthlyRental ?? null,
     monthlyCost: object?.monthlyCost ?? null,
     setupCost: object?.setupCost ?? null,
@@ -328,8 +339,7 @@ export function ObjectForm({
     [formData.services]
   );
   /** Czy zaznaczono cokolwiek, co obsługuje centrum monitorowania (linia ZDW). */
-  const zdwSelected =
-    activeFlags.hasCameras || activeFlags.hasSswin || activeFlags.hasVideoreception;
+  const zdwSelected = CMA_SERVICE_KEYS.some((k) => activeFlags[SERVICE_BY_KEY[k].flag]);
 
   const contractorName = useMemo(
     () => contractors.find((c) => c.id === formData.contractorId)?.name ?? null,
@@ -356,9 +366,15 @@ export function ObjectForm({
     // płaci wszystkie pozycje, więc marża liczona z jednej byłaby zaniżona.
     const filled = (v: number | null | undefined) => v !== null && v !== undefined;
     const hasAny =
-      filled(formData.monthlyZdw) || filled(formData.monthlyOfi) || filled(formData.monthlyRental);
+      filled(formData.monthlyZdw) ||
+      filled(formData.monthlyOfi) ||
+      filled(formData.monthlyGi) ||
+      filled(formData.monthlyRental);
     const value =
-      (formData.monthlyZdw ?? 0) + (formData.monthlyOfi ?? 0) + (formData.monthlyRental ?? 0);
+      (formData.monthlyZdw ?? 0) +
+      (formData.monthlyOfi ?? 0) +
+      (formData.monthlyGi ?? 0) +
+      (formData.monthlyRental ?? 0);
     const cost = formData.monthlyCost;
     if (cost === null || cost === undefined) return "Marża: — (uzupełnij koszt)";
     if (!hasAny) return "Marża: — (uzupełnij wartość miesięczną)";
@@ -692,6 +708,33 @@ export function ObjectForm({
                   </div>
                 </div>
 
+                {/* Rodzaj obiektu (Faza 2) — ten sam słownik co szansa i zlecenie. */}
+                <div className="space-y-1.5">
+                  <Label htmlFor="objectKind">Rodzaj obiektu</Label>
+                  <Select
+                    value={formData.objectKind || "none"}
+                    onValueChange={(value) =>
+                      setFormData((p) => ({ ...p, objectKind: value === "none" ? null : value }))
+                    }
+                  >
+                    <SelectTrigger id="objectKind" data-testid="object-kind">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">Nieokreślony</SelectItem>
+                      {OBJECT_KINDS.map((k) => (
+                        <SelectItem key={k} value={k}>
+                          {k}
+                        </SelectItem>
+                      ))}
+                      {/* Wartość spoza słownika (stare dane / import) — pokazujemy, nie gubimy. */}
+                      {formData.objectKind && !(OBJECT_KINDS as readonly string[]).includes(formData.objectKind) && (
+                        <SelectItem value={formData.objectKind}>{formData.objectKind}</SelectItem>
+                      )}
+                    </SelectContent>
+                  </Select>
+                </div>
+
                 {/* Typ instalacji, status i dział w jednym rzędzie — po wyjęciu
                     „typu ochrony” zostałby sam z pustą połową wiersza. */}
                 <div className="grid gap-3 sm:grid-cols-3">
@@ -952,7 +995,7 @@ export function ObjectForm({
                   disabled={loading}
                 />
                 {hint(
-                  "Od usług zależy sposób liczenia kosztu osobowego: OFI liczy się z godzin pracowników tego obiektu, a kamery, SSWiN i wideorecepcja — udziałem w koszcie centrum monitorowania. Okres zakończony przestaje się liczyć, ale zostaje w historii."
+                  "Od usług zależy sposób liczenia kosztu osobowego: OFI liczy się z godzin pracowników tego obiektu, kamery, SSWiN, wideorecepcja, wideoweryfikacja i kontrola dostępu — udziałem w koszcie centrum monitorowania, a grupa interwencyjna (podwykonawca) nie ma kosztu osobowego. Okres zakończony przestaje się liczyć, ale zostaje w historii."
                 )}
                 <div className="space-y-1.5">
                   <Label htmlFor="expectedEndDate">Przewidywane zakończenie obiektu</Label>
@@ -1005,7 +1048,7 @@ export function ObjectForm({
                         coś się nie zgadza — liczone z OKRESÓW aktywnych. */}
                     {!zdwSelected && formData.monthlyZdw !== null && formData.monthlyZdw !== undefined ? (
                       <p className="text-xs text-amber-600 dark:text-amber-500">
-                        Obiekt nie ma dziś aktywnego okresu dozoru (kamery / SSWiN / wideorecepcja).
+                        Obiekt nie ma dziś aktywnego okresu usługi centrum monitorowania (kamery / SSWiN / wideorecepcja / wideoweryfikacja / KD).
                       </p>
                     ) : null}
                   </div>
@@ -1025,6 +1068,26 @@ export function ObjectForm({
                     {!activeFlags.hasOfi && formData.monthlyOfi !== null && formData.monthlyOfi !== undefined ? (
                       <p className="text-xs text-amber-600 dark:text-amber-500">
                         Obiekt nie ma dziś aktywnego okresu ochrony fizycznej.
+                      </p>
+                    ) : null}
+                  </div>
+                  <div className="space-y-1.5">
+                    {/* Trzecia linia abonamentu (Faza 2) — grupa interwencyjna, liczona
+                        niezależnie od ZDW i OFI. */}
+                    <Label htmlFor="monthlyGi">Abonament GI (zł netto/mies.)</Label>
+                    <Input
+                      id="monthlyGi"
+                      name="monthlyGi"
+                      data-testid="object-monthly-gi"
+                      type="number"
+                      step="0.01"
+                      className="tabular-nums"
+                      value={formData.monthlyGi ?? ""}
+                      onChange={handleChange}
+                    />
+                    {!activeFlags.hasGi && formData.monthlyGi !== null && formData.monthlyGi !== undefined ? (
+                      <p className="text-xs text-amber-600 dark:text-amber-500">
+                        Obiekt nie ma dziś aktywnego okresu grupy interwencyjnej.
                       </p>
                     ) : null}
                   </div>

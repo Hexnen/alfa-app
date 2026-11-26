@@ -9,6 +9,7 @@ import {
   type AnySQLiteColumn,
 } from "drizzle-orm/sqlite-core";
 import { sql } from "drizzle-orm";
+import { SERVICE_KEYS, LEAD_KINDS } from "../lib/service-registry.js";
 
 /**
  * KWOTY: NETTO CZY BRUTTO
@@ -100,6 +101,17 @@ export const objects = sqliteTable("objects", {
   hasVideoreception: integer("has_videoreception", { mode: "boolean" })
     .default(false)
     .notNull(),
+  /*
+   * Faza 2 pipeline'u (migracja 0123): trzy nowe usługi z rejestru
+   * (src/lib/service-registry.ts) — cache okresów jak pozostałe `has_*`.
+   */
+  hasVideoverification: integer("has_videoverification", { mode: "boolean" })
+    .default(false)
+    .notNull(),
+  hasKd: integer("has_kd", { mode: "boolean" }).default(false).notNull(),
+  hasGi: integer("has_gi", { mode: "boolean" }).default(false).notNull(),
+  /** Rodzaj obiektu — ten sam słownik, co szansa i zlecenie (`OBJECT_KINDS`). NULL = nieustalony. */
+  objectKind: text("object_kind"),
   installationType: text("installation_type", {
     enum: ["new", "takeover"],
   }).notNull(),
@@ -135,6 +147,12 @@ export const objects = sqliteTable("objects", {
    * NULL = nieuzupełniony (patrz `monthly_zdw`).
    */
   monthlyOfi: real("monthly_ofi"),
+  /**
+   * Abonament za GRUPĘ INTERWENCYJNĄ w zł NETTO/mies. — osobna linia (decyzja
+   * właściciela 2026-11-26: GI liczona niezależnie, nie wliczana w ZDW ani OFI).
+   * NULL = nieuzupełniony (patrz `monthly_zdw`). Migracja 0123.
+   */
+  monthlyGi: real("monthly_gi"),
   /**
    * Dzierżawa sprzętu w zł NETTO/mies. — trzecia część tego, co klient płaci co
    * miesiąc, przepisywana ze zlecenia (`orders.rental_amount`).
@@ -318,8 +336,9 @@ export const objectServices = sqliteTable(
     objectId: integer("object_id")
       .notNull()
       .references(() => objects.id, { onDelete: "cascade" }),
+    /** Klucz z rejestru usług (src/lib/service-registry.ts) — bez CHECK w SQLite. */
     service: text("service", {
-      enum: ["kamery", "sswin", "wideorecepcja", "ofi"],
+      enum: SERVICE_KEYS,
     }).notNull(),
     /** YYYY-MM-DD — wymagana. Usługa bez daty startu nie jest okresem. */
     startDate: text("start_date").notNull(),
@@ -506,6 +525,15 @@ export const orders = sqliteTable("orders", {
 
   // Uwagi
   notes: text("notes"),
+
+  // Pipeline leadów Faza 2 (migracja 0124): zmiana na ISTNIEJĄCYM obiekcie.
+  /** `nowy_obiekt` | `zmiana` — wyliczany przy wygranej; NULL = zlecenie biura/starsze. */
+  kind: text("kind", { enum: ["nowy_obiekt", "zmiana"] }),
+  /** JSON „było → będzie” (`ServiceChanges`, src/lib/lead-readiness.ts). */
+  serviceChanges: text("service_changes"),
+  /** „Wprowadź do kartoteki” — kiedy i kto (NULL = jeszcze nie wprowadzono). */
+  appliedAt: text("applied_at"),
+  appliedBy: integer("applied_by").references(() => users.id, { onDelete: "set null" }),
   
   // Timestampy
   createdAt: text("created_at")
@@ -1427,6 +1455,14 @@ export const monitoringProjects = sqliteTable(
      * własna praca projektanta i ma przeżyć skasowanie obiektu (migracja 0100).
      */
     objectId: integer("object_id").references(() => objects.id, { onDelete: "set null" }),
+    /**
+     * Szansa sprzedaży, dla której powstał projekt (Faza 3, migracja 0125). Jedna szansa
+     * może mieć kilka projektów (warianty). Konto bez `technical/projekty` widzi projekt
+     * WYŁĄCZNIE przez widoczną szansę (src/lib/monitoring-scope.ts).
+     */
+    leadId: integer("lead_id").references((): AnySQLiteColumn => leads.id, { onDelete: "set null" }),
+    /** Kto założył projekt (NULL = projekty sprzed migracji 0125). */
+    createdBy: integer("created_by").references((): AnySQLiteColumn => users.id, { onDelete: "set null" }),
     notes: text("notes").default("").notNull(), // kontekst obiektu / research
     data: text("data").default("").notNull(), // JSON stanu designera ("" = nowy projekt)
     offer: text("offer").default("").notNull(), // JSON pól oferty ("" = jeszcze nie wypełniana)
@@ -1440,6 +1476,7 @@ export const monitoringProjects = sqliteTable(
   (t) => ({
     /** Jedyne zapytanie wstecz: projekty obiektu na jego karcie. */
     objectIdx: index("monitoring_projects_object_idx").on(t.objectId),
+    leadIdx: index("monitoring_projects_lead_idx").on(t.leadId),
   })
 );
 
@@ -2470,6 +2507,10 @@ export const offers = sqliteTable(
 
     /** Szansa sprzedaży, z której powstała oferta (NULL = oferta bez lejka). */
     leadId: integer("lead_id").references(() => leads.id, { onDelete: "set null" }),
+    /** Projekt CCTV, z którego powstała oferta (Faza 3, migracja 0125). */
+    monitoringProjectId: integer("monitoring_project_id").references((): AnySQLiteColumn => monitoringProjects.id, {
+      onDelete: "set null",
+    }),
 
     // --- Ślady po akceptacji ---
     orderId: integer("order_id").references(() => orders.id, {
@@ -2505,6 +2546,7 @@ export const offers = sqliteTable(
     statusIdx: index("offers_status_idx").on(t.status),
     parentIdIdx: index("offers_parent_id_idx").on(t.parentId),
     leadIdIdx: index("offers_lead_id_idx").on(t.leadId),
+    monitoringProjectIdx: index("offers_monitoring_project_idx").on(t.monitoringProjectId),
     // Unikalny, ale kolumna jest nullowalna — w SQLite wiele NULL-i nie koliduje,
     // więc oferty nieudostępnione nie blokują się nawzajem.
     shareTokenIdx: uniqueIndex("offers_share_token_uidx").on(t.shareToken),
@@ -2514,12 +2556,19 @@ export const offers = sqliteTable(
 export type Offer = typeof offers.$inferSelect;
 export type NewOffer = typeof offers.$inferInsert;
 
-/** Kategoria sekcji — pokrywa się z usługami obiektu (src/lib/object-services.ts). */
+/**
+ * Kategoria sekcji. Usługowe kategorie mapują się na usługi obiektu przez
+ * `OFFER_CATEGORY_TO_SERVICE` (src/lib/service-registry.ts); `abonament` i `inne`
+ * nie są usługą. `wideorecepcja`, `ofi`, `gi` dodane w Fazie 2 pipeline'u.
+ */
 export const OFFER_SECTION_CATEGORIES = [
   "cctv",
   "sswin",
   "kd",
   "wideoweryfikacja",
+  "wideorecepcja",
+  "ofi",
+  "gi",
   "abonament",
   "inne",
 ] as const;
@@ -2856,8 +2905,12 @@ export const LEAD_OPEN_STAGES = LEAD_STAGES.slice(0, 5) as readonly LeadStage[];
 export const LEAD_SOURCES = ["polecenie", "www", "formularz", "telefon", "targi", "inne"] as const;
 export type LeadSource = (typeof LEAD_SOURCES)[number];
 
-/** Usługi rozważane w szansie; mapują się 1:1 na usługi obiektu (`ochrona` → OFI). */
-export const LEAD_SERVICES = ["kamery", "sswin", "wideorecepcja", "ofi", "ochrona"] as const;
+/**
+ * Usługi rozważane w szansie = klucze rejestru usług, 1:1 z usługami obiektu.
+ * Dawna „ochrona” (Faza 2: rozdzielona na `ofi` i `gi`) jest tylko aliasem
+ * wejścia → `ofi`; migracja 0123 przepisała istniejące szanse.
+ */
+export const LEAD_SERVICES = SERVICE_KEYS;
 export type LeadService = (typeof LEAD_SERVICES)[number];
 
 export const LEAD_LOST_REASONS = ["cena", "konkurencja", "brak_decyzji", "brak_potrzeby", "brak_kontaktu", "inne"] as const;
@@ -2884,6 +2937,28 @@ export const leads = sqliteTable(
     prospectEmail: text("prospect_email"),
     /** Rodzaj obiektu — te same wartości, co OBJECT_KINDS w formularzu zlecenia. */
     objectKind: text("object_kind"),
+    /*
+     * FAZA 2 (migracja 0123) — dane, które szansa zbiera do zlecenia, żeby arkusz
+     * wygranej nie pytał o nie drugi raz (docs/PIPELINE-FAZA-2-KONTRAKT.md).
+     */
+    /** Rodzaj szansy: nowy obiekt / rozbudowa istniejącego / odnowienie warunków. */
+    kind: text("kind", { enum: LEAD_KINDS }).default("nowy_obiekt").notNull(),
+    /** Nazwa przyszłego obiektu (tytuł szansy to etykieta handlowca). JSON: `plannedObjectName` (`objectName` to nazwa podpiętego obiektu z kartoteki). */
+    plannedObjectName: text("object_name"),
+    /** Nowa instalacja / przejęcie — słownik `objects.installation_type`. NULL = nieustalone. */
+    installationType: text("installation_type", { enum: ["new", "takeover"] }),
+    invoiceEmail: text("invoice_email"),
+    /** Osoba kontaktowa NA OBIEKCIE (kontakt szansy albo jej kontrahenta). */
+    siteContactId: integer("site_contact_id").references((): AnySQLiteColumn => contacts.id, {
+      onDelete: "set null",
+    }),
+    serviceStartDate: text("service_start_date"), // YYYY-MM-DD
+    contractMonths: integer("contract_months"),
+    cameraCount: integer("camera_count"),
+    /** Adres siedziby prospekta (wykaz VAT) — do nowego kontrahenta przy wygranej. */
+    prospectAddress: text("prospect_address"),
+    prospectPostalCode: text("prospect_postal_code"),
+    prospectCity: text("prospect_city"),
     address: text("address"),
     city: text("city"),
     mapsUrl: text("maps_url"),
@@ -2907,6 +2982,8 @@ export const leads = sqliteTable(
     lostAt: text("lost_at"),
     lostReason: text("lost_reason", { enum: LEAD_LOST_REASONS }),
     lostNote: text("lost_note"),
+    /** JSON zmiany warunków zapisanej przy wygranej ODNOWIENIA (bez zlecenia; migracja 0124). */
+    wonChanges: text("won_changes"),
     /**
      * DENORMALIZACJA: moment ostatniego ruchu na szansie (mutacja kalendarza z `lead_id`,
      * notatka, zmiana etapu, edycja). Ustawiana wyłącznie przez `touchLead`
@@ -4429,3 +4506,39 @@ export const calendarEventShares = sqliteTable(
 
 export type CalendarEventShare = typeof calendarEventShares.$inferSelect;
 export type NewCalendarEventShare = typeof calendarEventShares.$inferInsert;
+
+// ---------------------------------------------------------------------------
+// Prośba handlowca o projekt CCTV (Pipeline leadów Faza 3, migracja 0125)
+// ---------------------------------------------------------------------------
+// Handlowiec z karty szansy prosi dział techniczny o projekt: powstaje wydarzenie
+// w kalendarzu TECHNICZNYM (`event_id`), a stan prośby widzi szansa. Technik
+// zakłada/podpina projekt (`project_id`) — prośba przechodzi na `done`.
+export const LEAD_PROJECT_REQUEST_STATUSES = ["pending", "done", "cancelled"] as const;
+export type LeadProjectRequestStatus = (typeof LEAD_PROJECT_REQUEST_STATUSES)[number];
+
+export const leadProjectRequests = sqliteTable(
+  "lead_project_requests",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    leadId: integer("lead_id")
+      .notNull()
+      .references((): AnySQLiteColumn => leads.id, { onDelete: "cascade" }),
+    eventId: integer("event_id").references((): AnySQLiteColumn => calendarEvents.id, { onDelete: "set null" }),
+    note: text("note"),
+    dueDate: text("due_date"), // YYYY-MM-DD
+    status: text("status", { enum: LEAD_PROJECT_REQUEST_STATUSES }).default("pending").notNull(),
+    projectId: integer("project_id").references((): AnySQLiteColumn => monitoringProjects.id, { onDelete: "set null" }),
+    requestedBy: integer("requested_by").references((): AnySQLiteColumn => users.id, { onDelete: "set null" }),
+    doneBy: integer("done_by").references((): AnySQLiteColumn => users.id, { onDelete: "set null" }),
+    createdAt: text("created_at")
+      .default(sql`(datetime('now'))`)
+      .notNull(),
+    doneAt: text("done_at"),
+  },
+  (t) => ({
+    leadIdx: index("lead_project_requests_lead_idx").on(t.leadId),
+    eventIdx: index("lead_project_requests_event_idx").on(t.eventId),
+  })
+);
+
+export type LeadProjectRequest = typeof leadProjectRequests.$inferSelect;

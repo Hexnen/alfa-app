@@ -862,6 +862,27 @@
       "when": 1789300029000,
       "tag": "0122_technician_areas",
       "breakpoints": true
+    },
+    {
+      "idx": 123,
+      "version": "6",
+      "when": 1789300030000,
+      "tag": "0123_pipeline_faza2_services",
+      "breakpoints": true
+    },
+    {
+      "idx": 124,
+      "version": "6",
+      "when": 1789300031000,
+      "tag": "0124_pipeline_faza2_readiness",
+      "breakpoints": true
+    },
+    {
+      "idx": 125,
+      "version": "6",
+      "when": 1789300032000,
+      "tag": "0125_pipeline_faza3_projects",
+      "breakpoints": true
     }
   ]
 }

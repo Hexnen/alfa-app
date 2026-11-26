@@ -46,7 +46,7 @@
 import { and, eq, sql, type SQL } from "drizzle-orm";
 import { db, schema } from "../db/index.js";
 import type { User } from "../db/schema.js";
-import { canView, isAdmin } from "./auth/permissions.js";
+import { canEdit, canView, isAdmin } from "./auth/permissions.js";
 import { ApiError } from "./calendar-labels.js";
 import type { DbOrTx } from "./activity-log.js";
 
@@ -281,4 +281,74 @@ export function filterVisibleEventIds(
       .map((r) => r.id)
   );
   return ids.filter((id) => visible.has(id));
+}
+
+// ---------------------------------------------------------------------------
+// ZAPIS KARTOTEKI z modułu handlowego (R3, przegląd 2. rundy K2-1 / D-2)
+// ---------------------------------------------------------------------------
+//
+// „Widzę” (zasięg wyżej) ≠ „mogę zmienić”. Klienta spoza portfela handlowiec może
+// wskazać po NIP-ie i założyć mu szansę (decyzja właściciela: klient „niczyj” jest
+// dla każdego), ale ZAPIS danych istniejącego obiektu/kontrahenta z kartoteki
+// (odnowienie = nowe warunki umowy, uzupełnianie pól obiektu, osoby z kartoteki)
+// wolno tylko opiekunowi albo biuru. Klient bez opiekuna NIE wystarcza.
+
+/** Id handlowca przypiętego do konta (null = brak). */
+function mySalespersonId(user: Pick<User, "id">, dbx: DbOrTx): number | null {
+  return (
+    dbx.select({ id: schema.salespeople.id }).from(schema.salespeople).where(eq(schema.salespeople.userId, user.id)).get()?.id ?? null
+  );
+}
+
+/** Biuro/kierownik: admin, `handlowy/wszystkie` albo prawo edycji kartoteki obiektów. */
+export function isObjectRecordWriter(user: Pick<User, "role" | "permissions"> | null | undefined): boolean {
+  if (!user) return false;
+  return isAdmin(user) || canView(user, SALES_ALL_KEY) || canEdit(user, "objects");
+}
+
+/**
+ * Czy konto jest OPIEKUNEM obiektu w ścisłym sensie: prowadzi obiekt
+ * (`objects.salesperson_id` = jego handlowiec) albo obiekt nie ma własnego handlowca,
+ * a konto jest opiekunem jego kontrahenta. Podpięcie obiektu pod własną szansę
+ * NIE czyni go „moim” do zapisu (to tylko zasięg odczytu).
+ */
+export function ownsObjectRecord(user: Pick<User, "id"> | null | undefined, objectId: number, dbx: DbOrTx = db): boolean {
+  if (!user) return false;
+  const sid = mySalespersonId(user, dbx);
+  if (sid == null) return false;
+  const row = dbx
+    .select({ sp: schema.objects.salespersonId, csp: schema.contractors.salespersonId })
+    .from(schema.objects)
+    .leftJoin(schema.contractors, eq(schema.contractors.id, schema.objects.contractorId))
+    .where(eq(schema.objects.id, objectId))
+    .get();
+  if (!row) return false;
+  return row.sp != null ? row.sp === sid : row.csp === sid;
+}
+
+/** Czy konto może zmienić dane ISTNIEJĄCEGO obiektu z kartoteki z poziomu szansy. */
+export function canWriteObjectRecord(
+  user: (Pick<User, "id" | "role" | "permissions">) | null | undefined,
+  objectId: number,
+  dbx: DbOrTx = db
+): boolean {
+  return isObjectRecordWriter(user) || ownsObjectRecord(user, objectId, dbx);
+}
+
+/**
+ * Czy konto może dopisać coś do kartoteki ISTNIEJĄCEGO kontrahenta (osoby kontaktowe):
+ * admin, `handlowy/wszystkie`, edycja kontrahentów albo obiektów, albo opiekun
+ * (`contractors.salesperson_id` = jego handlowiec).
+ */
+export function canWriteContractorRecord(
+  user: (Pick<User, "id" | "role" | "permissions">) | null | undefined,
+  contractorId: number,
+  dbx: DbOrTx = db
+): boolean {
+  if (!user) return false;
+  if (isObjectRecordWriter(user) || canEdit(user, "contractors")) return true;
+  const sid = mySalespersonId(user, dbx);
+  if (sid == null) return false;
+  const row = dbx.select({ sp: schema.contractors.salespersonId }).from(schema.contractors).where(eq(schema.contractors.id, contractorId)).get();
+  return row?.sp === sid;
 }

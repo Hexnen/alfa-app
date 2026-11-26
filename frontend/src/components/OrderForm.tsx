@@ -535,6 +535,9 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
         objectHasSswin: !!serviceFlags.hasSswin,
         objectHasVideoreception: !!serviceFlags.hasVideoreception,
         objectHasOfi: !!serviceFlags.hasOfi,
+        objectHasVideoverification: !!serviceFlags.hasVideoverification,
+        objectHasKd: !!serviceFlags.hasKd,
+        objectHasGi: !!serviceFlags.hasGi,
       });
       onClose();
     } catch (err: any) {

@@ -7,6 +7,7 @@
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
+import { useConfirm } from "@/components/kadry/useConfirm";
 import {
   AlertTriangle,
   AlignLeft,
@@ -71,6 +72,7 @@ import {
   OFFER_KIND_LABEL,
   OFFER_QUICK_CATEGORIES,
   OFFER_STATUS_META,
+  defaultMonthly,
   fmtPct,
   fmtPln,
   fmtPlnOrDash,
@@ -98,6 +100,20 @@ interface OfferEditorProps {
   onChange: (next: OfferDetail) => void;
   onBack: () => void;
   onReloadPackages: () => Promise<void>;
+  /** Napis przycisku powrotu (z karty szansy: „Szansa: …”). */
+  backLabel?: string;
+  /**
+   * NOWA OFERTA BEZ PUSTEGO SZKICU (Faza 1): edytor dostaje dokument z `id = 0`
+   * i woła to dopiero przy pierwszym zapisie (nagłówek, pakiet, opis). Zwraca id
+   * założonej oferty; dalsza operacja idzie już na nią.
+   */
+  ensureOfferId?: () => Promise<number>;
+  /** Zapis do biblioteki (pakiety) — tylko z kluczem `technical/oferty`. Domyślnie tak. */
+  libraryEditable?: boolean;
+  /** Oferta otwarta z karty szansy: bez pola „Szansa” (oferta zostaje przy szansie). */
+  leadLocked?: boolean;
+  /** „Wygrana — utwórz zlecenie” dla oferty z szansą (zastępuje „Akceptuj”). */
+  onWin?: (offerId: number, leadId: number) => void;
 }
 
 const selectClass =
@@ -125,8 +141,15 @@ export function OfferEditor({
   onChange,
   onBack,
   onReloadPackages,
+  backLabel = "Lista ofert",
+  ensureOfferId,
+  libraryEditable = true,
+  leadLocked = false,
+  onWin,
 }: OfferEditorProps) {
   const { offer, sections, items, totals } = detail;
+  // Własne okno potwierdzenia zamiast natywnego `window.confirm` (QA D5).
+  const confirm = useConfirm();
   /** Bloki opisów doklejone do dokumentu — kopie treści, nie odwołania do wzorców. */
   const textBlocks = detail.texts ?? [];
   // Oferta zamknięta jest tylko do odczytu, nawet gdy użytkownik ma prawo edycji —
@@ -135,7 +158,18 @@ export function OfferEditor({
   const canEdit = editable && !frozen;
   // Lejek handlowy stoi za własnym kluczem — bez niego pole „Szansa” znika,
   // zamiast strzelać do /leads na 403.
-  const canSeeLeads = usePerms().canView("handlowy/leady");
+  const perms = usePerms();
+  const salesLocked = leadLocked && offer.leadId != null;
+  const canSeeLeads = perms.canView("handlowy/leady");
+  // Linki do zlecenia i magazynu tylko przy prawie wglądu — bez niego AccessGuard
+  // cicho przerzucał na „/” (przegląd Faz 0–1, W4). Handlowiec widzi sam fakt.
+  const canSeeOrders = perms.canView("orders");
+  const canSeeWarehouse = perms.canView("technical/magazyn");
+  /** Dokument jeszcze niezapisany (nowa oferta z szansy) — powstanie przy pierwszym zapisie. */
+  const unsaved = offer.id <= 0;
+  /** Id do operacji zapisu: przy niezapisanej ofercie najpierw ją zakładamy. */
+  const oid = async (): Promise<number> =>
+    offer.id > 0 ? offer.id : ensureOfferId ? await ensureOfferId() : offer.id;
   const showCosts = totals.margin !== undefined || items.some((i) => i.unitCost !== undefined);
 
   /**
@@ -293,7 +327,7 @@ export function OfferEditor({
         for (const [k, v] of Object.entries(patch)) {
           payload[k] = k === "validUntil" ? (v as string) || null : v;
         }
-        const res = await offersApi.update(offer.id, payload);
+        const res = await offersApi.update(await oid(), payload);
         if (res.data) onChange(res.data);
       } catch (err) {
         setForm(formFrom(offer));
@@ -495,15 +529,17 @@ export function OfferEditor({
    */
   const docActions = (
     <div className="flex flex-wrap items-center gap-2">
-      <Button
-        variant="outline"
-        size="sm"
-        onClick={openShare}
-        {...tip("Podgląd, wydruk i link dla klienta — albo wersja wewnętrzna z kosztami")}
-      >
-        <Share2 className="mr-1 h-4 w-4" /> Udostępnij
-      </Button>
-      {canEdit && (
+      {!unsaved && (
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={openShare}
+          {...tip("Podgląd, wydruk i link dla klienta — albo wersja wewnętrzna z kosztami")}
+        >
+          <Share2 className="mr-1 h-4 w-4" /> Udostępnij
+        </Button>
+      )}
+      {canEdit && !unsaved && (
         <Button
           variant="outline"
           size="sm"
@@ -519,11 +555,16 @@ export function OfferEditor({
           size="sm"
           disabled={busy || items.length === 0}
           onClick={() =>
-            run(async () => {
-              if (!window.confirm("Oznaczyć ofertę jako wysłaną? Zostanie zamknięta do edycji."))
-                return;
-              const res = await offersApi.send(offer.id);
-              if (res.data) onChange(res.data);
+            confirm.ask({
+              title: "Oznaczyć ofertę jako wysłaną?",
+              description:
+                "Oferta zostanie zamknięta do edycji. Zmiany zrobisz potem przez „Nowa wersja”.",
+              confirmLabel: "Wyślij",
+              destructive: false,
+              onConfirm: async () => {
+                const res = await offersApi.send(offer.id);
+                if (res.data) onChange(res.data);
+              },
             })
           }
         >
@@ -555,18 +596,39 @@ export function OfferEditor({
             size="sm"
             disabled={busy}
             onClick={() =>
-              run(async () => {
-                if (!window.confirm("Oznaczyć ofertę jako odrzuconą przez klienta?")) return;
-                const res = await offersApi.reject(offer.id);
-                if (res.data) onChange(res.data);
+              confirm.ask({
+                title: "Oznaczyć ofertę jako odrzuconą przez klienta?",
+                confirmLabel: "Odrzucona",
+                onConfirm: async () => {
+                  const res = await offersApi.reject(offer.id);
+                  if (res.data) onChange(res.data);
+                },
               })
             }
           >
             <Ban className="mr-1 h-4 w-4" /> Odrzucona
           </Button>
+          {/* OFERTA Z SZANSĄ: akceptacja nie zakłada już zlecenia (Faza 1, §D —
+              backend 409). Jedne drzwi do wygranej to arkusz na karcie szansy,
+              więc zamiast „Akceptuj” prowadzimy prosto do niego z tą ofertą. */}
+          {offer.leadId && onWin ? (
+            <Button
+              size="sm"
+              disabled={busy}
+              data-testid="oferta-win"
+              onClick={() => onWin(offer.id, offer.leadId as number)}
+            >
+              <Check className="mr-1 h-4 w-4" /> Wygrana — utwórz zlecenie
+            </Button>
+          ) : (
+          /* Blokada akceptacji liczona przez backend (`acceptBlocker`) — przycisk
+              nieaktywny z powodem w dymku, a pełny komunikat w pasku pod nagłówkiem,
+              zamiast 400 po kliknięciu (Faza 0, pkt 3). */
           <Button
             size="sm"
-            disabled={busy}
+            disabled={busy || !!offer.acceptBlocker}
+            title={offer.acceptBlocker ?? undefined}
+            data-testid="oferta-accept"
             onClick={() =>
               run(async () => {
                 if (
@@ -581,6 +643,7 @@ export function OfferEditor({
           >
             <Check className="mr-1 h-4 w-4" /> Akceptuj
           </Button>
+          )}
         </>
       )}
     </div>
@@ -592,35 +655,50 @@ export function OfferEditor({
           niezależnie od tego, jak długa jest oferta. */}
       <div className="sticky top-0 z-20 -mx-3 flex flex-wrap items-center gap-2 border-b bg-background/95 px-3 py-2 backdrop-blur lg:-mx-4 lg:px-4">
         <Button variant="ghost" size="sm" onClick={onBack}>
-          <ArrowLeft className="mr-1 h-4 w-4" /> Lista ofert
+          <ArrowLeft className="mr-1 h-4 w-4" /> <span className="max-w-[14rem] truncate">{backLabel}</span>
         </Button>
-        <h2 className="text-xl font-semibold">{offer.number}</h2>
+        <h2 className="text-xl font-semibold">{unsaved ? "Nowa oferta" : offer.number}</h2>
         <span className={pillClass(statusMeta.tone)}>{statusMeta.label}</span>
         {offer.version > 1 && (
           <span className={pillClass("neutral")}>wersja {offer.version}</span>
         )}
-        {offer.leadId && (
+        {unsaved && (
+          <span className={pillClass("neutral")} data-testid="oferta-unsaved">
+            niezapisana — powstanie przy pierwszej zmianie
+          </span>
+        )}
+        {offer.leadId && !leadLocked && canSeeLeads && (
           <Link to={`/handlowy/leady/${offer.leadId}`} className={pillClass("indigo")}>
             szansa →
           </Link>
         )}
-        {offer.orderId && (
-          <a href={`/orders/${offer.orderId}`} className={pillClass("emerald")}>
-            zlecenie →
-          </a>
-        )}
-        {offer.warehouseDocId && (
-          <a href="/technical/magazyn" className={pillClass("sky")}>
-            szkic WZ →
-          </a>
-        )}
+        {offer.orderId &&
+          (canSeeOrders ? (
+            <Link to={`/orders/${offer.orderId}`} className={pillClass("emerald")} data-testid="oferta-order-link">
+              zlecenie →
+            </Link>
+          ) : (
+            <span className={pillClass("emerald")} data-testid="oferta-order-badge">
+              zlecenie utworzone
+            </span>
+          ))}
+        {offer.warehouseDocId &&
+          (canSeeWarehouse ? (
+            <Link to="/technical/magazyn" className={pillClass("sky")} data-testid="oferta-wz-link">
+              szkic WZ →
+            </Link>
+          ) : (
+            <span className={pillClass("sky")} data-testid="oferta-wz-badge">
+              szkic WZ gotowy
+            </span>
+          ))}
         <div className="ml-auto">{docActions}</div>
       </div>
 
       {/* PO AKCEPTACJI LEJEK ZOSTAJE OTWARTY. Backend świadomie nie przestawia
           etapu szansy — „wygrany” zamyka lejek i wpisuje datę, a to decyzja
           handlowca. Podpowiadamy ją tutaj, jeden klik od karty szansy. */}
-      {offer.status === "accepted" && offer.leadId && offer.leadStage !== "wygrany" && (
+      {offer.status === "accepted" && offer.leadId && offer.leadStage !== "wygrany" && canSeeLeads && (
         <div
           className="flex flex-wrap items-center gap-2 rounded-md border border-emerald-300 bg-emerald-50 p-3 text-sm text-emerald-900 dark:border-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-200"
           data-testid="oferta-lead-won-hint"
@@ -636,6 +714,24 @@ export function OfferEditor({
           >
             Oznacz szansę jako wygraną →
           </Link>
+        </div>
+      )}
+
+      {offer.status === "sent" && offer.acceptBlocker && !(offer.leadId && onWin) && (
+        <div
+          className="flex flex-wrap items-center gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
+          data-testid="oferta-accept-blocker"
+        >
+          <AlertTriangle className="h-4 w-4 shrink-0" />
+          <span>{offer.acceptBlocker}</span>
+          {offer.leadId && canSeeLeads && (
+            <Link
+              to={`/handlowy/leady/${offer.leadId}`}
+              className="font-semibold underline underline-offset-2"
+            >
+              Otwórz szansę →
+            </Link>
+          )}
         </div>
       )}
 
@@ -705,7 +801,7 @@ export function OfferEditor({
 
           {/* Szansa sprzedaży — pole widoczne tylko dla kogoś, kto lejek widzi;
               bez uprawnienia picker odpytywałby /leads na 403. */}
-          {canSeeLeads && (
+          {canSeeLeads && !leadLocked && (
             <Field label="Szansa" htmlFor="of-lead">
               <LeadPicker
                 inputId="of-lead"
@@ -779,13 +875,16 @@ export function OfferEditor({
               id="of-sales"
               className={selectClass}
               value={form.salespersonId ?? ""}
-              disabled={!canEdit}
+              // Oferta z szansy w module handlowym: handlowca wymusza serwer (handlowiec
+              // szansy) — lista wszystkich handlowców tylko myliła (QA D15).
+              disabled={!canEdit || salesLocked}
               onChange={(e) =>
                 save({ salespersonId: e.target.value ? Number(e.target.value) : null })
               }
+              {...(salesLocked ? tip("Handlowiec oferty = handlowiec szansy") : {})}
             >
               <option value="">— brak —</option>
-              {salespeople.map((s) => (
+              {(salesLocked ? salespeople.filter((x) => x.id === form.salespersonId) : salespeople).map((s) => (
                 <option key={s.id} value={s.id}>
                   {s.firstName} {s.lastName}
                 </option>
@@ -915,7 +1014,7 @@ export function OfferEditor({
                 const res = await offersApi.removeSection(offer.id, section.id);
                 if (res.data) onChange(res.data);
               }}
-              onSaveAsPackage={async () => {
+              onSaveAsPackage={!libraryEditable ? undefined : async () => {
                 const name = window.prompt("Nazwa pakietu:", section.title);
                 if (!name) return;
                 await offersApi.saveSectionAsPackage(offer.id, section.id, { name });
@@ -923,15 +1022,18 @@ export function OfferEditor({
                 window.alert(`Zapisano pakiet „${name}”.`);
               }}
               onAddItem={async (picked) => {
+                // Cykl: towar jest zawsze jednorazowy; usługa i pozycja wpisana ręcznie
+                // w sekcji abonamentowej (Abonament / OFI / GI) albo usługa z „abonament”
+                // w nazwie — miesięczna (QA W1). Zmienia się jednym kliknięciem w wierszu.
+                const monthly = picked.source !== "warehouse" && defaultMonthly(section.category, picked.name);
                 const res = await offersApi.addItem(offer.id, {
                   sectionId: section.id,
                   source: picked.source,
                   warehouseItemId: picked.warehouseItemId ?? null,
                   serviceId: picked.serviceId ?? null,
-                  // Rodzaj i cykl wynikają ze źródła: towar to sprzęt płatny
-                  // jednorazowo, usługa „abonament” to pozycja miesięczna.
-                  kind: picked.source === "warehouse" ? "material" : "labour",
-                  billing: "one_time",
+                  ...(picked.source === "manual" ? { name: picked.name, unit: picked.unit, unitPrice: 0 } : {}),
+                  kind: picked.source === "warehouse" ? "material" : monthly ? "subscription" : "labour",
+                  billing: monthly ? "monthly" : "one_time",
                   qty: 1,
                 });
                 if (res.data) onChange(res.data);
@@ -1133,7 +1235,7 @@ onChange={(e) => {
                   disabled={busy}
                   onClick={() =>
                     run(async () => {
-                      const res = await offersApi.addTextBlock(offer.id, {});
+                      const res = await offersApi.addTextBlock(await oid(), {});
                       if (res.data) onChange(res.data);
                     })
                   }
@@ -1332,17 +1434,24 @@ onChange={(e) => {
           open
           category={addCategory}
           packages={packages}
+          libraryEditable={libraryEditable}
           onClose={() => setAddCategory(null)}
           onAdd={async (packageId, params) => {
-            const res = await offersApi.addSection(offer.id, {
+            const res = await offersApi.addSection(await oid(), {
               packageId,
               params,
               category: addCategory,
+              // Pusta sekcja nosi nazwę kategorii, nie „Nowa sekcja” (QA D14).
+              ...(packageId == null && addCategory !== "inne"
+                ? { title: OFFER_CATEGORY_META[addCategory].label }
+                : {}),
             });
             if (res.data) onChange(res.data);
           }}
         />
       )}
+
+      {confirm.dialog}
 
       <AddTextDialog
         open={addTextOpen}
@@ -1352,7 +1461,7 @@ onChange={(e) => {
           // Po kolei, nie równolegle: bloki mają stanąć na ofercie w tej samej
           // kolejności, w której zostały zaznaczone.
           for (const textId of textIds) {
-            const res = await offersApi.addTextBlock(offer.id, { textId });
+            const res = await offersApi.addTextBlock(await oid(), { textId });
             if (res.data) onChange(res.data);
           }
         }}

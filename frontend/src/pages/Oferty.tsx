@@ -139,6 +139,11 @@ const excerpt = (body: string): string => {
 export function Oferty() {
   const { canEdit } = usePerms();
   const editable = canEdit("technical/oferty");
+  /**
+   * Wygrana oferty z szansą idzie przez arkusz na karcie szansy (Faza 1) — i
+   * zapisuje szansę, więc przy samym podglądzie przycisku nie pokazujemy (D3).
+   */
+  const canWinLeads = canEdit("handlowy/leady");
   /*
    * OFERTA MA WŁASNY ADRES (/technical/oferty/of202608014), a nie stan lokalny:
    * link do dokumentu daje się wysłać na maila, odświeżenie strony zostaje na
@@ -335,16 +340,11 @@ export function Oferty() {
           return;
         }
         if (Number.isInteger(leadId) && leadId > 0) {
-          // Nowa oferta Z SZANSY: klient, NIP, obiekt, adres i handlowca
-          // uzupełnia backend (POST /offers z `leadId`), żeby prefill działał
-          // tak samo z każdego miejsca, które ofertę zakłada.
-          const res = await offersApi.create({
-            date: new Date().toISOString().slice(0, 10),
-            leadId,
-          });
-          setSearchParams({}, { replace: true });
-          await loadOffers();
-          if (res.data) navigate(`/technical/oferty/${offerSlug(res.data.number)}`, { replace: true });
+          // Nowa oferta Z SZANSY powstaje teraz pod kartą szansy
+          // (`/handlowy/leady/:id/oferta/nowa`) i zakłada się dopiero przy
+          // pierwszym zapisie — stare linki `?leadId=` kierujemy tam, żeby
+          // samo kliknięcie nie zostawiało pustego szkicu.
+          navigate(`/handlowy/leady/${leadId}/oferta/nowa`, { replace: true });
         }
       } catch (err) {
         setSearchParams({}, { replace: true });
@@ -634,6 +634,11 @@ export function Oferty() {
           }}
           onBack={() => navigate("/technical/oferty")}
           onReloadPackages={loadPackages}
+          onWin={
+            canWinLeads
+              ? (offerId, leadId) => navigate(`/handlowy/leady/${leadId}?win=${offerId}`)
+              : undefined
+          }
         />
       </div>
     );

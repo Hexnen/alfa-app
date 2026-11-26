@@ -35,6 +35,16 @@ import { tabPermissionGuard } from "../src/middleware/auth.js";
 import { recomputeLastActivity } from "../src/lib/sales-leads.js";
 import type { PermissionMap } from "../src/lib/auth/permissions.js";
 import type { User } from "../src/db/schema.js";
+import { validateNIP } from "../src/utils/nip.js";
+
+/** Prawidłowy NIP prospekta (suma kontrolna) — szanse wymagają NIP-u od Fazy 1. */
+let nipSeq = 0;
+function testNip(): string {
+  for (;;) {
+    const base = String(987000000 + ((Date.now() % 100000) * 7 + nipSeq++) % 999999).padStart(9, "0").slice(0, 9);
+    for (let d = 0; d <= 9; d++) if (validateNIP(base + d)) return base + d;
+  }
+}
 
 let failures = 0;
 function ok(label: string, cond: boolean, extra?: unknown) {
@@ -132,6 +142,23 @@ function cleanup(): number {
   }
 
   if (leadIds.length) {
+    // Faza 2: §11 wygrywa szansę przez `POST /win` — sprzątamy ofertę, zlecenie i obiekt.
+    const won = db
+      .select({ objectId: schema.leads.objectId })
+      .from(schema.leads)
+      .where(inArray(schema.leads.id, leadIds))
+      .all()
+      .map((r) => r.objectId)
+      .filter((v): v is number => v != null);
+    db.update(schema.leads).set({ orderId: null, objectId: null }).where(inArray(schema.leads.id, leadIds)).run();
+    db.delete(schema.offers).where(inArray(schema.offers.leadId, leadIds)).run();
+    db.delete(schema.orders).where(inArray(schema.orders.leadId, leadIds)).run();
+    if (won.length) {
+      db.delete(schema.contacts).where(inArray(schema.contacts.objectId, won)).run();
+      db.delete(schema.objectServices).where(inArray(schema.objectServices.objectId, won)).run();
+      db.delete(schema.objectHistory).where(inArray(schema.objectHistory.objectId, won)).run();
+      db.delete(schema.objects).where(inArray(schema.objects.id, won)).run();
+    }
     db.delete(schema.contacts).where(inArray(schema.contacts.leadId, leadIds)).run();
     db.delete(schema.activityLog)
       .where(and(eq(schema.activityLog.entityType, "lead"), inArray(schema.activityLog.entityId, leadIds)))
@@ -223,7 +250,7 @@ const otherSalesUser = makeUser("sales2", { "handlowy/kalendarz": "edit" });
 const bothUser = makeUser("both", { "handlowy/kalendarz": "edit", "technical/kalendarz": "edit" });
 
 /** Kierownik działu — klucz `handlowy/wszystkie` (widzi wydarzenia wszystkich handlowców). */
-const managerUser = makeUser("manager", { "handlowy/kalendarz": "edit", "handlowy/leady": "edit", "handlowy/wszystkie": "view" });
+const managerUser = makeUser("manager", { "handlowy/kalendarz": "edit", "handlowy/leady": "edit", "handlowy/wszystkie": "view", "analityka/handlowcy": "view" });
 
 const S = clientFor(salesUser);
 const M = clientFor(managerUser);
@@ -629,30 +656,51 @@ try {
     M("POST", "/leads", {
       title: `${PREFIX} ${title}`,
       stage: "nowy",
-      privatePerson: true,
+      // Faza 1: klient tylko po NIP-ie (osoby prywatne usunięte) — NIP-y z puli testowej.
+      prospectNip: testNip(),
       prospectName: `${PREFIX} Klient ${title}`,
       objectKind: "Inne",
       mapsUrl: "https://www.google.com/maps?q=50.2649,19.0238",
       salespersonId: funnelSalesperson.id,
       estimatedMonthly: monthly,
       estimatedSetup: monthly * 10,
+      // Faza 2: komplet bramek etapów (telefon, osoba kontaktowa, usługa, nowy obiekt,
+      // dane do wygranej) — lejek liczy przejścia, które naprawdę przechodzą bramki.
+      prospectPhone: "600700800",
+      contact: { firstName: "Lejka", phone: "600700801", email: "lejka@example.invalid" },
+      services: ["sswin"],
+      address: "ul. Lejkowa 1",
+      installationType: "new",
+      serviceStartDate: "2026-12-01",
+      contractMonths: 24,
     });
   const wonLead = Number(one(await mkLead("Lejek wygrany", 1200)).id);
   const lostLead = Number(one(await mkLead("Lejek przegrany", 800)).id);
   const openLead = Number(one(await mkLead("Lejek otwarty", 500)).id);
   ok("szanse lejka utworzone", wonLead > 0 && lostLead > 0 && openLead > 0, { wonLead, lostLead, openLead });
 
-  for (const stage of ["kontakt", "wizja", "oferta", "wygrany"]) {
+  for (const stage of ["kontakt", "wizja", "oferta"]) {
+    if (stage === "oferta") {
+      // Fikstura oferty przy szansie (trasy ofert nie są tu zamontowane) — bramka „oferta”.
+      db.insert(schema.offers).values({ number: `${PREFIX}-OF-1`, date: "2026-11-01", status: "sent", leadId: wonLead }).run();
+    }
     const r = await M("PATCH", `/leads/${wonLead}/stage`, { stage });
     ok(`PATCH etapu → ${stage}`, r.status === 200, r);
   }
+  // Faza 2 (przegląd W3): „wygrany” wyłącznie przez `POST /leads/:id/win`.
+  const patchWon = await M("PATCH", `/leads/${wonLead}/stage`, { stage: "wygrany" });
+  ok("PATCH etapu → wygrany = 400 (tylko przez win)", patchWon.status === 400 && (patchWon as { code?: string }).code === "WON_ONLY_BY_WIN", patchWon);
+  const winR = await M("POST", `/leads/${wonLead}/win`, { noOffer: true });
+  ok("POST /leads/:id/win → 201", winR.status === 201, winR);
   await M("PATCH", `/leads/${lostLead}/stage`, { stage: "kontakt" });
   const lostNoReason = await M("PATCH", `/leads/${lostLead}/stage`, { stage: "przegrany" });
   ok("przegrany bez powodu → 400", lostNoReason.status === 400, lostNoReason);
   const lostOk = await M("PATCH", `/leads/${lostLead}/stage`, { stage: "przegrany", lostReason: "cena" });
   ok("przegrany z powodem → 200", lostOk.status === 200, lostOk);
 
-  const funnelRes = await S("GET", `/analytics/lejek?salespersonId=${funnelSalesperson.id}`);
+  // Kierownik (`handlowy/wszystkie`): zwykły handlowiec od Fazy 0 widzi w lejku TYLKO swoje
+  // szanse (sales-scope), a kohorta należy do innego opiekuna — dlatego §11 było czerwone.
+  const funnelRes = await M("GET", `/analytics/lejek?salespersonId=${funnelSalesperson.id}`);
   ok("GET /analytics/lejek → 200", funnelRes.status === 200, funnelRes);
   const f = funnelRes.data as {
     leads: number;
@@ -697,7 +745,7 @@ try {
   ok("lejek: otwarta szansa bez aktywności gnije", f.openNow === 1 && f.rotting === 1, { openNow: f.openNow, rotting: f.rotting });
 
   // Zakres dat wycina kohortę — szanse z dzisiaj nie należą do zeszłego roku.
-  const oldRange = await S("GET", `/analytics/lejek?salespersonId=${funnelSalesperson.id}&from=2020-01-01&to=2020-12-31`);
+  const oldRange = await M("GET", `/analytics/lejek?salespersonId=${funnelSalesperson.id}&from=2020-01-01&to=2020-12-31`);
   const oldData = oldRange.data as { leads: number; funnel: { reached: number }[]; won: { count: number } };
   ok("lejek: zakres from/to zawęża kohortę do zera", oldRange.status === 200 && oldData.leads === 0 && oldData.won.count === 0, oldData);
   ok("lejek: pusta kohorta i tak zwraca wszystkie etapy", oldData.funnel.length === 6, oldData.funnel.length);

@@ -1,3 +1,4 @@
+import { CMA_SERVICE_COLUMNS, SERVICE_KEYS, SERVICE_LABELS as REGISTRY_LABELS, SERVICE_REGISTRY } from "../lib/service-registry.js";
 import { Hono } from "hono";
 import { db, schema } from "../db/index.js";
 import { and, asc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
@@ -37,7 +38,7 @@ import {
  * kontrahenci, obiekty i handlowcy w ujęciu przychód / koszt / zysk.
  *
  * Cały moduł stoi na jednym słowniku pojęć liczonym per obiekt:
- *   revenue       = coalesce(monthly_zdw,0) + coalesce(monthly_ofi,0) + coalesce(monthly_rental,0)
+ *   revenue       = coalesce(monthly_zdw,0) + coalesce(monthly_ofi,0) + coalesce(monthly_gi,0) + coalesce(monthly_rental,0)
  *                                                       — abonament ZDW + abonament OFI + dzierżawa sprzętu
  *   personnelCost = personnelDirectCost + personnelCmaCost — koszt osobowy z Kadr
  *   personnelDirectCost = wypłaty × godziny NA TYM obiekcie (ochrona fizyczna)
@@ -144,17 +145,25 @@ const SCOPE_SQL: Record<AnalyticsScope, SQL> = {
  * src/lib/abonament-split.ts) daje ten klucz podziału wprost z danych, zamiast
  * zmyślać proporcję po jednostkach czy godzinach.
  */
-export type AnalyticsService = "zdv" | "ofi" | "all";
+export type AnalyticsService = "zdv" | "ofi" | "gi" | "all";
 
-/** Domyślnie „all" — i nieznana wartość też, tak samo jak w `parseScope`. */
+/**
+ * Domyślnie „all" — i nieznana wartość też, tak samo jak w `parseScope`.
+ * „gi" (Faza 2): grupa interwencyjna to osobna linia abonamentu (`monthly_gi`),
+ * więc dostaje własny przekrój i „zdv" + „ofi" + „gi" = „all".
+ */
 function parseService(raw: string | undefined): AnalyticsService {
-  return raw === "zdv" ? "zdv" : raw === "ofi" ? "ofi" : "all";
+  return raw === "zdv" ? "zdv" : raw === "ofi" ? "ofi" : raw === "gi" ? "gi" : "all";
 }
 
-/** Ten sam warunek dosłownie — do podzapytań skorelowanych (patrz `SCOPE_SQL`). */
+/**
+ * Ten sam warunek dosłownie — do podzapytań skorelowanych (patrz `SCOPE_SQL`).
+ * „zdv" = każda usługa obsługiwana przez CMA wg rejestru usług.
+ */
 const SERVICE_SQL: Record<AnalyticsService, SQL> = {
-  zdv: sql`(objects.has_cameras = 1 or objects.has_sswin = 1 or objects.has_videoreception = 1)`,
+  zdv: sql.raw(`(${CMA_SERVICE_COLUMNS.map((c) => `objects.${c} = 1`).join(" or ")})`),
   ofi: sql`objects.has_ofi = 1`,
+  gi: sql`objects.has_gi = 1`,
   all: sql`1 = 1`,
 };
 
@@ -268,6 +277,10 @@ export interface ObjectServicesInfo {
   cameraCount: number | null;
   ofi: boolean;
   videoreception: boolean;
+  /** Faza 2 — nowe usługi z rejestru (src/lib/service-registry.ts). */
+  videoverification: boolean;
+  kd: boolean;
+  gi: boolean;
 }
 
 interface ObjectRow {
@@ -312,6 +325,8 @@ interface ObjectRow {
    */
   revenueZdw: number;
   revenueOfi: number;
+  /** Abonament GI — osobna linia (Faza 2). */
+  revenueGi: number;
   personnelCost: number;
   personnelDirectCost: number;
   personnelCmaCost: number;
@@ -351,6 +366,9 @@ async function loadObjectRows(
       cameraCount: schema.objects.cameraCount,
       hasOfi: schema.objects.hasOfi,
       hasVideoreception: schema.objects.hasVideoreception,
+      hasVideoverification: schema.objects.hasVideoverification,
+      hasKd: schema.objects.hasKd,
+      hasGi: schema.objects.hasGi,
       expectedEndDate: schema.objects.expectedEndDate,
       contractorId: schema.objects.contractorId,
       contractorName: schema.contractors.name,
@@ -360,6 +378,7 @@ async function loadObjectRows(
       companyName: schema.companies.name,
       monthlyZdw: schema.objects.monthlyZdw,
       monthlyOfi: schema.objects.monthlyOfi,
+      monthlyGi: schema.objects.monthlyGi,
       monthlyRental: schema.objects.monthlyRental,
       monthlyCost: schema.objects.monthlyCost,
       objectSetupCost: schema.objects.setupCost,
@@ -407,7 +426,9 @@ async function loadObjectRows(
     // monitoringu (rejestratory, kamery), a nie wyposażenie wartownika.
     const revenueZdw = (r.monthlyZdw ?? 0) + (r.monthlyRental ?? 0);
     const revenueOfi = r.monthlyOfi ?? 0;
-    const revenue = revenueZdw + revenueOfi;
+    // Grupa interwencyjna — osobna linia abonamentu (decyzja 2026-11-26).
+    const revenueGi = r.monthlyGi ?? 0;
+    const revenue = revenueZdw + revenueOfi + revenueGi;
     // Koszt osobowy z Kadr i koszt pozostały z kartoteki SUMUJĄ SIĘ.
     const personnelCost = personnel.byObjectId.get(r.id) ?? 0;
     // ...a sam koszt osobowy składa się z dwóch ścieżek, które też się SUMUJĄ:
@@ -449,6 +470,9 @@ async function loadObjectRows(
         cameraCount: r.cameraCount,
         ofi: r.hasOfi,
         videoreception: r.hasVideoreception,
+        videoverification: r.hasVideoverification,
+        kd: r.hasKd,
+        gi: r.hasGi,
       },
       servicePeriods: periodsByObject.get(r.id) ?? [],
       expectedEndDate: r.expectedEndDate,
@@ -460,6 +484,8 @@ async function loadObjectRows(
         hasCameras: r.hasCameras,
         cameraCount: r.cameraCount,
         hasVideoreception: r.hasVideoreception,
+        hasVideoverification: r.hasVideoverification,
+        hasKd: r.hasKd,
       }),
       contractorId: r.contractorId,
       contractorName: r.contractorName,
@@ -488,6 +514,7 @@ async function loadObjectRows(
       revenue,
       revenueZdw,
       revenueOfi,
+      revenueGi,
       personnelCost,
       personnelDirectCost,
       personnelCmaCost,
@@ -507,7 +534,8 @@ async function loadObjectRows(
 function matchesService(s: ObjectServicesInfo, service: AnalyticsService): boolean {
   if (service === "all") return true;
   if (service === "ofi") return s.ofi;
-  return s.cameras || s.sswin || s.videoreception;
+  if (service === "gi") return s.gi;
+  return s.cameras || s.sswin || s.videoreception || s.videoverification || s.kd;
 }
 
 /**
@@ -540,11 +568,12 @@ function applyServiceView(rows: ObjectRow[], service: AnalyticsService): ObjectR
   const out: ObjectRow[] = [];
   for (const r of rows) {
     if (!matchesService(r.services, service)) continue;
+    // GI nie ma kosztu osobowego po naszej stronie (podwykonawca — intervention_terms).
     const personnelDirectCost = service === "ofi" ? r.personnelDirectCost : 0;
     const personnelCmaCost = service === "zdv" ? r.personnelCmaCost : 0;
     const personnelCost = personnelDirectCost + personnelCmaCost;
     const cost = personnelCost + r.otherCost;
-    const revenue = service === "ofi" ? r.revenueOfi : r.revenueZdw;
+    const revenue = service === "ofi" ? r.revenueOfi : service === "gi" ? r.revenueGi : r.revenueZdw;
     const profit = revenue - cost;
     const hasCost = r.otherCostKnown || personnelDirectCost > 0;
     out.push({
@@ -851,23 +880,24 @@ const STATUS_ORDER = ["pending", "in_progress", "active", "inactive"];
  * do którego jednego kubełka wrzucić obiekt z trzema usługami — czyli powrotu
  * do `type`, od którego właśnie odchodzimy.
  */
-const SERVICE_ORDER = ["ofi", "kamery", "sswin", "wideorecepcja"] as const;
+// Kolejność analityki: najpierw linie z osobnym abonamentem (OFI, GI), potem usługi CMA
+// w kolejności rejestru. Etykiety — z rejestru usług.
+const SERVICE_ORDER = ["ofi", "gi", "kamery", "sswin", "wideorecepcja", "wideoweryfikacja", "kd"] as const satisfies readonly ObjectServiceKind[];
 type ServiceKey = (typeof SERVICE_ORDER)[number];
 
-const SERVICE_LABELS: Record<ServiceKey, string> = {
-  ofi: "Ochrona fizyczna",
-  kamery: "Kamery",
-  sswin: "SSWiN",
-  wideorecepcja: "Wideorecepcja",
+/** Klucz rejestru → pole `ObjectServicesInfo`. */
+const SERVICE_INFO_FIELD: Record<ObjectServiceKind, keyof Omit<ObjectServicesInfo, "cameraCount">> = {
+  kamery: "cameras",
+  sswin: "sswin",
+  wideorecepcja: "videoreception",
+  wideoweryfikacja: "videoverification",
+  kd: "kd",
+  ofi: "ofi",
+  gi: "gi",
 };
 
 function servicesOf(s: ObjectServicesInfo): ServiceKey[] {
-  const out: ServiceKey[] = [];
-  if (s.ofi) out.push("ofi");
-  if (s.cameras) out.push("kamery");
-  if (s.sswin) out.push("sswin");
-  if (s.videoreception) out.push("wideorecepcja");
-  return out;
+  return SERVICE_ORDER.filter((k) => s[SERVICE_INFO_FIELD[k]]);
 }
 
 /**
@@ -881,7 +911,7 @@ function bucketizeServices<T extends BucketSource & { services: ObjectServicesIn
   const out = new Map<ServiceKey, AnalyticsBucket>(
     SERVICE_ORDER.map((key) => [
       key,
-      { key, label: SERVICE_LABELS[key], count: 0, revenue: 0, cost: 0, profit: 0 },
+      { key, label: REGISTRY_LABELS[key], count: 0, revenue: 0, cost: 0, profit: 0 },
     ]),
   );
   for (const row of rows) {
@@ -989,12 +1019,7 @@ function buildTimeline(rows: ObjectRow[], today: string): AnalyticsTimelinePoint
     const year = Math.floor(idx / 12);
     const month = (idx % 12) + 1;
     const { from, to } = monthBounds(year, month);
-    const activeUnits: Record<ObjectServiceKind, number> = {
-      kamery: 0,
-      sswin: 0,
-      wideorecepcja: 0,
-      ofi: 0,
-    };
+    const activeUnits = Object.fromEntries(SERVICE_KEYS.map((k) => [k, 0])) as Record<ObjectServiceKind, number>;
     let activeObjects = 0;
     let started = 0;
     let startedEstimated = 0;
@@ -1007,10 +1032,10 @@ function buildTimeline(rows: ObjectRow[], today: string): AnalyticsTimelinePoint
         revenue += r.revenue;
         // Kamery bez policzonej liczby nie wnoszą sztuk (NULL ≠ 0), ale obiekt
         // nadal jest aktywny — tak samo, jak w mianowniku kosztu CMA.
-        if (r.services.cameras) activeUnits.kamery += r.services.cameraCount ?? 0;
-        if (r.services.sswin) activeUnits.sswin += 1;
-        if (r.services.videoreception) activeUnits.wideorecepcja += 1;
-        if (r.services.ofi) activeUnits.ofi += 1;
+        for (const k of SERVICE_KEYS) {
+          if (!r.services[SERVICE_INFO_FIELD[k]]) continue;
+          activeUnits[k] += k === "kamery" ? r.services.cameraCount ?? 0 : 1;
+        }
         continue;
       }
       for (const p of r.servicePeriods) {
@@ -1025,15 +1050,15 @@ function buildTimeline(rows: ObjectRow[], today: string): AnalyticsTimelinePoint
         if (p.endDate && p.endDate >= from && p.endDate <= to) ended += 1;
       }
       const flags = flagsFromServicesInRange(r.servicePeriods, from, to);
-      if (!flags.hasCameras && !flags.hasSswin && !flags.hasVideoreception && !flags.hasOfi) {
+      if (!SERVICE_REGISTRY.some((d) => flags[d.flag])) {
         continue;
       }
       activeObjects += 1;
       revenue += r.revenue;
-      if (flags.hasCameras) activeUnits.kamery += flags.cameraCount ?? 0;
-      if (flags.hasSswin) activeUnits.sswin += 1;
-      if (flags.hasVideoreception) activeUnits.wideorecepcja += 1;
-      if (flags.hasOfi) activeUnits.ofi += 1;
+      for (const d of SERVICE_REGISTRY) {
+        if (!flags[d.flag]) continue;
+        activeUnits[d.key] += d.cameraCount ? flags.cameraCount ?? 0 : 1;
+      }
     }
 
     out.push({

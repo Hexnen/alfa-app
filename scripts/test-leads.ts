@@ -104,6 +104,7 @@ function cleanup(): void {
       .map((r) => r.id);
     if (objIds.length) {
       db.delete(schema.objectHistory).where(inArray(schema.objectHistory.objectId, objIds)).run();
+      db.delete(schema.objectServices).where(inArray(schema.objectServices.objectId, objIds)).run();
       db.delete(schema.objects).where(inArray(schema.objects.id, objIds)).run();
     }
     db.delete(schema.contacts).where(inArray(schema.contacts.contractorId, contractorIds)).run();
@@ -229,9 +230,12 @@ try {
   ok("nowa szansa: services wracają tablicą", JSON.stringify(leadOf(created).services) === '["kamery","sswin"]', created.data);
   ok("nowa szansa: handlowiec rozwiązany po nazwie", leadOf(created).salespersonName === `Anna ${PREFIX}Kowalska`, created.data);
 
+  // Faza 2: POST na „oferta” wymaga kompletu (bramka) — szansę zakładamy na „nowy”
+  // i etap ustawiamy fiksturą w bazie (bramki testuje test-pipeline-faza2-readiness).
   const other = await S("POST", "/leads", {
     title: `${PREFIX} Magazyn Wschód`,
-    stage: "oferta",
+    stage: "nowy",
+    prospectPhone: "600100200",
     prospectName: `${PREFIX} Magazyny sp. z o.o.`,
     prospectNip: prospectNip0,
     objectKind: "Teren produkcyjny",
@@ -242,6 +246,7 @@ try {
   });
   ok("POST drugiej szansy → 201", other.status === 201, other);
   const otherId = leadOf(other).id;
+  db.update(schema.leads).set({ stage: "oferta" }).where(eq(schema.leads.id, otherId)).run();
   // Zwykły handlowiec zakłada szansę ZAWSZE na siebie (kontrakt HANDLOWY-NOWA-SZANSA)…
   ok("POST handlowca: opiekun wymuszony na zalogowanego", leadOf(other).salespersonId === salesperson.id, other.data);
   // …ale w edycji może ją przekazać koledze (dalej ją widzi jako autor).
@@ -383,8 +388,10 @@ try {
   );
   ok(
     "PUT: uzupełnienie lokalizacji na etapie „nowy” → 200",
-    (await S("PUT", `/leads/${leadId}`, { objectKind: "Wspólnota mieszkaniowa", mapsUrl: PIN })).status === 200
+    (await S("PUT", `/leads/${leadId}`, { objectKind: "Wspólnota mieszkaniowa", mapsUrl: PIN, address: "ul. Testowa 1", installationType: "new", prospectPhone: "600100100" })).status === 200
   );
+  // Faza 2: od „kontaktu” bramka wymaga osoby kontaktowej z telefonem i e-mailem.
+  db.insert(schema.contacts).values({ leadId, firstName: "Jan", lastName: `${PREFIX}Kontakt`, phone: "600100101", email: "jan@example.invalid" }).run();
   const toWizja = await S("PATCH", `/leads/${leadId}/stage`, { stage: "wizja" });
   ok("PATCH /stage → 200", toWizja.status === 200 && leadOf(toWizja).stage === "wizja", toWizja);
   const stageLog = db
@@ -413,7 +420,9 @@ try {
   const closedList = await S("GET", `/leads?q=${encodeURIComponent(PREFIX)}&includeClosed=1`);
   ok("includeClosed=1 pokazuje przegraną", listItems(closedList).some((i) => i.id === otherId), listItems(closedList).map((i) => i.id));
 
-  const reopened = await S("PATCH", `/leads/${otherId}/stage`, { stage: "negocjacje" });
+  const reopenGate = await S("PATCH", `/leads/${otherId}/stage`, { stage: "negocjacje" });
+  ok("wznowienie z przegranej podlega bramce etapu docelowego → 400", reopenGate.status === 400 && (reopenGate as { code?: string }).code === "STAGE_GATE", reopenGate);
+  const reopened = await S("PATCH", `/leads/${otherId}/stage`, { stage: "nowy" });
   ok(
     "powrót do otwartego etapu czyści lostAt/lostReason",
     reopened.status === 200 && leadOf(reopened).lostAt === null && leadOf(reopened).lostReason === null,
@@ -460,8 +469,11 @@ try {
 
   const noRef = await S("POST", "/contacts", { lastName: `${PREFIX}Sierota` });
   ok("kontakt bez powiązania → 400", noRef.status === 400, noRef);
-  const noName = await S("POST", "/contacts", { contractorId: contractor.id, firstName: "Bez" });
-  ok("kontakt bez nazwiska → 400", noName.status === 400, noName);
+  // Faza 2 (pkt 8): wystarczy imię ALBO nazwisko; bez obu — 400.
+  const noName = await S("POST", "/contacts", { contractorId: contractor.id, phone: "600000000" });
+  ok("kontakt bez imienia i nazwiska → 400", noName.status === 400, noName);
+  const firstOnly = await S("POST", "/contacts", { leadId, firstName: "Bez" });
+  ok("kontakt z samym imieniem → 201", firstOnly.status === 201, firstOnly);
 
   const c2 = await S("POST", "/contacts", {
     contractorId: contractor.id,
@@ -519,7 +531,7 @@ try {
   const leadWithContact = await S("POST", "/leads", {
     title: `${PREFIX} Szansa do konwersji`,
     prospectName: `${PREFIX} Nowy Klient`,
-    privatePerson: true,
+    prospectNip: freshNip(),
     salespersonId: salesperson.id,
     estimatedMonthly: 990,
     estimatedSetup: 5000,
@@ -537,37 +549,15 @@ try {
   ok("kontakt przy szansie (bez kontrahenta) → 201", convContact.status === 201, convContact);
   const convContactId = (convContact.data as { id: number }).id;
 
-  const badNip = await S("POST", `/leads/${convLeadId}/convert`, {
-    contractor: { name: `${PREFIX} Zły NIP`, nip: "1234567890" },
-    object: { name: `${PREFIX} Obiekt` },
-  });
-  ok("konwersja z błędnym NIP-em → 400", badNip.status === 400, badNip);
-
+  // Faza 2: `POST /leads/:id/convert` usunięte — jedyne drzwi to `POST /leads/:id/win`
+  // (testy wygranej: test-pipeline-faza1, -faza0-orders, -faza2-readiness).
+  const convGone = await S("POST", `/leads/${convLeadId}/convert`, { object: { name: `${PREFIX} Obiekt` } });
+  ok("POST /leads/:id/convert → 404 (trasa usunięta)", convGone.status === 404, convGone);
+  // Fikstura „szansa po wygranej”: kontrahent i kontakt przepięte (jak robi `win`).
   const nipB = freshNip();
-  const conv = await S("POST", `/leads/${convLeadId}/convert`, {
-    contractor: { name: `${PREFIX} Nowy Klient sp. z o.o.`, nip: nipB },
-    object: { name: `${PREFIX} Obiekt z konwersji`, hasCameras: true, monthlyZdw: 990 },
-    markWon: true,
-  });
-  ok("POST /leads/:id/convert → 200", conv.status === 200, conv);
-  const convResult = conv.data as { contractorId: number; objectId: number; lead: { stage: string; wonAt: string | null; objectId: number | null } };
-  ok("konwersja: szansa wygrana i podpięta do obiektu", convResult.lead.stage === "wygrany" && !!convResult.lead.wonAt && convResult.lead.objectId === convResult.objectId, convResult.lead);
-  const newObject = db.select().from(schema.objects).where(eq(schema.objects.id, convResult.objectId)).get();
-  ok(
-    "konwersja: obiekt w dziale handlowym, status pending, z handlowcem",
-    newObject?.department === "sales" && newObject?.status === "pending" && newObject?.salespersonId === salesperson.id,
-    newObject
-  );
-  const movedContact = db.select().from(schema.contacts).where(eq(schema.contacts.id, convContactId)).get();
-  ok("konwersja: kontakt przepięty do kontrahenta i obiektu", movedContact?.contractorId === convResult.contractorId && movedContact?.objectId === convResult.objectId, movedContact);
-  const convLog = db
-    .select()
-    .from(schema.activityLog)
-    .where(and(eq(schema.activityLog.entityType, "lead"), eq(schema.activityLog.entityId, convLeadId), eq(schema.activityLog.action, "converted")))
-    .all();
-  ok("konwersja: wpis converted w dzienniku", convLog.length === 1, convLog);
-  const objHistory = db.select().from(schema.objectHistory).where(eq(schema.objectHistory.objectId, convResult.objectId)).all();
-  ok("konwersja: wpis w historii obiektu", objHistory.length === 1, objHistory);
+  const convContractor = db.insert(schema.contractors).values({ name: `${PREFIX} Nowy Klient sp. z o.o.`, nip: nipB }).returning().get();
+  db.update(schema.leads).set({ contractorId: convContractor.id, stage: "wygrany", wonAt: new Date().toISOString() }).where(eq(schema.leads.id, convLeadId)).run();
+  db.update(schema.contacts).set({ contractorId: convContractor.id }).where(eq(schema.contacts.id, convContactId)).run();
 
   // Prefill zlecenia z tej samej szansy.
   const prefill = await S("GET", `/leads/${convLeadId}/order-prefill`);
@@ -635,15 +625,21 @@ try {
   ok("POST z NIP-em o złej sumie kontrolnej → 400", badChecksum.status === 400, badChecksum);
   const nipNoName = await S("POST", "/leads", { title: `${PREFIX} NIP bez nazwy`, prospectNip: prospectNip0 });
   ok("POST prospekta z NIP-em, ale bez nazwy → 400", nipNoName.status === 400, nipNoName);
-  const privNoName = await S("POST", "/leads", { title: `${PREFIX} Prywatny bez nazwy`, privatePerson: true });
-  ok("POST osoby prywatnej bez nazwiska → 400", privNoName.status === 400, privNoName);
-  const priv = await S("POST", "/leads", {
+  // Faza 1, pkt 7: osób prywatnych nie obsługujemy — `privatePerson` jest ignorowane.
+  const privNoNip = await S("POST", "/leads", {
     title: `${PREFIX} Dom prywatny`,
     privatePerson: true,
     prospectName: `${PREFIX} Jan Prywatny`,
     prospectPhone: "600700800",
   });
-  ok("POST osoby prywatnej bez NIP-u → 201", priv.status === 201 && leadOf(priv).prospectNip === null, priv);
+  ok("POST „osoby prywatnej” bez NIP-u → 400 (Faza 1)", privNoNip.status === 400 && /NIP/.test(privNoNip.error ?? ""), privNoNip);
+  const priv = await S("POST", "/leads", {
+    title: `${PREFIX} Firma z NIP-em`,
+    prospectName: `${PREFIX} Jan Firma`,
+    prospectNip: freshNip(),
+    prospectPhone: "600700800",
+  });
+  ok("POST prospekta z NIP-em → 201", priv.status === 201 && !!leadOf(priv).prospectNip, priv);
 
   // --- opiekun: handlowiec zawsze na siebie, kierownik może wskazać
   ok("POST handlowca bez salespersonId → opiekun = on", leadOf(priv).salespersonId === salesperson.id, priv.data);
@@ -667,9 +663,12 @@ try {
   ok("POST etap wizja bez rodzaju obiektu → 400", wNoKind.status === 400 && /rodzaj obiektu/.test(wNoKind.error ?? ""), wNoKind);
   const wNoPin = await S("POST", "/leads", { ...base, title: `${PREFIX} W2`, stage: "negocjacje", objectKind: "Inne" });
   ok("POST etap negocjacje bez pinezki → 400", wNoPin.status === 400 && /pinezka/.test(wNoPin.error ?? ""), wNoPin);
-  const wLatLng = await S("POST", "/leads", { ...base, title: `${PREFIX} W3`, stage: "wizja", objectKind: "Inne", lat: 50.1, lng: 19.1 });
+  // Faza 2: komplet „wizji” = telefon/e-mail, osoba kontaktowa (pole `contact` w POST),
+  // usługa, rodzaj, pinezka (link albo współrzędne), adres, typ instalacji.
+  const person = { firstName: "Ewa", phone: "600200300", email: "ewa@example.invalid" };
+  const wLatLng = await S("POST", "/leads", { ...base, title: `${PREFIX} W3`, stage: "wizja", objectKind: "Inne", lat: 50.1, lng: 19.1, address: "ul. Polna 2", installationType: "takeover", services: ["sswin"], prospectPhone: "600200300", contact: person });
   ok("POST etap wizja z rodzajem i samymi współrzędnymi → 201", wLatLng.status === 201, wLatLng);
-  const wOk = await S("POST", "/leads", { ...base, title: `${PREFIX} W4`, stage: "kontakt" });
+  const wOk = await S("POST", "/leads", { ...base, title: `${PREFIX} W4`, stage: "kontakt", services: ["kamery"], prospectEmail: "w4@example.invalid", contact: person });
   ok("POST etap kontakt bez lokalizacji → 201 (opcjonalna)", wOk.status === 201, wOk);
   const wOkId = leadOf(wOk).id;
   ok(
@@ -678,7 +677,7 @@ try {
   );
   const wLatLngId = leadOf(wLatLng).id;
   const clearPin = await S("PUT", `/leads/${wLatLngId}`, { lat: null, lng: null });
-  ok("PUT na etapie wizja czyszczący pinezkę → 400", clearPin.status === 400, clearPin);
+  ok("PUT na etapie wizja czyszczący pinezkę → 200 (zwykły zapis nie blokuje; brak w readiness)", clearPin.status === 200 && (leadOf(clearPin).readiness as { blocked: Record<string, number> }).blocked.wizja > 0, clearPin);
   ok("PUT na etapie wizja bez dotykania lokalizacji → 200", (await S("PUT", `/leads/${wLatLngId}`, { title: `${PREFIX} W3b` })).status === 200);
   const putStage = await S("PUT", `/leads/${wOkId}`, { stage: "oferta" });
   ok("PUT zmieniający etap na ofertę bez lokalizacji → 400", putStage.status === 400, putStage);
@@ -703,8 +702,9 @@ try {
   };
   ok("nip-check → 200 i znajduje kontrahenta spoza portfela", check.status === 200 && chk.contractor?.id === rivalContractor.id && chk.contractor?.mine === false, check);
   ok(
-    "nip-check: kontrahent tylko w minimum (id, nazwa, miasto, aktywny, mine)",
-    JSON.stringify(Object.keys(chk.contractor ?? {}).sort()) === JSON.stringify(["active", "city", "id", "mine", "name"]),
+    "nip-check: kontrahent tylko w minimum (id, nazwa, miasto, aktywny, mine + reachable [B5] + opiekun — Faza 1)",
+    JSON.stringify(Object.keys(chk.contractor ?? {}).sort()) ===
+      JSON.stringify(["active", "city", "id", "mine", "name", "reachable", "salespersonId", "salespersonName"]),
     chk.contractor
   );
   const dup = chk.openLeads[0];
@@ -744,6 +744,86 @@ try {
   ok("POST z własnym klientem po samym id → 201", ownClient.status === 201, ownClient);
   // Kierownik widzi cały dział — po id bez NIP-u.
   ok("POST kierownika z dowolnym contractorId → 201", (await B("POST", "/leads", { title: `${PREFIX} Kierownik po id`, contractorId: rivalContractor.id })).status === 201);
+
+  // =========================================================================
+  // 11b. Faza 0 — szanse (docs/PIPELINE-FAZA-0-KONTRAKT.md, „Agent L”)
+  // =========================================================================
+  {
+    const insertObject = (name: string, contractorId: number, salespersonId: number | null = null) =>
+      db
+        .insert(schema.objects)
+        .values({ name, contractorId, type: "monitoring", installationType: "new", salespersonId, hasCameras: true, cameraCount: 4 })
+        .returning()
+        .get();
+    const ownObject = insertObject(`${PREFIX} Obiekt Anny`, contractor.id, salesperson.id);
+    const rivalObject = insertObject(`${PREFIX} Obiekt Piotra`, rivalContractor.id, otherSalesperson.id);
+
+    // --- pkt 2: convert z cudzym contractorId tylko po NIP-ie. Świeży kontrahent
+    // kolegi — „Klient Piotra” jest już w portfelu Anny (szansa po NIP-ie wyżej).
+    const nipF = freshNip();
+    const foreignContractor = db
+      .insert(schema.contractors)
+      .values({ name: `${PREFIX} Drugi klient Piotra`, nip: nipF, salespersonId: otherSalesperson.id })
+      .returning()
+      .get();
+    const mkProspect = async (title: string) =>
+      leadOf(await S("POST", "/leads", { title: `${PREFIX} ${title}`, prospectName: `${PREFIX} P`, prospectNip: prospectNip0 })).id;
+    const pLead = await mkProspect("Prospekt do przejęcia");
+    void foreignContractor;
+    ok("convert z cudzym contractorId → 404 (trasa usunięta)", (await S("POST", `/leads/${pLead}/convert`, { contractorId: foreignContractor.id, contractorNip: nipF })).status === 404);
+
+    // --- pkt 4: PUT nie ustawia „wygrany”, a „przegrany” tylko z powodem
+    const sLead = await mkProspect("Etapy przez PUT");
+    const putWon = await S("PUT", `/leads/${sLead}`, { stage: "wygrany" });
+    ok("PUT stage=wygrany → 400 (tylko przez win)", putWon.status === 400 && (putWon as { code?: string }).code === "WON_ONLY_BY_WIN", putWon);
+    ok("PUT stage=wygrany nie zmienił etapu", leadOf(await S("GET", `/leads/${sLead}`)).stage === "nowy");
+    const putLostNoReason = await S("PUT", `/leads/${sLead}`, { stage: "przegrany" });
+    ok("PUT stage=przegrany bez powodu → 400", putLostNoReason.status === 400, putLostNoReason);
+    const putLost = await S("PUT", `/leads/${sLead}`, { stage: "przegrany", lostReason: "cena", lostNote: "drożej o 10%" });
+    const lostLead = leadOf(putLost);
+    ok(
+      "PUT stage=przegrany z powodem → 200 + lostAt/lostReason/lostNote",
+      putLost.status === 200 && lostLead.stage === "przegrany" && !!lostLead.lostAt && lostLead.lostReason === "cena" && lostLead.lostNote === "drożej o 10%",
+      putLost
+    );
+    const putReopen = await S("PUT", `/leads/${sLead}`, { stage: "nowy", prospectPhone: "600300400" });
+    ok(
+      "PUT cofnięcie z przegranej → znaczniki zamknięcia wyczyszczone",
+      putReopen.status === 200 && leadOf(putReopen).lostAt === null && leadOf(putReopen).lostReason === null,
+      putReopen
+    );
+    const postWon = await S("POST", "/leads", { title: `${PREFIX} Od razu wygrana`, prospectName: `${PREFIX} P`, prospectNip: prospectNip0, stage: "wygrany" });
+    ok("POST stage=wygrany → 400", postWon.status === 400, postWon);
+    // Wygrana szansa zapisywana bez zmiany etapu (dialog wysyła etap zawsze) — 200.
+    const wonLeadEdit = await S("PUT", `/leads/${convLeadId}`, { stage: "wygrany", notes: "dopisek" });
+    ok("PUT wygranej szansy z tym samym etapem → 200", wonLeadEdit.status === 200, wonLeadEdit);
+
+    // --- pkt 5: objectId należy do klienta szansy i jest w zasięgu
+    const foreignObj = await S("POST", "/leads", { title: `${PREFIX} Obiekt obcego klienta`, contractorId: contractor.id, objectId: rivalObject.id });
+    ok("POST z objectId innego klienta → 400", foreignObj.status === 400, foreignObj);
+    const prospectObj = await S("POST", "/leads", { title: `${PREFIX} Prospekt z obiektem`, prospectName: `${PREFIX} P`, prospectNip: prospectNip0, objectId: ownObject.id });
+    ok("POST prospekta z objectId → 400 (obiekt tylko przy kliencie z kartoteki)", prospectObj.status === 400, prospectObj);
+    const goodObj = await S("POST", "/leads", { title: `${PREFIX} Rozbudowa u Anny`, contractorId: contractor.id, objectId: ownObject.id });
+    ok("POST z obiektem własnego klienta → 201", goodObj.status === 201 && leadOf(goodObj).objectId === ownObject.id, goodObj);
+    const byNipObj = await S("POST", "/leads", {
+      title: `${PREFIX} Rozbudowa u klienta po NIP-ie`,
+      contractorId: rivalContractor.id,
+      contractorNip: nipR,
+      objectId: rivalObject.id,
+    });
+    ok("POST z obiektem klienta wskazanego po NIP-ie → 201", byNipObj.status === 201, byNipObj);
+    const goodObjId = leadOf(goodObj).id;
+    const putForeignObj = await S("PUT", `/leads/${goodObjId}`, { objectId: rivalObject.id });
+    ok("PUT z objectId innego klienta → 400", putForeignObj.status === 400, putForeignObj);
+    const putSwapClient = await S("PUT", `/leads/${goodObjId}`, { contractorId: rivalContractor.id, contractorNip: nipR });
+    ok("PUT zmieniający klienta, gdy obiekt zostaje przy starym → 400", putSwapClient.status === 400, putSwapClient);
+    ok("odrzucone PUT-y nie ruszyły szansy", leadOf(await S("GET", `/leads/${goodObjId}`)).objectId === ownObject.id);
+    const putClearObj = await S("PUT", `/leads/${goodObjId}`, { objectId: null });
+    ok("PUT odpinający obiekt → 200", putClearObj.status === 200 && leadOf(putClearObj).objectId === null, putClearObj);
+    ok("PUT podpinający obiekt własnego klienta → 200", (await S("PUT", `/leads/${goodObjId}`, { objectId: ownObject.id })).status === 200);
+
+    // pkt 1 (convert na istniejący obiekt) — przeniesione do `win` (test-pipeline-faza1, -faza2-readiness).
+  }
 
   // =========================================================================
   // 12. Analityka handlowców „tylko swoje” (/analytics/lejek, /analytics/handlowcy)

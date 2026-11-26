@@ -19,6 +19,11 @@ import { LEAD_OPEN_STAGES, type LeadStage } from "../db/schema.js";
 import type { CalendarEventStatus, CalendarEventType } from "../db/schema.js";
 import { zonedNow } from "./tz.js";
 import { ApiError } from "./calendar-labels.js";
+import { loadReadinessInputs, readinessSummary, type LeadReadiness } from "./lead-readiness.js";
+
+/** Gotowość i bramki etapów (Faza 2, R2) — implementacja w src/lib/lead-readiness.ts. */
+export { leadReadiness, readinessSummary, loadReadinessInput, loadReadinessInputs } from "./lead-readiness.js";
+export type { LeadReadiness, ReadinessItem } from "./lead-readiness.js";
 
 /** Ile dni ciszy wystarczy, żeby uznać otwartą szansę za gnijącą. */
 export const SALES_ROT_DAYS = 7;
@@ -233,6 +238,8 @@ export interface LeadJson {
   probability: number | null;
   expectedCloseDate: string | null;
   salespersonId: number | null;
+  /** QA W4 (B5): szansa bez handlowca — widzi ją tylko kierownik (`handlowy/wszystkie`); front pokazuje „bez opiekuna”. */
+  noOwner: boolean;
   objectId: number | null;
   orderId: number | null;
   wonAt: string | null;
@@ -241,6 +248,20 @@ export interface LeadJson {
   lostNote: string | null;
   lastActivityAt: string | null;
   notes: string | null;
+  // Faza 2 (docs/PIPELINE-FAZA-2-KONTRAKT.md)
+  kind: string;
+  /** Nazwa przyszłego obiektu z szansy (kolumna `object_name`); `objectName` = obiekt z kartoteki. */
+  plannedObjectName: string | null;
+  installationType: string | null;
+  invoiceEmail: string | null;
+  siteContactId: number | null;
+  siteContactName: string | null;
+  serviceStartDate: string | null;
+  contractMonths: number | null;
+  cameraCount: number | null;
+  prospectAddress: string | null;
+  prospectPostalCode: string | null;
+  prospectCity: string | null;
   createdBy: number | null;
   createdByLabel: string | null;
   updatedBy: number | null;
@@ -258,6 +279,8 @@ export interface LeadJson {
   overdueCount: number;
   rotting: boolean;
   rotReason: RotReason;
+  /** Braki do następnego etapu + najdalszy osiągalny etap (Faza 2, R2) — front nie liczy sam. */
+  readiness: LeadReadiness;
 }
 
 /** `services` z kolumny JSON: cokolwiek tam jest, na zewnątrz wychodzi tablica stringów. */
@@ -281,6 +304,8 @@ export function loadLeads(dbx: DbOrTx, ids: number[], now: string = zonedNow()):
       spLast: schema.salespeople.lastName,
       objectName: schema.objects.name,
       orderNumber: schema.orders.orderNumber,
+      siteFirst: schema.contacts.firstName,
+      siteLast: schema.contacts.lastName,
       createdByLabel: sql<string | null>`coalesce(nullif(${schema.users.displayName}, ''), ${schema.users.email})`,
     })
     .from(schema.leads)
@@ -288,6 +313,7 @@ export function loadLeads(dbx: DbOrTx, ids: number[], now: string = zonedNow()):
     .leftJoin(schema.salespeople, eq(schema.salespeople.id, schema.leads.salespersonId))
     .leftJoin(schema.objects, eq(schema.objects.id, schema.leads.objectId))
     .leftJoin(schema.orders, eq(schema.orders.id, schema.leads.orderId))
+    .leftJoin(schema.contacts, eq(schema.contacts.id, schema.leads.siteContactId))
     .leftJoin(schema.users, eq(schema.users.id, schema.leads.createdBy))
     .where(inArray(schema.leads.id, ids))
     .all();
@@ -313,6 +339,8 @@ export function loadLeads(dbx: DbOrTx, ids: number[], now: string = zonedNow()):
     .all()) {
     if (r.leadId != null) contactsCount.set(r.leadId, Number(r.n));
   }
+
+  const readinessInputs = loadReadinessInputs(dbx, rows.map((r) => r.lead));
 
   const nowDate = new Date();
   const byId = new Map<number, LeadJson>();
@@ -344,6 +372,7 @@ export function loadLeads(dbx: DbOrTx, ids: number[], now: string = zonedNow()):
       probability: l.probability,
       expectedCloseDate: l.expectedCloseDate,
       salespersonId: l.salespersonId,
+      noOwner: l.salespersonId == null,
       objectId: l.objectId,
       orderId: l.orderId,
       wonAt: l.wonAt,
@@ -352,6 +381,19 @@ export function loadLeads(dbx: DbOrTx, ids: number[], now: string = zonedNow()):
       lostNote: l.lostNote,
       lastActivityAt: l.lastActivityAt,
       notes: l.notes,
+      kind: l.kind,
+      plannedObjectName: l.plannedObjectName,
+      installationType: l.installationType ?? null,
+      invoiceEmail: l.invoiceEmail,
+      siteContactId: l.siteContactId,
+      siteContactName:
+        r.siteFirst != null || r.siteLast != null ? `${r.siteFirst ?? ""} ${r.siteLast ?? ""}`.trim() || null : null,
+      serviceStartDate: l.serviceStartDate,
+      contractMonths: l.contractMonths,
+      cameraCount: l.cameraCount,
+      prospectAddress: l.prospectAddress,
+      prospectPostalCode: l.prospectPostalCode,
+      prospectCity: l.prospectCity,
       createdBy: l.createdBy,
       createdByLabel: r.createdByLabel ?? null,
       updatedBy: l.updatedBy,
@@ -371,6 +413,7 @@ export function loadLeads(dbx: DbOrTx, ids: number[], now: string = zonedNow()):
       overdueCount: overdue.get(l.id) ?? 0,
       rotting: rot.rotting,
       rotReason: rot.rotReason,
+      readiness: readinessSummary(readinessInputs.get(l.id)!),
     });
   }
   return ids.map((id) => byId.get(id)).filter((v): v is LeadJson => v !== undefined);

@@ -119,6 +119,7 @@ export function Objects() {
     // informacja, co pod kwotą w wierszu, tylko dla całego wyniku filtrowania.
     valueZdw: 0,
     valueOfi: 0,
+    valueGi: 0,
     valueRental: 0,
     withValue: 0,
     cost: 0,
@@ -286,6 +287,7 @@ export function Objects() {
         value: res.totalMonthlyValue ?? 0,
         valueZdw: res.totalMonthlyZdw ?? 0,
         valueOfi: res.totalMonthlyOfi ?? 0,
+        valueGi: res.totalMonthlyGi ?? 0,
         valueRental: res.totalMonthlyRental ?? 0,
         withValue: res.withMonthlyValue ?? 0,
         cost: res.totalMonthlyCost ?? 0,
@@ -444,6 +446,7 @@ export function Objects() {
       const split = [
         summary.valueZdw > 0 ? `ZDW ${formatCurrency(summary.valueZdw)}` : null,
         summary.valueOfi > 0 ? `OFI ${formatCurrency(summary.valueOfi)}` : null,
+        summary.valueGi > 0 ? `GI ${formatCurrency(summary.valueGi)}` : null,
         summary.valueRental > 0 ? `dzierżawa ${formatCurrency(summary.valueRental)}` : null,
       ].filter((s): s is string => s !== null);
       if (split.length > 1) parts.push(`w tym ${split.join(" + ")}`);
@@ -836,7 +839,7 @@ export function Objects() {
                           <span className="text-muted-foreground">-</span>
                         )}
                       </td>
-                      {/* Przychód = abonament ZDW + abonament OFI + dzierżawa.
+                      {/* Przychód = abonament ZDW + abonament OFI + abonament GI + dzierżawa.
                           Rozbicie pokazujemy pod kwotą tylko wtedy, gdy jest co
                           rozbijać (więcej niż jedna wypełniona linia) — inaczej
                           kolumna powtarzałaby tę samą liczbę dwa razy. */}
@@ -847,6 +850,7 @@ export function Objects() {
                           const parts = [
                             obj.monthlyZdw != null ? `ZDW ${formatCurrency(obj.monthlyZdw)}` : null,
                             obj.monthlyOfi != null ? `OFI ${formatCurrency(obj.monthlyOfi)}` : null,
+                            obj.monthlyGi != null ? `GI ${formatCurrency(obj.monthlyGi)}` : null,
                             obj.monthlyRental != null
                               ? `dzierżawa ${formatCurrency(obj.monthlyRental)}`
                               : null,
@@ -857,7 +861,7 @@ export function Objects() {
                           return (
                             <>
                               {formatCurrency(
-                                (obj.monthlyZdw ?? 0) + (obj.monthlyOfi ?? 0) + (obj.monthlyRental ?? 0)
+                                (obj.monthlyZdw ?? 0) + (obj.monthlyOfi ?? 0) + (obj.monthlyGi ?? 0) + (obj.monthlyRental ?? 0)
                               )}
                               {parts.length > 1 ? (
                                 <div className="text-xs text-muted-foreground">{parts.join(" + ")}</div>
@@ -883,6 +887,7 @@ export function Objects() {
                             const profit =
                               (obj.monthlyZdw ?? 0) +
                               (obj.monthlyOfi ?? 0) +
+                              (obj.monthlyGi ?? 0) +
                               (obj.monthlyRental ?? 0) -
                               obj.monthlyCost;
                             return (

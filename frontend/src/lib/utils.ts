@@ -1,5 +1,13 @@
 import { type ClassValue, clsx } from "clsx";
 import { twMerge } from "tailwind-merge";
+import {
+  SERVICE_KEYS,
+  SERVICE_LABELS,
+  SERVICE_REGISTRY,
+  servicesFromObjectFlags,
+  type ServiceFlagField,
+  type ServiceKey,
+} from "./serviceRegistry";
 
 export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
@@ -24,27 +32,20 @@ export function formatCurrency(value: number | null | undefined): string {
 }
 
 /**
- * USŁUGI OBIEKTU — cztery niezależne flagi zamiast jednego „typu ochrony”.
- * Jeden wybór nie opisywał obiektu, na którym jest i alarm, i kamery, i warta,
- * a od zestawu usług zależy, którym kluczem liczy się koszt osobowy:
+ * USŁUGI OBIEKTU — niezależne flagi zamiast jednego „typu ochrony”. Słownik
+ * (klucze, etykiety, kolejność) pochodzi z rejestru usług (`./serviceRegistry`,
+ * lustro `src/lib/service-registry.ts`) — tu zostają tylko helpery zgodne
+ * wstecz z dawnymi nazwami (`objectServiceLabels`, `objectServiceKeys`).
  *  - OFI (ochrona fizyczna) → koszt wprost z godzin pracowników TEGO obiektu,
- *  - kamery / SSWiN / wideorecepcja → udział w koszcie centrum monitorowania.
- *
- * Kolejność jest wspólna dla etykiet, filtrów i wykresów: najpierw usługi
- * dozorowane z centrum (w kolejności, w jakiej mówi o nich firma), na końcu
- * ochrona fizyczna, bo liczy się zupełnie inaczej.
+ *  - GI (grupa interwencyjna) → osobna linia abonamentu, koszt u podwykonawcy,
+ *  - kamery / SSWiN / wideorecepcja / wideoweryfikacja / KD → centrum monitorowania.
  */
-export const objectServiceLabels = {
-  kamery: "Kamery",
-  sswin: "SSWiN",
-  wideorecepcja: "Wideorecepcja",
-  ofi: "OFI",
-} as const;
+export const objectServiceLabels: Readonly<Record<ServiceKey, string>> = SERVICE_LABELS;
 
-export type ObjectServiceKey = keyof typeof objectServiceLabels;
+export type ObjectServiceKey = ServiceKey;
 
-/** Kolejność wyświetlania usług — patrz komentarz przy `objectServiceLabels`. */
-export const objectServiceKeys = Object.keys(objectServiceLabels) as ObjectServiceKey[];
+/** Kolejność wyświetlania usług = kolejność rejestru. */
+export const objectServiceKeys: readonly ObjectServiceKey[] = SERVICE_KEYS;
 
 /**
  * Zestaw usług obiektu w kształcie, w jakim przychodzi z API. Wszystko opcjonalne,
@@ -57,20 +58,15 @@ export interface ObjectServices {
   cameraCount?: number | null;
   hasSswin?: boolean | null;
   hasVideoreception?: boolean | null;
+  hasVideoverification?: boolean | null;
+  hasKd?: boolean | null;
   hasOfi?: boolean | null;
+  hasGi?: boolean | null;
 }
 
 /** Usługi obiektu jako lista kluczy, w kolejności wyświetlania. */
 export function objectServicesOf(o: ObjectServices): ObjectServiceKey[] {
-  return objectServiceKeys.filter((k) =>
-    k === "kamery"
-      ? !!o.hasCameras
-      : k === "sswin"
-        ? !!o.hasSswin
-        : k === "wideorecepcja"
-          ? !!o.hasVideoreception
-          : !!o.hasOfi
-  );
+  return servicesFromObjectFlags(o);
 }
 
 /**
@@ -176,7 +172,7 @@ export function servicePeriodLabel(p: ObjectServicePeriod): string {
 export function activeServiceFlagsOf(
   periods: readonly ObjectServicePeriod[],
   today: string = todayIsoLocal()
-): Required<Pick<ObjectServices, "hasCameras" | "hasSswin" | "hasVideoreception" | "hasOfi">> & {
+): Record<ServiceFlagField, boolean> & {
   cameraCount: number | null;
 } {
   const active = periods.filter((p) => !isServicePeriodEnded(p, today));
@@ -187,13 +183,10 @@ export function activeServiceFlagsOf(
       : cameras.some((p) => p.cameraCount == null)
         ? null
         : cameras.reduce((sum, p) => sum + (p.cameraCount ?? 0), 0);
-  return {
-    hasCameras: cameras.length > 0,
-    hasSswin: active.some((p) => p.service === "sswin"),
-    hasVideoreception: active.some((p) => p.service === "wideorecepcja"),
-    hasOfi: active.some((p) => p.service === "ofi"),
-    cameraCount,
-  };
+  const flags = Object.fromEntries(
+    SERVICE_REGISTRY.map((d) => [d.flag, active.some((p) => p.service === d.key)])
+  ) as Record<ServiceFlagField, boolean>;
+  return { ...flags, cameraCount };
 }
 
 export const installationTypeLabels: Record<string, string> = {
@@ -220,3 +213,30 @@ export const contractStatusLabels: Record<string, string> = {
   expired: "Wygasła",
   terminated: "Rozwiązana",
 };
+
+/**
+ * „ulica nr, miasto” z dwóch pól kartoteki — bez dublowania miasta, gdy pole
+ * adresu już się nim kończy (starsze zapisy z geokodera trzymały w adresie
+ * „ulica, miasto”, a obok osobno miasto → „…, Płock, Płock”; QA W3).
+ */
+export function joinAddress(address?: string | null, city?: string | null): string {
+  const a = (address ?? "").trim();
+  const c = (city ?? "").trim();
+  if (!a) return c;
+  if (!c) return a;
+  const last = a.split(",").pop()?.trim().toLocaleLowerCase("pl") ?? "";
+  return last === c.toLocaleLowerCase("pl") ? a : `${a}, ${c}`;
+}
+
+/**
+ * Surowe znaczniki czasu ISO w komunikacie z serwera („…wprowadzono już
+ * 2026-11-26T11:09:02.269Z”) → polski zapis daty i godziny (QA D9).
+ */
+export function humanizeIsoInText(msg: string): string {
+  return msg.replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?\b/g, (iso) => {
+    const d = new Date(iso);
+    return Number.isNaN(d.getTime())
+      ? iso
+      : d.toLocaleString("pl-PL", { day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
+  });
+}

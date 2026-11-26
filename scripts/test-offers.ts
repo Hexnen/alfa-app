@@ -770,8 +770,10 @@ try {
   // a sprawdzamy tu PRZEPISANIE kwot do zlecenia, nie arytmetykę (od tego jest
   // scripts/test-offer-calc.ts).
   const beforeAccept = await call("GET", `/offers/${offerId}`);
-  const expectedMonthly = beforeAccept.data.totals.monthlyPrice;
-  const expectedLease = beforeAccept.data.totals.leaseMonthly;
+  // Kwoty PO rabacie dokumentu — to one stoją na papierze u klienta (Faza 0, pkt 1).
+  const expectedMonthly = beforeAccept.data.totals.monthlyPriceNet;
+  const expectedLease = beforeAccept.data.totals.leaseMonthlyNet;
+  const expectedContract = beforeAccept.data.offer.contractMonths ?? null;
 
   const accepted = await call("POST", `/offers/${offerId}/accept`);
   ok("akceptacja przeszła", accepted.status === 200, accepted.error);
@@ -794,6 +796,11 @@ try {
     { got: order?.rentalAmount, expected: expectedLease }
   );
   ok("zlecenie ma okres dzierżawy 24 mies.", order?.rentalLengthMonths === 24, order);
+  ok(
+    "czas kontraktu zlecenia = contract_months oferty (nie okres dzierżawy)",
+    (order?.contractLengthMonths ?? null) === expectedContract,
+    { got: order?.contractLengthMonths, expected: expectedContract }
+  );
   ok("zlecenie wskazuje kontrahenta z oferty", order?.payerContractorId === contractor.id, order);
 
   const wz = db

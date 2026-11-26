@@ -477,6 +477,9 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
       objectHasSswin: !!flags.hasSswin,
       objectHasVideoreception: !!flags.hasVideoreception,
       objectHasOfi: !!flags.hasOfi,
+      objectHasVideoverification: !!flags.hasVideoverification,
+      objectHasKd: !!flags.hasKd,
+      objectHasGi: !!flags.hasGi,
       objectInstallationType: "new",
     };
 

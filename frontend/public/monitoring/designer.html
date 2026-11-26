@@ -77,7 +77,7 @@
   #map{flex:1;min-width:0;position:relative;z-index:0}   /* zamknij warstwy Leafleta we własnym kontekście stackingu */
   /* podświetlenie mapy przy przeciąganiu pliku planu (drag&drop) */
   #map.plan-dropzone{outline:3px dashed var(--accent);outline-offset:-8px}
-  #map.plan-dropzone::after{content:"Upuść plan tutaj — JPG / PNG / PDF / DWG";position:absolute;inset:0;z-index:700;display:flex;align-items:center;justify-content:center;background:rgba(15,23,42,.5);color:var(--accent);font-size:16px;font-weight:600;pointer-events:none;text-align:center;padding:1rem}
+  #map.plan-dropzone::after{content:"Upuść plan tutaj — PDF / DWG / JPG / PNG / WEBP";position:absolute;inset:0;z-index:700;display:flex;align-items:center;justify-content:center;background:rgba(15,23,42,.5);color:var(--accent);font-size:16px;font-weight:600;pointer-events:none;text-align:center;padding:1rem}
   #side{width:336px;border-left:1px solid var(--line);display:flex;flex-direction:row;overflow:visible;position:relative;z-index:2;
     background:
       radial-gradient(120% 55% at 50% -8%, var(--glow-top), transparent 60%),
@@ -730,6 +730,25 @@
 </style>
 <style id="topbar-enh">
 /* ══ PASEK GÓRNY — język „instrumentu": marka, szukajka, segmenty trybów ══ */
+/* Faza 3 (pipeline leadów): powrót na kartę szansy (?back=) i biblioteka szablonów tylko do odczytu
+   dla kont bez `technical/szablony: edit` (handlowiec) — przyciski zapisu ukryte, nie 403. */
+header .back-btn{text-decoration:none;white-space:nowrap}
+body.tpl-ro #btnNewTpl,body.tpl-ro #btnSaveAsTpl,body.tpl-ro #tplForm,body.tpl-ro #tplTable [data-a="edit"],body.tpl-ro #tplTable [data-a="del"]{display:none!important}
+.tpl-ro-note{display:none}
+/* W6 (R5): tryb podglądu (konto bez prawa zapisu projektu) — narzędzia edycji schowane, pola nieaktywne, nic się nie zapisuje */
+.ro-badge{display:none}
+body.ro-mode .ro-badge{display:inline-flex;align-items:center;gap:.35rem;padding:.2rem .55rem;border:1px solid rgba(251,191,36,.45);border-radius:999px;color:#fbbf24;font-size:11.5px;white-space:nowrap}
+body.ro-mode .toolbar,body.ro-mode #btnSaveObjPin,body.ro-mode #btnDelObjPin,body.ro-mode #btnOptions,body.ro-mode #btnLoad,body.ro-mode #btnAddPlan,
+body.ro-mode #btnNewTpl,body.ro-mode #btnSaveAsTpl,body.ro-mode #tplForm,body.ro-mode #tplTable [data-a],body.ro-mode #fApplyTpl,
+body.ro-mode #btnDupCam,body.ro-mode #btnDelCam,body.ro-mode #btnRenumber,body.ro-mode #btnLayPerimeter,body.ro-mode #btnClearPerimeter,
+body.ro-mode #btnSnapSave,body.ro-mode #snapName,body.ro-mode .snap-acts [data-act="rename"],body.ro-mode .snap-acts [data-act="del"],body.ro-mode .snap-acts [data-act="restore"],
+body.ro-mode #btnHistUndo,body.ro-mode #btnHistRedo,body.ro-mode #side .del-x,body.ro-mode #side .zdrag,body.ro-mode #side .cdrag,body.ro-mode #side .grp-color{display:none!important}
+body.ro-mode #side input,body.ro-mode #side select,body.ro-mode #side textarea,body.ro-mode #side .dd-btn,body.ro-mode #side .switch,body.ro-mode #side .stepper,body.ro-mode #side .pseg-btn,body.ro-mode #side input[type=range]{pointer-events:none}
+body.ro-mode #side input,body.ro-mode #side textarea,body.ro-mode #side .dd-btn,body.ro-mode #side .stepper{opacity:.75}
+body.ro-mode #histList{pointer-events:none}
+body.ro-mode .plan-overlay{pointer-events:none!important}
+.access-block .modal-card{max-width:440px}
+body.tpl-ro .tpl-ro-note{display:flex;align-items:center;gap:.35rem}
 header h1 .brand-badge{position:relative;display:inline-flex;align-items:center;border-radius:6px;overflow:hidden}
 header h1 .brand-badge::after{content:'';position:absolute;inset:0;pointer-events:none;
   background:linear-gradient(120deg,transparent 42%,rgba(96,165,250,.55) 50%,transparent 58%);
@@ -901,6 +920,7 @@ select.dd-native{position:absolute!important;width:1px!important;height:1px!impo
   <header>
     <h1><span class="brand-badge"><img src="../alfa-logo.png" alt="Alfa" class="brand-logo"></span>Projekt <span id="projNum"></span></h1>
     <span class="obj" id="projName"></span>
+    <span class="ro-badge no-print" id="roBadge" title="Masz tylko podgląd tego projektu — zmiany na mapie i w panelu nie są zapisywane"><span class="ico"><svg viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></span>Tylko podgląd</span>
     <div class="addrbox no-print">
       <select class="btn" id="baseSel" title="Podkład mapy"></select>
       <div class="addr-field">
@@ -1304,8 +1324,8 @@ select.dd-native{position:absolute!important;width:1px!important;height:1px!impo
 
         <!-- PLANY (nakładki rastrowe) -->
         <div class="tabpane" id="tab-plans">
-          <div class="pane-head"><h3>Plany</h3><button class="btn primary" id="btnAddPlan"><span class="ico" data-anim="plus"><svg viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></svg></span> Dodaj plan</button></div>
-          <div id="planEmpty" class="empty"><span class="empty-ico"><span class="ico ic-drawable" style="--dl:80"><svg viewBox="0 0 24 24"><path d="M13 13.74a2 2 0 0 1-2 0L2.5 8.87a1 1 0 0 1 0-1.74L11 2.26a2 2 0 0 1 2 0l8.5 4.87a1 1 0 0 1 0 1.74z"/><path d="m20 14.285 1.5.845a1 1 0 0 1 0 1.74L13 21.74a2 2 0 0 1-2 0l-8.5-4.87a1 1 0 0 1 0-1.74l1.5-.845"/></svg></span></span><span class="empty-title">Brak planów</span><span class="empty-cta">Przeciągnij plik na mapę lub użyj <b><span class="ico"><svg viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></svg></span> Dodaj plan</b> (JPG/PNG/PDF/DWG).</span></div>
+          <div class="pane-head"><h3>Plany</h3><button class="btn primary" id="btnAddPlan" title="Wczytaj plan: PDF, DWG albo obraz (JPG, PNG, WEBP, GIF, BMP). Możesz też przeciągnąć plik na mapę."><span class="ico" data-anim="plus"><svg viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></svg></span> Dodaj plan</button></div>
+          <div id="planEmpty" class="empty"><span class="empty-ico"><span class="ico ic-drawable" style="--dl:80"><svg viewBox="0 0 24 24"><path d="M13 13.74a2 2 0 0 1-2 0L2.5 8.87a1 1 0 0 1 0-1.74L11 2.26a2 2 0 0 1 2 0l8.5 4.87a1 1 0 0 1 0 1.74z"/><path d="m20 14.285 1.5.845a1 1 0 0 1 0 1.74L13 21.74a2 2 0 0 1-2 0l-8.5-4.87a1 1 0 0 1 0-1.74l1.5-.845"/></svg></span></span><span class="empty-title">Brak planów</span><span class="empty-cta">Przeciągnij plik na mapę lub użyj <b><span class="ico"><svg viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></svg></span> Dodaj plan</b> (PDF, DWG albo obraz JPG/PNG/WEBP — także jako samodzielna mapa).</span></div>
           <div id="planList"></div>
           <p class="hint" style="margin-top:.8rem">Ustaw położenie i rozmiar planu bezpośrednio na mapie (uchwyty na wybranym planie); suwakami reguluj przezroczystość, skalę i obrót. Plany leżą pod kamerami i punktami.</p>
         </div>
@@ -1335,6 +1355,7 @@ select.dd-native{position:absolute!important;width:1px!important;height:1px!impo
         <!-- SZABLONY -->
         <div class="tabpane" id="tab-templates">
           <div class="pane-head"><h3>Szablony kamer</h3><button class="btn primary" id="btnNewTpl"><span class="ico" data-anim="plus"><svg viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></svg></span> Nowy</button></div>
+          <p class="hint tpl-ro-note" id="tplRoNote" style="margin-top:0"><span class="ico"><svg viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></span> Biblioteka tylko do odczytu — modele kamer dodaje i poprawia dział techniczny.</p>
           <p class="hint" style="margin-top:0">Standardowe modele kamer i ich parametry. <span class="ico"><svg viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></svg></span> na liście stawia gotową kamerę na środku mapy.</p>
           <div id="tplStatus" class="empty" style="display:none"></div>
           <div id="tplEmpty" class="empty"><span class="empty-ico"><span class="ico ic-drawable" style="--dl:70"><svg viewBox="0 0 24 24"><path d="M17 3a2 2 0 0 1 2 2v15a1 1 0 0 1-1.496.868l-4.512-2.578a2 2 0 0 0-1.984 0l-4.512 2.578A1 1 0 0 1 5 20V5a2 2 0 0 1 2-2z"/></svg></span></span><span class="empty-title">Brak szablonów</span><span class="empty-cta">Kliknij <b><span class="ico"><svg viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></svg></span> Nowy</b>, aby dodać model kamery.</span></div>
@@ -1462,13 +1483,13 @@ select.dd-native{position:absolute!important;width:1px!important;height:1px!impo
 </div>
 
 <input type="file" id="fileInput" accept="application/json" style="display:none">
-<input type="file" id="planInput" accept="image/*,application/pdf,.dwg" style="display:none">
+<input type="file" id="planInput" accept="image/*,.jpg,.jpeg,.png,.webp,.gif,.bmp,.avif,.tif,.tiff,.heic,.heif,application/pdf,.pdf,.dwg" style="display:none">
 
 <script>
 /* ============ DANE STARTOWE ============ */
 /* Projekt z alfa-app: /monitoring/designer.html?id=N — zapis przez /api/monitoring/:id/data.
    Bez ?id= działa lokalnie (zapis w localStorage). */
-const PROJECT_ID = new URLSearchParams(location.search).get('id');
+const PROJECT_ID = (q=>/^\d{1,12}$/.test(q||'')?q:null)(new URLSearchParams(location.search).get('id'));   // D5-5: tylko cyfry — trafia do ścieżek fetch
 document.getElementById('projNum').textContent = PROJECT_ID ? '#'+PROJECT_ID : 'lokalny';
 const DEFAULT_CENTER = [52.2297, 21.0122]; // Warszawa — nowy projekt bez zapisanego widoku
 const DEFAULT_ZOOM = 12;
@@ -1476,10 +1497,23 @@ const STORAGE_KEY = "monitoring_project_" + (PROJECT_ID || "local") + "_v1";
 let PROJECT_NAME = "";
 let AUTHOR_NAME = "";           // „wykonawca projektu" w stopce wydruku — displayName zalogowanego użytkownika
 const COMPANY_NAME = "Alfa Group sp. z o.o.";
-if (PROJECT_ID) fetch('/api/auth/me',{cache:'no-store'})
-  .then(r=>r.ok?r.json():null)
-  .then(d=>{ AUTHOR_NAME=(d&&d.user&&d.user.displayName||'').trim(); })
+/* Faza 3: uprawnienia konta → co pokazać. Projekt szansy otwiera też handlowiec (bez kluczy technicznych):
+   biblioteka szablonów kamer jest dla niego TYLKO DO ODCZYTU (zapis = `technical/szablony: edit`).
+   Do czasu odpowiedzi /me przyciski zapisu szablonów są schowane (lepiej pokazać je chwilę później niż dać 403). */
+if (PROJECT_ID) document.body.classList.add('tpl-ro');
+let READONLY=false;   // W6: konto bez prawa zapisu TEGO projektu — podgląd (ustawia init() po odczycie projektu i /me)
+const ME_P = PROJECT_ID ? fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>(d&&d.user)||null).catch(()=>null) : Promise.resolve(null);
+if (PROJECT_ID) ME_P
+  .then(u=>{
+    AUTHOR_NAME=(u&&u.displayName||'').trim();
+    const perms=(u&&u.permissions)||{};
+    const tplEdit=!!u&&(u.role==='admin'||perms['technical/szablony']==='edit');
+    document.body.classList.toggle('tpl-ro',!tplEdit);
+  })
   .catch(()=>{});
+/* Powrót do aplikacji: `?back=/handlowy/leady/N` (karta szansy). Tylko ścieżka tej samej aplikacji — bez
+   schematu i bez „//” (otwarte przekierowanie). Przycisk wstawia blok po definicji ikon (ico()). */
+const BACK_URL=(()=>{const b=new URLSearchParams(location.search).get('back')||'';return /^\/(?![\/\\])[A-Za-z0-9\/_\-?=&.%]*$/.test(b)?b:'';})();
 const PALETTE = ["#22d3ee","#f59e0b","#34d399","#a78bfa","#f472b6","#fb7185","#60a5fa","#facc15","#4ade80","#f97316"];
 const CAM_COLOR = "#22d3ee"; // jednolity kolor wszystkich kamer (można zmienić na pojedynczej)
 
@@ -1515,7 +1549,7 @@ Object.keys(bases).forEach((k,i)=>{const o=document.createElement('option');o.va
 {const o=document.createElement('option');o.value=BASE_NONE;o.textContent='Samodzielny (bez mapy)';baseSel.appendChild(o);}
 let currentBase = bases[Object.keys(bases)[0]].addTo(map);
 function setBase(key){
-  if(!bases[key]&&key!==BASE_NONE)return;
+  if(!Object.prototype.hasOwnProperty.call(bases,key)&&key!==BASE_NONE)return;   // D5-2: „constructor”/„__proto__” to nie podkład
   if(currentBase){map.removeLayer(currentBase);currentBase=null;}
   if(key!==BASE_NONE)currentBase=bases[key].addTo(map);
   map.getContainer().classList.toggle('base-standalone',key===BASE_NONE);
@@ -1635,15 +1669,167 @@ const ICON={
  maximize:'<svg viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>',
  grip:'<svg viewBox="0 0 24 24"><circle cx="9" cy="6" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="6" r="1.4" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="9" cy="18" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="18" r="1.4" fill="currentColor" stroke="none"/></svg>',
  lock:'<svg viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
+ arrowLeft:'<svg viewBox="0 0 24 24"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg>',
  lockOpen:'<svg viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>'
 };
 function ico(k,cls){return '<span class="ico '+(cls||'')+'">'+(ICON[k]||'')+'</span>';}
+/* Faza 3: „← Szansa” w nagłówku, gdy designer otwarto z karty szansy (?back=). Przed wyjściem dopycha
+   bieżący stan na serwer (autozapis ma 600 ms zwłoki — bez tego ostatnia zmiana mogłaby przepaść). */
+if(BACK_URL){
+  const a=document.createElement('a');
+  a.className='btn back-btn no-print'; a.id='btnBack'; a.href=BACK_URL;
+  a.title='Wróć do karty szansy (projekt zapisuje się sam)';
+  a.innerHTML=ico('arrowLeft')+' Szansa';
+  a.addEventListener('click',async e=>{
+    e.preventDefault();
+    try{
+      if(SERVER&&READY&&!READONLY&&!_printing){   // D5-1: tylko podgląd = żadnego PUT
+        clearTimeout(srvTimer);
+        const body=JSON.stringify(serialize());
+        if(body!==lastSrv){
+          lastSrv=body;
+          await Promise.race([
+            fetch('/api/monitoring/'+PROJECT_ID+'/data',{method:'PUT',headers:{'Content-Type':'application/json'},body}),
+            new Promise(r=>setTimeout(r,3000)),
+          ]);
+        }
+      }
+    }catch(_){}
+    location.href=BACK_URL;
+  });
+  const h1=document.querySelector('header h1');
+  if(h1)h1.parentNode.insertBefore(a,h1);
+}
 // Ucieczka HTML dla danych projektu (nazwy kamer/grup/obszarów, etykiety) — trafiają do innerHTML i dymków Leaflet,
 // a projekt jedzie z serwera, więc każdy, kto go otworzy, wykonałby wstrzyknięty skrypt. Wszędzie, gdzie tekst
 // użytkownika ląduje w stringu HTML, ma przejść przez esc().
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 // Kolor z zapisu może być czymkolwiek (JSON z pliku/serwera) — do atrybutu style wpuszczamy tylko hex (#rgb/#rrggbb/#rrggbbaa).
-const safeColor=(c,dflt)=>/^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(c||'')?c:(dflt||PALETTE[0]);
+const safeColor=(c,dflt)=>/^#([0-9a-f]{3,4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(typeof c==='string'?c:'')?c:(dflt||PALETTE[0]);
+/* K4-1 (R5): stan projektu (serwer, plik JSON, wersja, historia) i szablony kamer RZUTUJEMY na oczekiwane typy, zanim
+   cokolwiek trafi do DOM: liczby → skończone liczby w zakresie, identyfikatory → [A-Za-z0-9_-], kolory → hex, typy →
+   tylko znane klucze. Druga linia obrony to esc() przy KAŻDYM wstawieniu do HTML (także pól „liczbowych”). */
+const hasKey=(o,k)=>typeof k==='string'&&Object.prototype.hasOwnProperty.call(o,k);
+const numOr=(v,dflt,min,max)=>{
+  const n=typeof v==='number'?v:(typeof v==='string'&&v.trim()!==''?Number(v):NaN);
+  if(!Number.isFinite(n))return dflt;
+  return Math.min(max,Math.max(min,n));
+};
+const strOr=(v,dflt,max)=>typeof v==='string'?v.slice(0,max||2000):(typeof v==='number'&&Number.isFinite(v)?String(v):dflt);
+const ID_RE=/^[A-Za-z0-9_-]{1,64}$/;
+// liczby całkowite ≥ 0 zostają liczbami (stare zapisy), reszta = string z bezpiecznego alfabetu; inaczej dflt
+const safeId=(v,dflt)=>{
+  if(typeof v==='number')return Number.isInteger(v)&&v>=0?v:dflt;
+  return typeof v==='string'&&ID_RE.test(v)?v:dflt;
+};
+const safeLatLng=p=>{
+  if(!Array.isArray(p)&&!(p&&typeof p==='object'))return null;
+  const la=numOr(Array.isArray(p)?p[0]:p.lat,NaN,-90,90), ln=numOr(Array.isArray(p)?p[1]:p.lng,NaN,-180,180);
+  return Number.isFinite(la)&&Number.isFinite(ln)?[la,ln]:null;
+};
+const safePts=a=>Array.isArray(a)?a.slice(0,20000).map(safeLatLng).filter(Boolean):[];
+const optNum=(v,dflt,min,max)=>v===null?null:numOr(v,dflt,min,max);   // optyka: null = „puste pole” (jak dotąd)
+function sanitizeCamera(c,i){
+  if(!c||typeof c!=='object')return null;
+  const ll=safeLatLng(c); if(!ll)return null;
+  const type=hasKey(TYPE_META,c.type)?c.type:'bullet';
+  return {
+    id:safeId(c.id,'c'+i+'_'+Math.random().toString(36).slice(2,8)),
+    num:numOr(c.num,i+1,-1e6,1e6),
+    name:strOr(c.name,'K'+(i+1),200),
+    type, lat:ll[0], lng:ll[1],
+    az:numOr(c.az,0,-3600,3600),
+    fov:numOr(c.fov,type==='pano'?360:90,1,360),
+    range:numOr(c.range,20,0,5000),
+    height:numOr(c.height,3,0,1000),
+    mpx:optNum(c.mpx,CAM_DEFAULTS.mpx,0,1000),
+    focal:optNum(c.focal,CAM_DEFAULTS.focal,0,10000),
+    sensor:hasKey(SENSORS,c.sensor)?c.sensor:CAM_DEFAULTS.sensor,
+    dori:hasKey(DORI,c.dori)?c.dori:CAM_DEFAULTS.dori,
+    ir:numOr(c.ir,CAM_DEFAULTS.ir,0,10000),
+    sky:numOr(c.sky,CAM_DEFAULTS.sky,-100,100),
+    tilt:numOr(c.tilt,CAM_DEFAULTS.tilt,-90,90),
+    tiltAuto:c.tiltAuto!==false,
+    model:strOr(c.model,'',200), notes:strOr(c.notes,'',5000),
+    color:safeColor(c.color,CAM_COLOR),
+    perimeterZone:(v=>v==null?undefined:String(v))(safeId(c.perimeterZone,null)),
+    group:(v=>v==null?null:String(v))(safeId(c.group,null)),
+  };
+}
+function sanitizePoint(p,i,forceType){
+  if(!p||typeof p!=='object')return null;
+  const ll=safeLatLng(p); if(!ll)return null;
+  const type=forceType||(hasKey(POINT_TYPES,p.type)?p.type:'nvr');
+  return {id:safeId(p.id,type+'_'+i),num:numOr(p.num,i+1,0,1e6),type,name:strOr(p.name,POINT_TYPES[type].name,200),lat:ll[0],lng:ll[1]};
+}
+function sanitizeOvMeta(m){
+  if(!m||typeof m!=='object'||Array.isArray(m))return null;
+  const o={};
+  for(const k of Object.keys(m)){
+    const v=m[k];
+    if(typeof v==='number')o[k]=Number.isFinite(v)?v:null;
+    else if(typeof v==='boolean'||v===null)o[k]=v;
+    else if(typeof v==='string')o[k]=v.slice(0,200);
+    else if(Array.isArray(v))o[k]=v.slice(0,4).map(x=>numOr(x,0,-1e9,1e9));
+  }
+  for(const k of ['imgW','imgH','mppImage','scaleDenom','widthM','heightM'])if(k in o)o[k]=numOr(o[k],null,0,1e9);
+  if('sheetMM' in o&&!(Array.isArray(o.sheetMM)&&o.sheetMM.length===2))o.sheetMM=null;
+  return o;
+}
+function sanitizeOverlay(o){
+  if(!o||typeof o!=='object')return null;
+  if(typeof o.data!=='string'||!/^data:image\/(png|jpe?g|webp|gif);base64,/i.test(o.data))return null;
+  const sw=safeLatLng(o.sw), ne=safeLatLng(o.ne); if(!sw||!ne)return null;
+  return {name:strOr(o.name,'Plan',300),data:o.data,sw,ne,rotation:numOr(o.rotation,0,-360,360),opacity:numOr(o.opacity,0.7,0,1),
+    visible:o.visible!==false,locked:o.locked===true,meta:sanitizeOvMeta(typeof o.meta==='string'?(()=>{try{return JSON.parse(o.meta);}catch(_){return null;}})():o.meta)};
+}
+function sanitizeTemplate(t){
+  if(!t||typeof t!=='object')return null;
+  const id=safeId(t.id,null); if(id==null)return null;
+  const type=hasKey(TYPE_META,t.type)?t.type:'bullet';
+  return {...t,id,type,name:strOr(t.name,'',200),manufacturer:strOr(t.manufacturer,'',200),resolution:strOr(t.resolution,'',100),
+    notes:strOr(t.notes,'',2000),fov:numOr(t.fov,90,1,360),range:numOr(t.range,20,0,5000),height:numOr(t.height,3,0,1000),
+    mpx:t.mpx==null?null:numOr(t.mpx,null,0,1000),focal:t.focal==null?null:numOr(t.focal,null,0,10000),
+    sensor:hasKey(SENSORS,t.sensor)?t.sensor:null,ir:t.ir==null?null:numOr(t.ir,null,0,10000),color:safeColor(t.color,CAM_COLOR)};
+}
+function sanitizeState(d){
+  if(!d||typeof d!=='object'||Array.isArray(d))d={};
+  const arr=v=>Array.isArray(v)?v:[];
+  const o={};
+  const c=safeLatLng(d.center); if(c){o.center=c;o.zoom=numOr(d.zoom,DEFAULT_ZOOM,1,22);}
+  if(typeof d.base==='string'&&(hasKey(bases,d.base)||d.base===BASE_NONE))o.base=d.base;   // D5-2
+  const s=d.seq&&typeof d.seq==='object'?d.seq:{};
+  const pt={}; if(s.pt&&typeof s.pt==='object')Object.keys(POINT_TYPES).forEach(k=>{if(s.pt[k]!=null)pt[k]=numOr(s.pt[k],0,0,1e9);});
+  o.seq={cam:numOr(s.cam,0,0,1e9),pt,zone:numOr(s.zone,0,0,1e9),grp:s.grp==null?undefined:numOr(s.grp,0,0,1e9)};
+  o.info=d.info==null?undefined:strOr(d.info,'',100000);   // brak → opis domyślny w loadState; '' zostaje pustym
+  o.pricePerM=(d.pricePerM===''||d.pricePerM==null)?'':numOr(d.pricePerM,'',0,1e6);
+  o.slack=numOr(d.slack,10,0,1000);
+  const pin=d.objPin&&safeLatLng(d.objPin);
+  o.objPin=pin?{lat:pin[0],lng:pin[1],address:strOr(d.objPin.address,'',500)}:null;
+  o.autoRenumber=d.autoRenumber!==false;
+  const lt=d.layerToggles&&typeof d.layerToggles==='object'?d.layerToggles:{};
+  o.layerToggles={analytics:lt.analytics!==false,visibility:lt.visibility!==false,blind:lt.blind!==false};
+  o.camNoneCollapsed=!!d.camNoneCollapsed;
+  o.camGroups=arr(d.camGroups).map((g,i)=>g&&typeof g==='object'&&safeId(g.id,null)!=null?{id:String(g.id),name:strOr(g.name,'Grupa',200),color:safeColor(g.color),collapsed:!!g.collapsed}:null).filter(Boolean);
+  o.cameras=arr(d.cameras).map(sanitizeCamera).filter(Boolean);
+  o.points=arr(d.points).map((p,i)=>sanitizePoint(p,i)).filter(Boolean);
+  o.nvrs=arr(d.nvrs).map((p,i)=>sanitizePoint(p,i,'nvr')).filter(Boolean);
+  o.cables=arr(d.cables).map((k,i)=>{
+    if(!k||typeof k!=='object')return null;
+    const pts=safePts(k.pts); if(pts.length<2)return null;
+    return {id:safeId(k.id,'k'+i),label:strOr(k.label,'Odcinek '+(i+1),300),len:numOr(k.len,0,0,1e7),pts};
+  }).filter(Boolean);
+  o.zones=arr(d.zones).map((z,i)=>{
+    if(!z||typeof z!=='object')return null;
+    const pts=safePts(z.pts); if(pts.length<3)return null;
+    return {id:String(safeId(z.id,'z'+i+'_'+Math.random().toString(36).slice(2,8))),kind:z.kind==='main'?'main':'side',name:strOr(z.name,'Obszar '+(i+1),300),
+      color:safeColor(z.color,ZONE_PALETTE[i%ZONE_PALETTE.length]),pts,area:numOr(z.area,null,0,1e13)};
+  }).filter(Boolean);
+  if(Array.isArray(d.overlays))o.overlays=d.overlays.map(sanitizeOverlay).filter(Boolean);
+  const pm=d.perim&&typeof d.perim==='object'?d.perim:null;
+  o.perim=pm?{tpl:String(safeId(pm.tpl,'')),zone:String(safeId(pm.zone,'')),overlap:String(numOr(pm.overlap,0,-90,80)),mode:pm.mode==='fewer'?'fewer':'overlap'}:null;
+  return o;
+}
 const TYPE_META={bullet:{label:'Tubowa',icon:'bullet'},dome:{label:'Kopułka',icon:'dome'},ptz:{label:'PTZ',icon:'ptz'},pano:{label:'360°',icon:'pano'},lpr:{label:'LPR',icon:'lpr'}};
 const typeMeta=c=>TYPE_META[c&&c.type]||TYPE_META.bullet;   // nieznany typ ze starego zapisu => jak tubowa (bez wyjątku na .icon)
 /* Owija input[type=number] w kompaktowy stepper (−/+), sufiks jednostki, kółko myszy, Enter=zatwierdź/Esc=przywróć.
@@ -1869,18 +2055,19 @@ function camIcon(cam){
   const pt=cam._petal||null;
   if(pt&&pt.count){   // reprezentant zwiniętej grupy (>4) => kółeczko z liczbą kamer (ten sam format numeru co pinezki)
     return L.divIcon({className:'',iconSize:[26,26],iconAnchor:[13,13],
-      html:`<div class="cam-cluster" title="${pt.count} kamer w tym miejscu — przybliż, aby rozłożyć" style="background:${cam.color}"><span>${pt.count}</span></div>`});
+      html:`<div class="cam-cluster" title="${esc(pt.count)} kamer w tym miejscu — przybliż, aby rozłożyć" style="background:${safeColor(cam.color,CAM_COLOR)}"><span>${esc(pt.count)}</span></div>`});
   }
   // Klaster: PRZESUŃ (translate) całą łezkę pionowo w stronę SWOJEJ kamery — liczy się bliskość korpusu, nie obrót czubka.
   // Pojedyncza: obrót wrappera wokół czubka (transform-origin 12px 28.97px z CSS), by numer uciekał OD pola widzenia.
   let wrap='', txtRot=45;
-  if(pt&&(pt.tx||pt.ty)){ wrap=`transform:translate(${pt.tx}px,${pt.ty}px);`; txtRot=45; }
-  else if(pt&&pt.theta){ wrap=`transform:rotate(${pt.theta}deg);`; txtRot=45-pt.theta; }
+  if(pt&&(pt.tx||pt.ty)){ wrap=`transform:translate(${+pt.tx||0}px,${+pt.ty||0}px);`; txtRot=45; }
+  else if(pt&&pt.theta){ wrap=`transform:rotate(${+pt.theta||0}deg);`; txtRot=45-(+pt.theta||0); }
   const sel=cam===selected;   // wybrana kamera => pełny kolor (obrys=wypełnienie), inaczej biały obrys
-  const pinStyle=`background:${cam.color}`+(sel?`;border-color:${cam.color};color:${cam.color}`:'');
+  const col=safeColor(cam.color,CAM_COLOR);   // K4-1: do atrybutu style tylko hex
+  const pinStyle=`background:${col}`+(sel?`;border-color:${col};color:${col}`:'');
   // iconAnchor y=28.97 (a nie 24) => czubek kropli (transform-origin) leży DOKŁADNIE na pozycji kamery = dziobie stożka
   return L.divIcon({className:'',iconSize:[24,24],iconAnchor:[12,28.97],
-    html:`<div class="cam-flower" style="${wrap}"><div class="cam-pin${sel?' sel':''}" style="${pinStyle}"><span style="transform:rotate(${txtRot}deg)">${cam.num}</span></div></div>`});
+    html:`<div class="cam-flower" style="${wrap}"><div class="cam-pin${sel?' sel':''}" style="${pinStyle}"><span style="transform:rotate(${txtRot}deg)">${esc(cam.num)}</span></div></div>`});
 }
 /* ====== UKŁAD „KWIATKA" + PŁYNNE ZWIJANIE DO KULKI ====== */
 // Pokaż jako płatek pod kątem „theta". Gdy pinezka już istnieje — animujemy sam transform (bez przebudowy DOM);
@@ -2701,10 +2888,10 @@ function refreshList(){
     const tr=document.createElement('tr'); tr.className='trow'+(hidden?' hid-grp':'')+(camSel.has(c.id)?' msel':''); tr.dataset.cam=c.id;
     const vr=visRange(c);   // zasięg widoczności (kalkulowany) — „—" gdy brak danych optyki
     const night=(vr!=null&&+c.ir>0)?Math.min(vr,Math.round(+c.ir)):null;   // noc = min(kryterium, IR)
-    tr.innerHTML=`<td style="white-space:nowrap"><span class="cdrag" data-grip title="Przeciągnij: do grupy lub na inne miejsce listy">${ico('grip')}</span><span class="swatch" style="background:${esc(c.color)}"></span>${c.num}</td>`+
-      `<td class="cam-name" title="${esc(c.name)}">${esc(c.name)}</td><td class="type-cell" title="${typeMeta(c).label}">${ico(typeMeta(c).icon,'type-ico')}</td>`+
-      `<td class="num">${c.type==='pano'?'360°':c.fov+'°'}</td>`+
-      `<td class="num" title="Zasięg analityki (projektowany) / widoczność (kalkulowana) · księżyc = zasięg nocny (IR)">${c.range} m<div style="font-size:10px;color:var(--muted);font-weight:400">${vr==null?'—':vr+' m'+(night!=null&&night<vr?' <span style="color:var(--accent2)">'+ico('moon')+night+'</span>':'')}</div></td>`+
+    tr.innerHTML=`<td style="white-space:nowrap"><span class="cdrag" data-grip title="Przeciągnij: do grupy lub na inne miejsce listy">${ico('grip')}</span><span class="swatch" style="background:${esc(safeColor(c.color,CAM_COLOR))}"></span>${esc(c.num)}</td>`+
+      `<td class="cam-name" title="${esc(c.name)}">${esc(c.name)}</td><td class="type-cell" title="${esc(typeMeta(c).label)}">${ico(typeMeta(c).icon,'type-ico')}</td>`+
+      `<td class="num">${c.type==='pano'?'360°':esc(c.fov)+'°'}</td>`+
+      `<td class="num" title="Zasięg analityki (projektowany) / widoczność (kalkulowana) · księżyc = zasięg nocny (IR)">${esc(c.range)} m<div style="font-size:10px;color:var(--muted);font-weight:400">${vr==null?'—':esc(vr)+' m'+(night!=null&&night<vr?' <span style="color:var(--accent2)">'+ico('moon')+esc(night)+'</span>':'')}</div></td>`+
       `<td style="text-align:right;white-space:nowrap"><span class="del-x" title="Usuń kamerę" data-del>${ico('close')}</span></td>`;
     tr.onmousedown=e=>{if(e.shiftKey)e.preventDefault();};   // Shift+klik nie ma zaznaczać tekstu
     tr.oncontextmenu=e=>{
@@ -2750,8 +2937,8 @@ function refreshList(){
 /* ============ PUNKTY (NVR / szlaban / budka) ============ */
 function delPoint(p){map.removeLayer(p.marker);points=points.filter(x=>x!==p);refreshPoints();save();}
 function drawPoint(p){
-  const t=POINT_TYPES[p.type]||POINT_TYPES.nvr;
-  const m=L.marker([p.lat,p.lng],{icon:L.divIcon({className:'',iconSize:[26,26],iconAnchor:[13,13],html:`<div class="pt-pin" style="background:${t.bg}">${ico(t.icon)}</div>`}),draggable:true,autoPan:false}).addTo(map);
+  const t=(Object.prototype.hasOwnProperty.call(POINT_TYPES,p.type)&&POINT_TYPES[p.type])||POINT_TYPES.nvr;
+  const m=L.marker([p.lat,p.lng],{icon:L.divIcon({className:'',iconSize:[26,26],iconAnchor:[13,13],html:`<div class="pt-pin" style="background:${t.bg}">${ico(t.icon)}</div>`}),   /* t = stała POINT_TYPES (hasOwnProperty) */draggable:true,autoPan:false}).addTo(map);
   m.bindTooltip(esc(p.name),{permanent:true,direction:'top',offset:[0,-14],className:'cam-label'});
   m.on('dragend',e=>{const q=e.target.getLatLng();p.lat=q.lat;p.lng=q.lng;save();});
   m.on('contextmenu',ev=>{L.DomEvent.stop(ev);uiConfirm('Usunąć: '+p.name+'?',{danger:true}).then(ok=>{if(ok)delPoint(p);});});
@@ -2771,7 +2958,7 @@ function refreshPoints(){
   const _cS=points.filter(p=>p.type==='szlaban').length,_cB=points.filter(p=>p.type==='budka').length,_cN=points.filter(p=>p.type==='nvr').length;
   if(el('ptCntSzlaban'))el('ptCntSzlaban').textContent=_cS; if(el('ptCntBudka'))el('ptCntBudka').textContent=_cB; if(el('ptCntNvr'))el('ptCntNvr').textContent=_cN;
   points.forEach(p=>{
-    const t=POINT_TYPES[p.type]||POINT_TYPES.nvr;
+    const t=(Object.prototype.hasOwnProperty.call(POINT_TYPES,p.type)&&POINT_TYPES[p.type])||POINT_TYPES.nvr;
     const tr=document.createElement('tr'); tr.className='trow';
     tr.onclick=(e)=>{if(e.target.closest('input,.del-x'))return;map.panTo([p.lat,p.lng]);};
     const td1=document.createElement('td'); td1.innerHTML=`<span class="pt-dot" style="background:${t.bg}">${ico(t.icon)}</span>`;
@@ -2829,7 +3016,7 @@ function refreshCable(){
   cables.forEach(c=>{
     const withS=Math.round(c.len*(1+slack)); tot+=c.len; totS+=withS;
     const tr=document.createElement('tr'); tr.className='trow';
-    tr.innerHTML=`<td>${esc(c.label)}</td><td class="num">${c.len} m</td><td class="num">${withS} m</td><td><span class="del-x" title="Usuń odcinek">${ico('close')}</span></td>`;
+    tr.innerHTML=`<td>${esc(c.label)}</td><td class="num">${esc(c.len)} m</td><td class="num">${esc(withS)} m</td><td><span class="del-x" title="Usuń odcinek">${ico('close')}</span></td>`;
     tr.onclick=e=>{if(e.target.closest('.del-x'))return; map.fitBounds(c.line.getBounds().pad(.3));};
     tr.querySelector('.del-x').onclick=(e)=>{e.stopPropagation();map.removeLayer(c.line);cables=cables.filter(x=>x!==c);refreshCable();save();};
     tb.appendChild(tr);
@@ -2951,7 +3138,7 @@ function zoneRow(z){
   inp.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();inp.blur();}else if(e.key==='Escape'){e.preventDefault();inp.value=z.name;z.poly.setTooltipContent(zoneTooltip(z));inp.blur();}});
   td1.appendChild(grip); td1.appendChild(sw); td1.appendChild(inp);
   const td2=document.createElement('td'); td2.className='num'; td2.style.cursor='pointer';
-  td2.innerHTML=`${fmtArea(z.area)}<div style="font-size:10px;color:var(--muted);font-weight:400">obwód ${fmtLen(zonePerimeter(z.pts))}</div>`;
+  td2.innerHTML=`${esc(fmtArea(z.area))}<div style="font-size:10px;color:var(--muted);font-weight:400">obwód ${fmtLen(zonePerimeter(z.pts))}</div>`;
   td2.onclick=()=>{selectZone(z);map.fitBounds(z.poly.getBounds().pad(.2));};
   const td3=document.createElement('td'); const x=document.createElement('span'); x.className='del-x'; x.innerHTML=ico('close'); x.title='Usuń obszar';
   x.onclick=()=>deleteZone(z,false);
@@ -3000,7 +3187,7 @@ function ovEffectiveDenom(ov){
   if(!ov.meta||!ov.meta.imgW||!ov.meta.sheetMM||!ov.meta.mppImage)return null;
   return ov.meta.mppImage*ov.meta.imgW*1000/ov.meta.sheetMM[0];
 }
-const parseOvMeta=s=>{try{const m=typeof s==='string'?JSON.parse(s):s;return m&&typeof m==='object'?m:null;}catch(e){return null;}};
+const parseOvMeta=s=>{try{const m=typeof s==='string'?JSON.parse(s):s;return sanitizeOvMeta(m);}catch(e){return null;}};   // K4-1: liczby rzutowane
 /* lekki toast (komunikaty nieblokujące — np. wynik kalibracji) */
 let _toastEl=null,_toastTimer=null;
 function showToast(msg,ms){
@@ -3227,6 +3414,7 @@ function toggleOverlayVisible(ov){
   persistOverlay(ov,{visible:1});
 }
 function deleteOverlay(ov){
+  if(READONLY)return;   // D5-1: obrona w głąb (przyciski i tak ukryte)
   if(SERVER&&ov.dbId) fetch('/api/monitoring/overlays/'+ov.dbId,{method:'DELETE'}).then(r=>markStatus(r.ok)).catch(()=>markStatus(false));
   if(ov.layer)map.removeLayer(ov.layer);
   overlays=overlays.filter(x=>x!==ov);
@@ -3317,6 +3505,7 @@ function addOverlayFromImage(name,dataURL,imgW,imgH,atLL,meta){
   overlays.push(ov); drawOverlay(ov); createOverlayRecord(ov);
   selectOverlay(ov); save();
   if(realScale) map.fitBounds(L.latLngBounds(ov.sw,ov.ne).pad(.15));
+  return ov;
 }
 /* pdf.js: worker z tego samego origin (blob) — unika blokady cross-origin Worker; fallback: fake worker */
 if(window.pdfjsLib){
@@ -3325,7 +3514,31 @@ if(window.pdfjsLib){
     .then(t=>{pdfjsLib.GlobalWorkerOptions.workerSrc=URL.createObjectURL(new Blob([t],{type:'application/javascript'}));})
     .catch(()=>{pdfjsLib.GlobalWorkerOptions.workerSrc='https://unpkg.com/pdfjs-dist@3.11.174/build/pdf.worker.min.js';});
 }
-const isPlanFile=f=>!!f&&(/^image\//.test(f.type)||f.type==='application/pdf'||/\.(pdf|dwg)$/i.test(f.name));
+const PLAN_IMG_EXT=/\.(jpe?g|jfif|png|webp|gif|bmp|avif|tiff?|hei[cf])$/i;
+const isPlanFile=f=>!!f&&(/^image\//.test(f.type)||f.type==='application/pdf'||/\.(pdf|dwg)$/i.test(f.name)||PLAN_IMG_EXT.test(f.name));
+/* rozpoznanie typu pliku planu po SYGNATURZE (pierwsze bajty) — rozszerzenie i MIME bywają mylące.
+   Zwraca 'pdf'|'dwg'|'jpeg'|'png'|'gif'|'webp'|'bmp'|'tiff'|'heic'|'avif'|null */
+async function sniffPlanFile(f){
+  let b;
+  try{ b=new Uint8Array(await f.slice(0,32).arrayBuffer()); }catch(e){ return null; }
+  const s=(a,n)=>String.fromCharCode.apply(null,b.subarray(a,a+n));
+  if(b.length<4)return null;
+  if(s(0,4)==='%PDF')return 'pdf';
+  if(s(0,4)==='AC10')return 'dwg';
+  if(b[0]===0xFF&&b[1]===0xD8&&b[2]===0xFF)return 'jpeg';
+  if(b[0]===0x89&&s(1,3)==='PNG')return 'png';
+  if(s(0,4)==='GIF8')return 'gif';
+  if(s(0,4)==='RIFF'&&s(8,4)==='WEBP')return 'webp';
+  if(s(0,2)==='BM')return 'bmp';
+  if((b[0]===0x49&&b[1]===0x49&&b[2]===0x2A&&b[3]===0)||(b[0]===0x4D&&b[1]===0x4D&&b[2]===0&&b[3]===0x2A))return 'tiff';
+  if(s(4,4)==='ftyp'){
+    const brand=s(8,4);
+    if(/^avi[fs]$/.test(brand))return 'avif';
+    if(/^(hei[cfmsx]|hev[cmsx]|mif1|msf1)$/.test(brand))return 'heic';
+  }
+  return null;
+}
+const PLAN_FMT_LABEL={jpeg:'JPG',png:'PNG',gif:'GIF',webp:'WEBP',bmp:'BMP',tiff:'TIFF',heic:'HEIC',avif:'AVIF'};
 const planName=f=>(f.name||'Plan').replace(/\.[^.]+$/,'')||'Plan';
 /* ——— OVERLAY POSTĘPU importu planu: pokazywany NATYCHMIAST, etapy na bieżąco, Anuluj przerywa pipeline.
    Determinowany pasek 0–100% na ważonych etapach (PDF: wczytywanie 0–15, render+skala 15–35, kompresja 35–100).
@@ -3470,32 +3683,103 @@ async function compressCanvasAsync(cv,token,onStep){
   return null;
 }
 const compressStage=(n,bytes)=>planProgStage('Kompresja… (próba '+n+', '+(bytes/1048576).toFixed(1)+' MB)');
-/* obraz (JPG/PNG/…): skalowanie na canvasie do 1800 px dłuższego boku, potem WebP (async + postęp) */
-async function loadImagePlan(f,atLL){
+/* dialog po wczytaniu planu z obrazu: obraz nie niesie skali → opcjonalna szerokość w terenie [m],
+   wybór „jako mapa (samodzielny)” / „na satelitę”; bez szerokości od razu kalibracja 2-punktowa.
+   Zwraca {standalone:bool, widthM:number|null} albo null (Anuluj). */
+function uiImagePlanDialog(info){
+  return new Promise(resolve=>{
+    const overlay=document.createElement('div'); overlay.className='modal-overlay';
+    const card=document.createElement('div'); card.className='modal-card';
+    card.innerHTML='<div class="modal-hero"><span class="modal-ico" data-kind="info">'+ico('map')+'</span>'
+      +'<div class="modal-htext"><h4>Plan z obrazu</h4>'
+      +'<div class="modal-msg"></div></div></div>'
+      +'<label style="display:block;margin-top:.7rem;font-size:11px;color:var(--muted)">Szerokość planu w terenie [m] — opcjonalnie</label>'
+      +'<input class="modal-input" type="text" inputmode="decimal" placeholder="np. 120 (puste = kalibracja 2 punktami)" style="margin-top:.25rem">'
+      +'<div style="margin-top:.55rem;font-size:11px;color:var(--muted);line-height:1.45">Obraz nie zawiera skali. Bez podanej szerokości po umieszczeniu kliknij 2 punkty o znanej odległości (np. końce wymiaru) i wpisz ją w metrach.</div>'
+      +'<div class="modal-actions" style="flex-wrap:wrap"></div>';
+    card.querySelector('.modal-msg').textContent=info;
+    const input=card.querySelector('.modal-input');
+    const actions=card.querySelector('.modal-actions');
+    let done=false;
+    const close=v=>{if(done)return;done=true;document.removeEventListener('keydown',onKey,true);overlay.remove();resolve(v);};
+    const readW=()=>{const t=String(input.value||'').trim().replace(',','.'); if(!t)return {w:null}; const w=parseFloat(t);
+      if(!(w>0&&w<100000)){input.focus();input.select();return null;} return {w};};
+    const asMap=document.createElement('button'); asMap.className='btn primary'; asMap.style.cssText='width:100%;margin-top:.6rem';
+    asMap.innerHTML=ico('map')+' Użyj jako mapy (tryb samodzielny)';
+    asMap.title='Wyłącz podkład satelitarny — pracujesz na samym planie';
+    asMap.onclick=()=>{const r=readW(); if(r)close({standalone:true,widthM:r.w});};
+    actions.parentNode.insertBefore(asMap,actions);
+    const cancel=document.createElement('button'); cancel.className='btn'; cancel.textContent='Anuluj'; cancel.onclick=()=>close(null);
+    const onSat=document.createElement('button'); onSat.className='btn'; onSat.textContent='Nałóż na mapę satelitarną';
+    onSat.title='Zostaw podkład — plan dopasujesz do zdjęcia satelitarnego (przesuwanie, obrót, przezroczystość)';
+    onSat.onclick=()=>{const r=readW(); if(r)close({standalone:false,widthM:r.w});};
+    actions.appendChild(cancel); actions.appendChild(onSat);
+    const onKey=e=>{
+      if(e.key==='Escape'){e.preventDefault();e.stopPropagation();close(null);}
+      else if(e.key==='Enter'){e.preventDefault();asMap.click();}
+    };
+    document.addEventListener('keydown',onKey,true);
+    overlay.addEventListener('mousedown',e=>{if(e.target===overlay)close(null);});
+    overlay.appendChild(card); document.body.appendChild(overlay);
+    requestAnimationFrame(()=>input.focus());
+  });
+}
+const PLAN_IMG_MAX_BYTES=60*1024*1024;
+/* obraz (JPG/PNG/WEBP/GIF/BMP/AVIF; TIFF/HEIC gdy przeglądarka umie) jako PLAN: progi rozdzielczości jak render PDF
+   (dłuższy bok ≤ 7000 px, ≤ 16 Mpx), białe tło pod przezroczystością, WebP (async + postęp), potem dialog trybu.
+   Orientacja EXIF: <img> + drawImage stosują image-orientation:from-image, naturalWidth/Height są już po obrocie. */
+async function loadImagePlan(f,atLL,fmt){
+  const label=PLAN_FMT_LABEL[fmt]||'obraz';
+  if(f.size>PLAN_IMG_MAX_BYTES){uiAlert('Plik jest za duży ('+(f.size/1048576).toFixed(0)+' MB, limit 60 MB). Zapisz plan w mniejszej rozdzielczości.');return;}
   const token={cancelled:false};
-  planProgShow('Import obrazu',token);
+  planProgShow('Import planu z obrazu ('+label+')',token);
+  let objUrl=null;
   try{
-    planProgStage('Wczytywanie obrazu…'); planProgRange(0,25); planProgDrift(400); await uiFrame();
-    const dataURL=await new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(r.result);r.onerror=()=>rej(new Error('nie udało się odczytać pliku'));r.readAsDataURL(f);});
-    const img=new Image();
-    await new Promise((res,rej)=>{img.onload=res;img.onerror=()=>rej(new Error('nieobsługiwany lub uszkodzony obraz'));img.src=dataURL;});
+    planProgStage('Wczytywanie obrazu…'); planProgRange(0,25); planProgDrift(Math.max(400,f.size/1048576*120)); await uiFrame();
+    objUrl=URL.createObjectURL(f);
+    const img=new Image(); img.decoding='async';
+    try{ await new Promise((res,rej)=>{img.onload=res;img.onerror=()=>rej(new Error('decode'));img.src=objUrl;}); }
+    catch(e){
+      const why=(fmt==='tiff'||fmt==='heic')
+        ?'Ta przeglądarka nie odczytuje formatu '+label+'. Zapisz plan jako JPG lub PNG (np. „Zapisz jako” / „Eksportuj” w przeglądarce zdjęć) i wczytaj ponownie.'
+        :'Plik '+label+' jest uszkodzony albo nieobsługiwany.';
+      const er=new Error(why); er.userMsg=true; throw er;
+    }
     ckCancel(token);
-    const max=1800; let w=img.naturalWidth,h=img.naturalHeight;
-    const sc=Math.min(1,max/Math.max(w,h)); w=Math.round(w*sc); h=Math.round(h*sc);
+    const ow=img.naturalWidth, oh=img.naturalHeight;
+    if(!(ow>0&&oh>0)){const er=new Error('Obraz nie ma wymiarów.');er.userMsg=true;throw er;}
+    const sc=Math.min(1,7000/Math.max(ow,oh),Math.sqrt(16e6/(ow*oh)));
+    const w=Math.max(1,Math.round(ow*sc)), h=Math.max(1,Math.round(oh*sc));
+    planProgStage(sc<1?'Zmniejszanie ('+ow+'×'+oh+' → '+w+'×'+h+' px)…':'Przygotowanie ('+w+'×'+h+' px)…'); await uiFrame();
     const cv=document.createElement('canvas'); cv.width=w; cv.height=h;
-    cv.getContext('2d').drawImage(img,0,0,w,h);
+    const cx=cv.getContext('2d',{alpha:false});
+    cx.fillStyle='#ffffff'; cx.fillRect(0,0,w,h);          // białe tło: przezroczysty PNG byłby niewidoczny na ciemnym tle trybu samodzielnego
+    cx.imageSmoothingQuality='high';
+    cx.drawImage(img,0,0,w,h);
+    URL.revokeObjectURL(objUrl); objUrl=null;
     planProgDone();   // wczytany i przeskalowany → 25%
     planProgStage('Kompresja…'); planProgRange(25,100); await uiFrame();
     const res=await compressCanvasAsync(cv,token,compressStage);
     planProgDone(); await new Promise(r=>setTimeout(r,180));   // chwila na 100%, żeby domknięcie było widoczne
     planProgHide();
     if(!res){uiAlert('Plan jest zbyt duży nawet po kompresji. Zmniejsz rozdzielczość i spróbuj ponownie.');return;}
-    addOverlayFromImage(planName(f),res.url,res.w,res.h,atLL);
+    const ans=await uiImagePlanDialog(label+' · '+ow+'×'+oh+' px'+(res.w!==ow?' (zapisany jako '+res.w+'×'+res.h+' px)':'')+'. Jak umieścić plan?');
+    if(!ans)return;   // Anuluj — bez śladów
+    const meta={sheetMM:null,scaleDenom:null,applyScale:false,mppImage:null,
+      extra:{source:'image',format:fmt||null,origW:ow,origH:oh}};
+    if(ans.widthM){meta.applyScale=true; meta.mppImage=ans.widthM/res.w; meta.extra.calibrated=true;}
+    if(ans.standalone)setBase(BASE_NONE);   // przed dodaniem planu — save() z addOverlayFromImage utrwali też nowy base
+    else if(map.getContainer().classList.contains('base-standalone'))setBase(Object.keys(bases)[0]);   // „na satelitę” z trybu samodzielnego
+    const ov=addOverlayFromImage(planName(f),res.url,res.w,res.h,atLL,meta);
+    if(!ov)return;
+    if(ans.standalone&&!ans.widthM) map.fitBounds(L.latLngBounds(ov.sw,ov.ne).pad(.1),{animate:false});
+    if(ans.widthM) showToast('Plan umieszczony w skali: szerokość '+ans.widthM+' m ('+meta.mppImage.toFixed(3)+' m/px). Skalę zawsze możesz poprawić „Kalibruj skalę”.',6000);
+    else startCalibration(ov);   // obraz bez skali → od razu kalibracja 2-punktowa (Esc pomija)
   }catch(err){
     planProgHide();
     if(err&&err.cancelled)return;
-    uiAlert('Nie udało się wczytać obrazu: '+(err&&err.message||err));
-  }finally{planProgHide();}
+    uiAlert(err&&err.userMsg?err.message:'Nie udało się wczytać obrazu: '+(err&&err.message||err));
+  }finally{if(objUrl)URL.revokeObjectURL(objUrl);planProgHide();}
 }
 /* ——— PDF (np. budowlane PZT 1:500): adaptacyjna rozdzielczość + auto-wykrycie skali z warstwy tekstowej ——— */
 /* dialog wyboru strony dla PDF wielostronicowego (select w stylu systemu; null = anuluj import) */
@@ -3505,7 +3789,7 @@ function uiPdfPageDialog(numPages){
     const card=document.createElement('div'); card.className='modal-card';
     card.innerHTML='<div class="modal-hero"><span class="modal-ico" data-kind="info">'+ico('doc')+'</span>'
       +'<div class="modal-htext"><h4>PDF wielostronicowy</h4>'
-      +'<div class="modal-msg">Plik ma '+numPages+' stron — wybierz stronę, która zostanie wczytana jako plan.</div></div></div>'
+      +'<div class="modal-msg">Plik ma '+esc(numPages)+' stron — wybierz stronę, która zostanie wczytana jako plan.</div></div></div>'
       +'<div style="margin-top:.7rem"></div><div class="modal-actions"></div>';
     const selWrap=card.children[1];
     const sel=document.createElement('select');
@@ -3540,7 +3824,7 @@ function uiPdfScaleDialog(detected,sheetMM){
     const mm=Math.round(sheetMM[0])+'×'+Math.round(sheetMM[1])+' mm';
     card.innerHTML='<div class="modal-hero"><span class="modal-ico" data-kind="info">'+ico('ruler')+'</span>'
       +'<div class="modal-htext"><h4>Skala planu</h4>'
-      +'<div class="modal-msg">'+(detected?'Wykryto skalę <b>1:'+detected+'</b>':'Nie wykryto skali w treści PDF')
+      +'<div class="modal-msg">'+(detected?'Wykryto skalę <b>1:'+esc(detected)+'</b>':'Nie wykryto skali w treści PDF')
       +' (arkusz ~'+mm+'). Umieścić plan na mapie w skali rzeczywistej?</div></div></div>'
       +'<label style="display:block;margin-top:.7rem;font-size:11px;color:var(--muted)">Mianownik skali (1 : …)</label>'
       +'<input class="modal-input" type="number" min="1" max="20000" step="1" style="margin-top:.25rem">'
@@ -3691,10 +3975,10 @@ function uiDwgScaleDialog(m){
   return new Promise(resolve=>{
     const overlay=document.createElement('div'); overlay.className='modal-overlay';
     const card=document.createElement('div'); card.className='modal-card';
-    const CONF={high:'wysoka',medium:'średnia',low:'NISKA'}[m.confidence]||m.confidence;
-    let desc='Wykryto: jednostka rysunku <b>'+m.unit+'</b> (pewność '+CONF+'), teren ~<b>'
-      +m.widthM+' × '+m.heightM+' m</b>'
-      +(m.frame?', arkusz '+m.frame.format+' w skali <b>1:'+m.frame.scale+'</b>':(m.scaleDenom?', tekst skali 1:'+m.scaleDenom:''))
+    const CONF=({high:'wysoka',medium:'średnia',low:'NISKA'})[m.confidence]||esc(m.confidence);   // K4-1: wynik analizy pliku → esc
+    let desc='Wykryto: jednostka rysunku <b>'+esc(m.unit)+'</b> (pewność '+CONF+'), teren ~<b>'
+      +esc(m.widthM)+' × '+esc(m.heightM)+' m</b>'
+      +(m.frame?', arkusz '+esc(m.frame.format)+' w skali <b>1:'+esc(m.frame.scale)+'</b>':(m.scaleDenom?', tekst skali 1:'+esc(m.scaleDenom):''))
       +'. Umieścić plan na mapie w skali rzeczywistej?';
     card.innerHTML='<div class="modal-hero"><span class="modal-ico" data-kind="info">'+ico('ruler')+'</span>'
       +'<div class="modal-htext"><h4>Wymiary planu (DWG)</h4>'
@@ -3795,13 +4079,19 @@ let planBusy=false;   // trwa przetwarzanie planu — ignoruj kolejne pliki (dro
 function loadPlanFile(f,atLL){
   if(!f)return;
   if(planBusy){showToast('Trwa przetwarzanie planu — poczekaj na zakończenie poprzedniego importu.');return;}
-  let p=null;
-  if(/\.dwg$/i.test(f.name)) p=loadDwgPlan(f,atLL);
-  else if(/^image\//.test(f.type)) p=loadImagePlan(f,atLL);
-  else if(f.type==='application/pdf'||/\.pdf$/i.test(f.name)) p=loadPdfPlan(f,atLL);
-  else{uiAlert('Wybierz obraz (JPG/PNG), plik PDF lub DWG.');return;}
-  planBusy=true;
-  Promise.resolve(p).catch(()=>{}).then(()=>{planBusy=false;});
+  planBusy=true;   // od razu — sniff jest asynchroniczny, a drugi plik nie może wejść w ten sam slot
+  const run=async()=>{
+    const kind=await sniffPlanFile(f);   // typ po SYGNATURZE, nie po rozszerzeniu
+    if(kind==='dwg') return loadDwgPlan(f,atLL);
+    if(kind==='pdf') return loadPdfPlan(f,atLL);
+    if(kind) return loadImagePlan(f,atLL,kind);
+    if(/\.dwg$/i.test(f.name)) return loadDwgPlan(f,atLL);   // starsze/nietypowe DWG — serwer i tak sprawdza sygnaturę
+    if(f.type==='application/pdf'||/\.pdf$/i.test(f.name)) return loadPdfPlan(f,atLL);   // PDF ze śmieciami przed %PDF — pdf.js je toleruje
+    uiAlert(isPlanFile(f)
+      ?'Plik „'+f.name+'” nie wygląda na obraz, PDF ani DWG (zawartość nie pasuje do rozszerzenia) — mógł zostać uszkodzony.'
+      :'Wybierz plan: PDF, DWG albo obraz (JPG, PNG, WEBP, GIF, BMP; TIFF/HEIC tylko gdy przeglądarka je obsługuje).');
+  };
+  run().catch(()=>{}).then(()=>{planBusy=false;});
 }
 
 /* ====== KALIBRACJA DWUPUNKTOWA skali planu: 2 kliknięcia na podkładzie + rzeczywista odległość [m] ====== */
@@ -3858,9 +4148,10 @@ el('planInput').onchange=e=>{const f=e.target.files[0]; e.target.value=''; loadP
   mapEl.addEventListener('dragleave',e=>{if(!hasFiles(e))return;stop(e);if(--depth<=0){depth=0;mapEl.classList.remove('plan-dropzone');}});
   mapEl.addEventListener('drop',e=>{
     if(!hasFiles(e))return; stop(e); depth=0; mapEl.classList.remove('plan-dropzone');
+    if(READONLY)return;                                   // W6: podgląd — bez importu planów
     const atLL=map.mouseEventToLatLng(e);
     const files=Array.from(e.dataTransfer.files||[]).filter(isPlanFile);
-    if(!files.length){uiAlert('Upuść obraz (JPG/PNG) lub PDF, aby dodać plan.');return;}
+    if(!files.length){uiAlert('Upuść plan: PDF, DWG albo obraz (JPG, PNG, WEBP…).');return;}
     activateTab('plans');
     files.forEach((f,i)=>loadPlanFile(f, i===0?atLL:null)); // kolejne pliki: wyśrodkowane, by się nie nakładały 1:1
   });
@@ -3877,6 +4168,7 @@ function debouncePut(ov,body){
   },400);
 }
 function persistOverlay(ov,fields){
+  if(READONLY)return;   // W6: podgląd niczego nie zapisuje
   if(SERVER){
     if(!ov.dbId)return; // POST jeszcze nie wrócił — po jego powrocie wysyłamy pełną synchronizację
     const b={};
@@ -3891,6 +4183,7 @@ function persistOverlay(ov,fields){
   }else save();
 }
 function createOverlayRecord(ov){
+  if(READONLY)return;
   if(!SERVER){save();return;}
   fetch('/api/monitoring/'+PROJECT_ID+'/overlays',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({name:ov.name,data:ov.data,swLat:ov.sw[0],swLng:ov.sw[1],neLat:ov.ne[0],neLng:ov.ne[1],rotation:ov.rotation,opacity:ov.opacity,meta:ov.meta?JSON.stringify(ov.meta):null})})
@@ -3904,14 +4197,17 @@ function loadOverlays(){
   if(!SERVER)return;
   fetch('/api/monitoring/'+PROJECT_ID+'/overlays',{cache:'no-store'}).then(r=>r.ok?r.json():Promise.reject())
     .then(j=>{(j.data||[]).forEach(o=>{
-      const ov={dbId:o.id,name:o.name,data:o.data,sw:[o.swLat,o.swLng],ne:[o.neLat,o.neLng],
-        rotation:o.rotation||0,opacity:o.opacity==null?0.7:o.opacity,visible:o.visible!==false,locked:o.locked===true,layer:null,meta:parseOvMeta(o.meta)};
+      const sw=safeLatLng([o.swLat,o.swLng]), ne=safeLatLng([o.neLat,o.neLng]);
+      if(!sw||!ne||typeof o.data!=='string'||!/^data:image\//i.test(o.data))return;   // K4-1: tylko obraz data: i liczby
+      const ov={dbId:o.id,name:strOr(o.name,'Plan',300),data:o.data,sw,ne,
+        rotation:numOr(o.rotation,0,-360,360),opacity:numOr(o.opacity,0.7,0,1),visible:o.visible!==false,locked:o.locked===true,layer:null,meta:parseOvMeta(o.meta)};
       initBaseSize(ov); overlays.push(ov); drawOverlay(ov);
     }); renderPlans();}).catch(()=>{});
 }
 
 /* ============ TRYBY ============ */
 function setMode(m){
+  if(READONLY)m=null;   // W6: w podglądzie nie ma trybów rysowania (przyciski schowane, skróty klawiszowe też nic nie robią)
   mode=m;
   document.getElementById('btnAddCam').classList.toggle('active',m==='addcam');
   document.getElementById('btnAddSzlaban').classList.toggle('active',m==='pt:szlaban');
@@ -3974,7 +4270,7 @@ document.addEventListener('contextmenu',e=>{
 document.addEventListener('keydown',e=>{
   const typing=/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
   if(e.key==='Escape'){setMode(null);deselectOverlay();return;}
-  if(typing)return;
+  if(typing||READONLY)return;   // W6: podgląd — bez skrótów edycji (Delete, obrót, tryby)
   const k=e.key.toLowerCase();
   if(k==='k')setMode(mode==='addcam'?null:'addcam');
   else if(k==='s')setMode(mode==='pt:szlaban'?null:'pt:szlaban');
@@ -4152,7 +4448,7 @@ function markStatus(ok){
 }
 let READY=false; // zapis do API dopiero po wczytaniu projektu w init() — inaczej pusty stan nadpisałby projekt
 function serverSave(){
-  if(!READY)return;
+  if(!READY||READONLY)return;
   clearTimeout(srvTimer);
   srvTimer=setTimeout(()=>{
     const body=JSON.stringify(serialize());
@@ -4161,30 +4457,30 @@ function serverSave(){
   },600);
 }
 let _printing=false;   // trwa przygotowanie wydruku — zrzuty przestawiają mapę na dziesiątki sekund, taki widok nie może trafić do zapisu
-function save(){if(_printing)return;updateCounts();try{localStorage.setItem(STORAGE_KEY,JSON.stringify(serialize()));}catch(e){} if(SERVER)serverSave(); histRecord();}
+function save(){if(READONLY){updateCounts();return;} if(_printing)return;updateCounts();try{localStorage.setItem(STORAGE_KEY,JSON.stringify(serialize()));}catch(e){} if(SERVER)serverSave(); histRecord();}
 /* autozapis na żywo: przy każdej zmianie (save()), dodatkowo co 4 s i przy zamknięciu karty */
 window.addEventListener('beforeunload',save);
 setInterval(save,4000);
-function loadState(d){
+function loadState(raw){
+  const d=sanitizeState(raw);   // K4-1: typy i zakresy, zanim cokolwiek trafi do DOM
   cameras.forEach(c=>{map.removeLayer(c.marker);if(c.cover)map.removeLayer(c.cover);if(c.coverVis)map.removeLayer(c.coverVis);});
   points.forEach(p=>map.removeLayer(p.marker));
   cables.forEach(c=>map.removeLayer(c.line));
   zones.forEach(z=>{if(z.poly)map.removeLayer(z.poly);});
   overlays.forEach(o=>{if(o.layer)map.removeLayer(o.layer);});
   cameras=[];points=[];cables=[];zones=[];overlays=[];camGroups=[];dragCams=[];dragGrp=null;clearHandles();clearPlanHandles();clearZoneHandles();selected=null;selectedOverlay=null;selectedZone=null;startArea();
-  if(d.base&&(bases[d.base]||d.base===BASE_NONE))setBase(d.base);
+  if(d.base)setBase(d.base);   // sanitizeState przepuszcza tylko własne klucze `bases` albo BASE_NONE
   if(d.center)map.setView(d.center,d.zoom||DEFAULT_ZOOM);
   camSeq=d.seq?.cam||0; ptSeq=d.seq?.pt||{}; zoneSeq=d.seq?.zone||0;
-  camGroups=(d.camGroups||[]).filter(g=>g&&g.id).map(g=>({id:String(g.id),name:String(g.name||'Grupa'),color:safeColor(g.color),collapsed:!!g.collapsed}));
-  camGroupSeq=d.seq?.grp||camGroups.length; camNoneCollapsed=!!d.camNoneCollapsed;
-  el('objInfo').value=d.info||DEFAULT_INFO;
+  camGroups=d.camGroups;
+  camGroupSeq=d.seq?.grp??camGroups.length; camNoneCollapsed=!!d.camNoneCollapsed;
+  el('objInfo').value=d.info==null?DEFAULT_INFO:d.info;
   setObjPin(d.objPin||null,false);
-  el('pricePerM').value=d.pricePerM||''; el('cableSlack').value=d.slack||10;   // '' (a nie 0) — inaczej odtworzony stan różni się od zapisanego i pierwszy save() po cofnięciu dorabia lewy wpis historii, ucinając redo
+  el('pricePerM').value=d.pricePerM==null?'':d.pricePerM; el('cableSlack').value=d.slack==null?10:d.slack;   // W5-1 (R6): 0 to wartość, nie brak; '' (a nie 0) — inaczej odtworzony stan różni się od zapisanego i pierwszy save() po cofnięciu dorabia lewy wpis historii, ucinając redo
   layerToggles={analytics:true,visibility:true,blind:true,...(d.layerToggles||{})};   // przed rysowaniem kamer — respektują stan przełączników (stare projekty → domyślne)
   autoRenumber=d.autoRenumber!==false; el('fAutoRenumber').checked=autoRenumber;
   (d.cameras||[]).forEach(c=>{
-    const cam={...CAM_DEFAULTS,...c}; clampFov(cam);
-    cam.color=safeColor(cam.color,CAM_COLOR);                         // kolor idzie do atrybutu style ikony
+    const cam={...CAM_DEFAULTS,...c}; clampFov(cam);                  // c już po sanitizeCamera (kolor hex, liczby)
     if(cam.group&&!camGroupById(cam.group))delete cam.group;           // samonaprawa: martwe id grupy ze starego zapisu
     cameras.push(cam); drawCam(cam);
   });   // CAM_DEFAULTS = optyka dla starych projektów; fov przycięty do kąta optyki
@@ -4192,13 +4488,13 @@ function loadState(d){
   (d.nvrs||[]).forEach(n=>{const pt={...n,type:'nvr'};points.push(pt);drawPoint(pt);}); // wsteczna zgodność
   (d.cables||[]).forEach(c=>{
     const cab={...c,line:L.polyline(c.pts,{color:'#f59e0b',weight:3}).addTo(map)};
-    cab.line.bindTooltip(esc(cab.label)+' — '+cab.len+' m',{className:'cam-label'});
+    cab.line.bindTooltip(esc(cab.label)+' — '+esc(Math.round(cab.len))+' m',{className:'cam-label'});
     cab.line.on('contextmenu',ev=>{L.DomEvent.stop(ev);uiConfirm('Usunąć odcinek: '+cab.label+'?',{danger:true}).then(ok=>{if(ok){map.removeLayer(cab.line);cables=cables.filter(x=>x!==cab);refreshCable();save();}});});
     cables.push(cab);
   });
   (d.zones||[]).forEach(z=>{const zn={...z};if(zn.kind!=='main')zn.kind='side';if(zn.area==null)zn.area=polygonArea(zn.pts);zones.push(zn);drawZone(zn);});
-  (d.overlays||[]).forEach(o=>{ // plany z zapisu lokalnego (w trybie SERVER wczytuje je loadOverlays())
-    const ov={dbId:null,name:o.name,data:o.data,sw:o.sw,ne:o.ne,rotation:o.rotation||0,opacity:o.opacity==null?0.7:o.opacity,visible:o.visible!==false,locked:o.locked===true,layer:null,meta:parseOvMeta(o.meta)};
+  (d.overlays||[]).forEach(o=>{ // plany z zapisu lokalnego (w trybie SERVER wczytuje je loadOverlays()); o po sanitizeOverlay
+    const ov={dbId:null,name:o.name,data:o.data,sw:o.sw,ne:o.ne,rotation:o.rotation,opacity:o.opacity,visible:o.visible,locked:o.locked,layer:null,meta:o.meta};
     initBaseSize(ov); overlays.push(ov); drawOverlay(ov);
   });
   sortCamerasByGroup();   // widok listy = kolejność w `cameras`; stare projekty (bez grup) zostają bez zmian
@@ -4256,6 +4552,7 @@ function histRecord(){
   renderHistory();
 }
 function histApply(i){
+  if(READONLY)return;
   if(histApplying||i<0||i>=histStack.length||i===histPos)return;
   histPos=i; histApplying=true;
   try{
@@ -4280,8 +4577,8 @@ function renderHistory(){
   list.innerHTML=histStack.map((s,i)=>{
     const c=s.counts;
     return '<div class="hist-item'+(i===histPos?' active':'')+'" data-i="'+i+'" title="Przywróć ten stan">'
-      +'<span class="hist-time">'+fmt(s.t)+'</span><span class="hist-label">'+s.label+'</span>'
-      +'<span class="hist-meta">'+c.cam+' kam · '+c.pt+' pkt · '+c.zone+' obszary · '+c.cab+' kable</span></div>';
+      +'<span class="hist-time">'+esc(fmt(s.t))+'</span><span class="hist-label">'+esc(s.label)+'</span>'
+      +'<span class="hist-meta">'+esc(c.cam)+' kam · '+esc(c.pt)+' pkt · '+esc(c.zone)+' obszary · '+esc(c.cab)+' kable</span></div>';
   }).reverse().join('');
 }
 el('btnHistUndo').onclick=histUndo;
@@ -4301,7 +4598,7 @@ document.addEventListener('keydown',e=>{
    SERVER: REST /api/monitoring/…/snapshots; lokalnie: localStorage (STORAGE_KEY+':snapshots'). */
 const SNAP_KEY=STORAGE_KEY+':snapshots', SNAP_MAX=30;
 let snaps=[]; // [{id,name,createdAt[,data,counts]}] — najnowsze na początku; data/counts tylko lokalnie
-const snapEsc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const snapEsc=esc;   // K4-1: jedna funkcja ucieczki (także ')
 const snapCounts=d=>({cam:(d.cameras||[]).length,pt:(d.points||[]).length,zone:(d.zones||[]).length});
 async function snapApi(path,opts){
   const r=await fetch('/api/monitoring'+path,opts);
@@ -4324,10 +4621,10 @@ function renderSnaps(){
   if(!snaps.length){list.innerHTML='<p class="hint" style="margin:0">Brak zapisanych wersji. Nazwij bieżący stan i kliknij „Zapisz wersję”.</p>';return;}
   const fmt=t=>{const d=new Date(t);return isNaN(d)?'':d.toLocaleDateString('pl-PL')+' '+d.toLocaleTimeString('pl-PL',{hour12:false,hour:'2-digit',minute:'2-digit'});};
   list.innerHTML=snaps.map(s=>{
-    const c=s.counts?' · '+s.counts.cam+' kam · '+s.counts.pt+' pkt · '+s.counts.zone+' obszary':'';
+    const c=s.counts?' · '+esc(s.counts.cam)+' kam · '+esc(s.counts.pt)+' pkt · '+esc(s.counts.zone)+' obszary':'';
     return '<div class="snap-item" data-id="'+snapEsc(s.id)+'">'
       +'<span class="snap-name">'+snapEsc(s.name)+'</span>'
-      +'<span class="snap-meta">'+fmt(s.createdAt)+c+'</span>'
+      +'<span class="snap-meta">'+esc(fmt(s.createdAt))+c+'</span>'
       +'<div class="snap-acts">'
       +'<button class="btn" data-act="restore" title="Przywróć tę wersję projektu">Przywróć</button>'
       +'<button class="btn" data-act="rename" title="Zmień nazwę wersji">Zmień nazwę</button>'
@@ -4336,6 +4633,7 @@ function renderSnaps(){
   }).join('');
 }
 async function snapSave(){
+  if(READONLY)return;
   const inp=el('snapName');
   const name=inp.value.trim()||('Wersja z '+new Date().toLocaleDateString('pl-PL')+' '+new Date().toLocaleTimeString('pl-PL',{hour12:false,hour:'2-digit',minute:'2-digit'}));
   const o=serialize(); delete o.overlays;                 // plany żyją niezależnie — jak w Historii
@@ -4354,6 +4652,7 @@ async function snapSave(){
   renderSnaps();
 }
 async function snapRestore(s){
+  if(READONLY)return;
   const ok=await uiConfirm('Przywrócić wersję: '+s.name+'? Bieżący stan pozostanie w historii (Ctrl+Z cofa przywrócenie).',{okText:'Przywróć'});
   if(!ok)return;
   let json=s.data;
@@ -4370,6 +4669,7 @@ async function snapRestore(s){
   }catch(e){uiAlert('Nie udało się przywrócić wersji: '+(e&&e.message||e));}
 }
 async function snapRename(s){
+  if(READONLY)return;   // D5-1
   const v=await uiPrompt('Nowa nazwa wersji:',s.name,{okText:'Zapisz'});
   if(v==null)return;
   const name=v.trim(); if(!name||name===s.name)return;
@@ -4384,6 +4684,7 @@ async function snapRename(s){
   renderSnaps();
 }
 async function snapDelete(s){
+  if(READONLY)return;   // D5-1
   const ok=await uiConfirm('Usunąć wersję: '+s.name+'?',{danger:true});
   if(!ok)return;
   if(SERVER){
@@ -5247,14 +5548,55 @@ el('btnDelObjPin').onclick=()=>{ if(!objPin)return; uiConfirm('Usunąć zapisan�
   document.addEventListener('click',e=>{if(!e.target.closest('.addrbox'))close();});
 })();
 
+/* ============ W6: podgląd / brak dostępu ============ */
+// Zapis projektu: admin, `technical/projekty: edit` albo `handlowy/leady: edit` dla projektu szansy (backend i tak to sprawdza —
+// tu chodzi o to, żeby nie dać rysować czegoś, co się nie zapisze).
+function projectCanEdit(u,p){
+  const perms=(u&&u.permissions)||{};
+  if(u&&u.role==='admin')return true;
+  if(perms['technical/projekty']==='edit')return true;
+  return perms['handlowy/leady']==='edit'&&p&&p.leadId!=null;
+}
+function enableReadOnly(){
+  if(READONLY)return;
+  READONLY=true;
+  document.body.classList.add('ro-mode');
+  L.Marker.addInitHook(function(){ if(READONLY)this.options.draggable=false; });   // żadna nowa pinezka/uchwyt nie da się przeciągnąć
+  [...cameras,...points].forEach(x=>{try{x.marker&&x.marker.dragging&&x.marker.dragging.disable();}catch(_){}});
+  // menu kontekstowe (usuwanie z mapy/listy) — przechwycone przed handlerami designera; plany: CSS (pointer-events)
+  document.addEventListener('contextmenu',e=>{if(e.target.closest&&e.target.closest('#map,#side')){e.preventDefault();e.stopPropagation();}},true);
+  // pola w panelu: bez wpisywania (pointer-events wyłącza mysz, to łapie klawiaturę po Tab)
+  document.addEventListener('beforeinput',e=>{if(e.target.closest&&e.target.closest('#side')){e.preventDefault();}},true);
+  document.addEventListener('click',e=>{const t=e.target; if(t&&t.matches&&t.matches('#side input[type=checkbox],#side input[type=color]')){e.preventDefault();e.stopPropagation();}},true);
+  document.addEventListener('keydown',e=>{const t=e.target; if(t&&t.closest&&t.closest('#side')&&/^(INPUT|SELECT)$/.test(t.tagName)&&/^(Arrow|Page|Home|End)/.test(e.key)){e.preventDefault();e.stopPropagation();}},true);
+}
+function showAccessBlock(status){
+  READONLY=true; READY=false;
+  document.body.classList.add('ro-mode');
+  const overlay=document.createElement('div'); overlay.className='modal-overlay access-block';
+  const card=document.createElement('div'); card.className='modal-card'; card.setAttribute('role','alertdialog');
+  card.innerHTML='<div class="modal-hero"><span class="modal-ico" data-kind="alert">'+ico('lock')+'</span>'
+    +'<div class="modal-htext"><h4>Brak dostępu do projektu</h4><div class="modal-msg"></div></div></div><div class="modal-actions"></div>';
+  card.querySelector('.modal-msg').textContent=status===401?'Sesja wygasła — zaloguj się w alfa-app i otwórz projekt ponownie.':((status===403
+    ?'Twoje konto nie ma uprawnień do tego projektu.'
+    :'Projekt #'+PROJECT_ID+' nie istnieje albo nie należy do żadnej z Twoich szans.')
+    +' Projekt szansy otwierasz z jej karty (sekcja „Projekt CCTV”).');
+  const back=document.createElement('a'); back.className='btn primary'; back.style.textDecoration='none';
+  back.href=BACK_URL||'/'; back.innerHTML=ico('arrowLeft')+' '+(BACK_URL?'Wróć do szansy':'Wróć do aplikacji');
+  card.querySelector('.modal-actions').appendChild(back);
+  overlay.appendChild(card); document.body.appendChild(overlay);
+}
+
 /* ============ START ============ */
 (async function init(){
   if(SERVER){                                   // tryb aplikacji — wczytaj projekt z alfa-app
     try{
       const r=await fetch('/api/monitoring/'+PROJECT_ID,{cache:'no-store'});
-      if(r.status===401){document.getElementById('projName').textContent='⛔ Wymagane logowanie w alfa-app';markStatus(false);return;}
+      if(r.status===401){document.getElementById('projName').textContent='⛔ Wymagane logowanie w alfa-app';showAccessBlock(401);markStatus(false);return;}
       if(r.ok){
         const p=(await r.json()).data;
+        const me=await ME_P;
+        if(!me||!projectCanEdit(me,p))enableReadOnly();   // D5-1: brak /me = fail-closed   // W6: przed rysowaniem (markery bez przeciągania)
         PROJECT_NAME=p.name;
         document.title='Projekt monitoringu — '+p.name;
         document.getElementById('projName').textContent=p.name+(p.address?' — '+p.address:'');
@@ -5267,6 +5609,7 @@ el('btnDelObjPin').onclick=()=>{ if(!objPin)return; uiConfirm('Usunąć zapisan�
         return;
       }
       document.getElementById('projName').textContent='⚠️ Nie znaleziono projektu #'+PROJECT_ID;
+      showAccessBlock(r.status);   // W6: ekran „brak dostępu” zamiast edytowalnej pustej mapy
       markStatus(false);return;
     }catch(e){markStatus(false);}
   }
@@ -5285,8 +5628,9 @@ el('btnDelObjPin').onclick=()=>{ if(!objPin)return; uiConfirm('Usunąć zapisan�
   const TPL_CACHE_KEY='mon_cam_templates_v1';
   const TYPE_LABEL=Object.fromEntries(Object.entries(TYPE_META).map(([k,v])=>[k,v.label]));
   let templates=[], editingTplId=null;
-  const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-  const cacheGet=()=>{try{return JSON.parse(localStorage.getItem(TPL_CACHE_KEY))||[]}catch(_){return[]}};
+  // K4-1: szablony z API/pamięci lokalnej → sanitizeTemplate (liczby, id, kolor); esc() = globalna (także ')
+  const cleanTpls=l=>(Array.isArray(l)?l:[]).map(sanitizeTemplate).filter(Boolean);
+  const cacheGet=()=>{try{return cleanTpls(JSON.parse(localStorage.getItem(TPL_CACHE_KEY)))}catch(_){return[]}};
   const cacheSet=l=>{try{localStorage.setItem(TPL_CACHE_KEY,JSON.stringify(l))}catch(_){}};
   /* optyka szablonu (mpx/focal/sensor): API może tych pól nie znać (whitelist) — trzymamy też kopię lokalną per id
      i dosypujemy ją po odczycie z API. Stare szablony bez optyki dostają domyślne przy zastosowaniu na kamerę. */
@@ -5302,6 +5646,7 @@ el('btnDelObjPin').onclick=()=>{ if(!objPin)return; uiConfirm('Usunąć zapisan�
     return (await r.json()).data||[];
   }
   async function apiSave(body,id){
+    if(READONLY)throw new Error('Tryb tylko do odczytu');   // D5-1
     const r=await fetch('/api/camera-models'+(id?'/'+id:''),{method:id?'PUT':'POST',
       headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
     const j=await r.json().catch(()=>({}));
@@ -5309,6 +5654,7 @@ el('btnDelObjPin').onclick=()=>{ if(!objPin)return; uiConfirm('Usunąć zapisan�
     return j.data;
   }
   async function apiDel(id){
+    if(READONLY)throw new Error('Tryb tylko do odczytu');   // D5-1
     const r=await fetch('/api/camera-models/'+id,{method:'DELETE'});
     if(!r.ok)throw new Error('http '+r.status);
   }
@@ -5320,11 +5666,11 @@ el('btnDelObjPin').onclick=()=>{ if(!objPin)return; uiConfirm('Usunąć zapisan�
     el('tplTable').style.display=templates.length?'table':'none';
     templates.forEach(t=>{
       const tr=document.createElement('tr'); tr.className='trow';
-      tr.innerHTML=`<td><span class="swatch" style="background:${esc(t.color)}"></span></td>
+      tr.innerHTML=`<td><span class="swatch" style="background:${esc(safeColor(t.color,CAM_COLOR))}"></span></td>
         <td>${esc(t.name)}${t.manufacturer?'<br><span class="tpl-sub">'+esc(t.manufacturer)+'</span>':''}</td>
-        <td class="type-cell" title="${TYPE_LABEL[t.type]||esc(t.type)}">${ico(typeMeta(t).icon,'type-ico')}</td>
-        <td class="num">${t.type==='pano'?'360°':t.fov+'°'}</td>
-        <td class="num">${t.range} m</td>
+        <td class="type-cell" title="${esc(TYPE_LABEL[t.type]||t.type)}">${ico(typeMeta(t).icon,'type-ico')}</td>
+        <td class="num">${t.type==='pano'?'360°':esc(t.fov)+'°'}</td>
+        <td class="num">${esc(t.range)} m</td>
         <td style="white-space:nowrap;text-align:right">
           <button data-a="add" title="Dodaj kamerę na mapę" ${ACT_BTN}>${ico('plus')}</button>
           <button data-a="edit" title="Edytuj" ${ACT_BTN}>${ico('pencil')}</button>
@@ -5339,14 +5685,14 @@ el('btnDelObjPin').onclick=()=>{ if(!objPin)return; uiConfirm('Usunąć zapisan�
     if(sel){
       const cur=sel.value;
       sel.innerHTML='<option value="">— zastosuj szablon —</option>'+
-        templates.map(t=>`<option value="${t.id}">${esc(t.name)}</option>`).join('');
+        templates.map(t=>`<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('');
       sel.value=cur;
     }
     const psel=el('perimTpl');   // ta sama biblioteka szablonów na zakładce „Perymetr"
     if(psel){
       const cur=psel.value;
       psel.innerHTML='<option value="">— wybierz szablon —</option>'+
-        templates.map(t=>`<option value="${t.id}">${esc(t.name)}${t.type==='pano'?' · 360°':' · '+t.fov+'°'} / ${t.range} m</option>`).join('');
+        templates.map(t=>`<option value="${esc(t.id)}">${esc(t.name)}${t.type==='pano'?' · 360°':' · '+esc(t.fov)+'°'} / ${esc(t.range)} m</option>`).join('');
       psel.value=cur;
       if(applyPerimSel)applyPerimSel();   // przywróć zapamiętany/zapisany szablon po przebudowie listy
     }
@@ -5362,7 +5708,7 @@ el('btnDelObjPin').onclick=()=>{ if(!objPin)return; uiConfirm('Usunąć zapisan�
     el('tIr').value=t&&t.ir!=null?t.ir:0;
     el('tColor').value=t&&t.color?t.color:'#22d3ee'; el('tNotes').value=t?t.notes:'';
   }
-  function openForm(t){ editingTplId=t?t.id:null; fillForm(t); el('tplForm').style.display='block'; activateTab('templates'); el('tName').focus(); updateTplFovLimit(); }
+  function openForm(t){ if(document.body.classList.contains('tpl-ro'))return; editingTplId=t?t.id:null; fillForm(t); el('tplForm').style.display='block'; activateTab('templates'); el('tName').focus(); updateTplFovLimit(); }
   function closeForm(){ el('tplForm').style.display='none'; editingTplId=null; }
   function readForm(){
     return {
@@ -5390,12 +5736,13 @@ el('btnDelObjPin').onclick=()=>{ if(!objPin)return; uiConfirm('Usunąć zapisan�
   }
 
   function applyTemplate(cam,t){
-    cam.type=t.type; cam.fov=(t.type==='pano'?360:t.fov); cam.range=t.range; cam.height=t.height;
+    t=sanitizeTemplate(t)||{};   // K4-1: kamera dostaje tylko rzutowane wartości (kolor hex, liczby)
+    cam.type=hasKey(TYPE_META,t.type)?t.type:'bullet'; cam.fov=(cam.type==='pano'?360:numOr(t.fov,90,1,360)); cam.range=numOr(t.range,20,0,5000); cam.height=numOr(t.height,3,0,1000);
     if(t.mpx!=null)cam.mpx=+t.mpx;                    // optyka z szablonu (stare szablony: zostają domyślne kamery)
     if(t.focal!=null)cam.focal=+t.focal;
     if(t.sensor&&SENSORS[t.sensor])cam.sensor=t.sensor;
     if(t.ir!=null)cam.ir=+t.ir;
-    if(t.color)cam.color=t.color;
+    if(t.color)cam.color=safeColor(t.color,cam.color);
     if(t.name)cam.model=t.name;
     clampFov(cam);   // szablon z fov > kąta optyki nie może złamać niezmiennika
   }
@@ -5410,7 +5757,7 @@ el('btnDelObjPin').onclick=()=>{ if(!objPin)return; uiConfirm('Usunąć zapisan�
   }
 
   async function reload(){
-    try{ templates=mergeExtras(await apiList()); cacheSet(templates); el('tplStatus').style.display='none'; el('tplStatus').classList.remove('warn'); }
+    try{ templates=cleanTpls(mergeExtras(await apiList())); cacheSet(templates); el('tplStatus').style.display='none'; el('tplStatus').classList.remove('warn'); }
     catch(e){
       templates=cacheGet();
       const s=el('tplStatus'); s.style.display='block';
@@ -5875,11 +6222,11 @@ el('btnDelObjPin').onclick=()=>{ if(!objPin)return; uiConfirm('Usunąć zapisan�
   function updatePerimInfo(z,count){
     const info=el('perimInfo'); if(!info)return;
     if(!z){info.textContent='';return;}
-    const base='Obwód: <b>'+fmtLen(zonePerimeter(z.pts))+'</b>';
+    const base='Obwód: <b>'+esc(fmtLen(zonePerimeter(z.pts)))+'</b>';
     const cams=cameras.filter(c=>c.perimeterZone===z.id);
     const poles=new Set(cams.map(c=>c.lat.toFixed(6)+','+c.lng.toFixed(6))).size; // słup = wspólna pozycja (róg)
-    if(count!=null) info.innerHTML=base+' · <b>'+count+'</b> kamer / <b>'+poles+'</b> słupów';
-    else info.innerHTML=base+(cams.length?' · kamer perymetru: <b>'+cams.length+'</b> / słupów: <b>'+poles+'</b>':'');
+    if(count!=null) info.innerHTML=base+' · <b>'+esc(count)+'</b> kamer / <b>'+esc(poles)+'</b> słupów';
+    else info.innerHTML=base+(cams.length?' · kamer perymetru: <b>'+esc(cams.length)+'</b> / słupów: <b>'+esc(poles)+'</b>':'');
     renderPerimCamList(z);
   }
   // lista kamer perymetru wybranego obszaru — pod panelem sterowania
@@ -5893,8 +6240,8 @@ el('btnDelObjPin').onclick=()=>{ if(!objPin)return; uiConfirm('Usunąć zapisan�
     const typeName=Object.fromEntries(Object.entries(TYPE_META).map(([k,v])=>[k,v.label]));
     cams.forEach(c=>{
       const tr=document.createElement('tr'); tr.className='trow'+(selected===c?' sel':'');
-      tr.innerHTML=`<td style="width:1%;white-space:nowrap"><span class="swatch" style="background:${esc(c.color)}"></span>${c.num}</td>`+
-        `<td>${esc(c.name)}</td><td class="type-cell" title="${typeMeta(c).label}">${ico(typeMeta(c).icon,'type-ico')}</td>`;
+      tr.innerHTML=`<td style="width:1%;white-space:nowrap"><span class="swatch" style="background:${esc(safeColor(c.color,CAM_COLOR))}"></span>${esc(c.num)}</td>`+
+        `<td>${esc(c.name)}</td><td class="type-cell" title="${esc(typeMeta(c).label)}">${ico(typeMeta(c).icon,'type-ico')}</td>`;
       tr.onclick=()=>{selectCam(c);map.panTo([c.lat,c.lng]);};
       tb.appendChild(tr);
     });
@@ -5923,7 +6270,7 @@ el('btnDelObjPin').onclick=()=>{ if(!objPin)return; uiConfirm('Usunąć zapisan�
     el('perimBody').style.display=has?'block':'none';
     if(!has){el('perimInfo').textContent='';return;}
     const prev=sel.value;
-    sel.innerHTML=zones.map(z=>`<option value="${z.id}">${esc(z.name)} — obwód ${fmtLen(zonePerimeter(z.pts))}</option>`).join('');
+    sel.innerHTML=zones.map(z=>`<option value="${esc(z.id)}">${esc(z.name)} — obwód ${esc(fmtLen(zonePerimeter(z.pts)))}</option>`).join('');
     if(prev && zones.some(z=>z.id===prev)) sel.value=prev;
     else if(selectedZone) sel.value=selectedZone.id;
     applyPerimSel();                                 // odtwórz zapamiętany szablon/obszar/zakład/tryb przy wejściu na zakładkę
@@ -5946,7 +6293,7 @@ el('btnDelObjPin').onclick=()=>{ if(!objPin)return; uiConfirm('Usunąć zapisan�
     // pomyłka w parametrach — nie zasypuj projektu, pokaż tylko liczbę i zostaw decyzję przyciskowi
     if(auto && plan.length>300){
       const info=el('perimInfo');
-      if(info) info.innerHTML='Obwód: <b>'+fmtLen(zonePerimeter(z.pts))+'</b> · plan: <b>'+plan.length+'</b> kamer — za dużo na automatyczne ułożenie. Sprawdź zasięg/zakład i użyj „▦ Ułóż perymetr”.';
+      if(info) info.innerHTML='Obwód: <b>'+esc(fmtLen(zonePerimeter(z.pts)))+'</b> · plan: <b>'+esc(plan.length)+'</b> kamer — za dużo na automatyczne ułożenie. Sprawdź zasięg/zakład i użyj „▦ Ułóż perymetr”.';
       return;
     }
     const proceed=()=>{

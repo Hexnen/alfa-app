@@ -19,10 +19,11 @@
  *
  * Wszystkie kwoty NETTO.
  */
+import { MAX_CONTRACT_MONTHS } from "../lib/term-limits.js";
 import { Hono, type Context } from "hono";
 import { randomBytes } from "node:crypto";
 import { db, schema } from "../db/index.js";
-import { eq, and, asc, desc, like, inArray, ne, sql, type SQL } from "drizzle-orm";
+import { eq, and, or, asc, desc, like, inArray, ne, sql, type SQL } from "drizzle-orm";
 import type { ApiResponse } from "../types/index.js";
 import {
   OFFER_ITEM_BILLINGS,
@@ -54,7 +55,7 @@ import {
   type LeadStage,
 } from "../db/schema.js";
 import { getUser } from "../middleware/auth.js";
-import { canView } from "../lib/auth/permissions.js";
+import { canEdit, canView, isAdmin } from "../lib/auth/permissions.js";
 import { getCompanyConfig } from "../lib/company-config.js";
 import { effectiveSalePrice, round2 } from "../lib/margin.js";
 import { computeOffer, itemCounts, type OfferTotals } from "../lib/offer-calc.js";
@@ -66,10 +67,23 @@ import {
 } from "../lib/offer-packages.js";
 import { logActivity, logFieldDiffs } from "../lib/activity-log.js";
 import { touchLead } from "../lib/sales-leads.js";
-import { canSeeLead, canSeeOffer, offerVisibleSql, restrictOffers, salesScope } from "../lib/sales-scope.js";
+import { autoAdvanceToOffer } from "../lib/lead-readiness.js";
+import { projectLeadForOffer } from "../lib/lead-projects.js";
+import {
+  canSeeLead,
+  canSeeOffer,
+  contractorVisibleSql,
+  leadVisibleSql,
+  objectVisibleSql,
+  offerVisibleSql,
+  restrictOffers,
+  salesScope,
+} from "../lib/sales-scope.js";
+import { normalizeNIP } from "../utils/nip.js";
 import { createRateLimiter, clientIp } from "../lib/rate-limit.js";
 import { createDocumentSync } from "./warehouse.js";
 import { generateOrderNumber } from "../services/orders.js";
+import { joinAddress } from "../lib/maps-url.js";
 
 const app = new Hono();
 
@@ -81,15 +95,122 @@ const app = new Hono();
  * `technical/oferty-koszty` NIE poszerza zasięgu handlowca (tylko pola kosztów).
  */
 app.use("*", async (c, next) => {
+  const user = getUser(c);
+  const write = !["GET", "HEAD", "OPTIONS"].includes(c.req.method.toUpperCase());
+  const leadMode = isLeadMode(user, write);
+  // Zapis WSPÓLNEJ biblioteki (pakiety, wzorce tekstów, „zapisz jako pakiet”, oferta
+  // z projektu) — wyłącznie z kluczem Ofert, nigdy w trybie szansy (Faza 1, pkt 1).
+  if (leadMode && write && LIBRARY_WRITE_RE.test(c.req.path)) {
+    return c.json(
+      { success: false, error: "Biblioteka pakietów i tekstów ofert — zapis tylko z kluczem Oferty (dział techniczny)" },
+      403
+    );
+  }
+  // Segment po `/offers/`: słowo trasy albo SAME cyfry. Każda inna postać id
+  // (`731.0`, `0x2db`, `731e0`, `+731`) = 404 jeszcze przed trasą — inaczej kontrola
+  // zasięgu poniżej by jej nie rozpoznała (przegląd Faz 0–1, K1).
+  const seg = /\/offers\/([^/]+)/.exec(c.req.path)?.[1];
+  if (seg !== undefined && !/^[0-9]+$/.test(seg) && !OFFER_ROUTE_WORDS.has(seg)) {
+    return c.json({ success: false, error: "Nie znaleziono oferty" }, 404);
+  }
+  for (const [, part] of c.req.path.matchAll(/\/(?:sections|items|texts)\/([^/]+)/g)) {
+    if (!/^[0-9]+$/.test(part) && part !== "reorder") {
+      return c.json({ success: false, error: "Nie znaleziono" }, 404);
+    }
+  }
   const m = /\/offers\/(\d+)(?:\/|$)/.exec(c.req.path);
   if (m) {
-    const user = getUser(c);
-    if (restrictOffers(user) && !canSeeOffer(user, Number(m[1]))) {
+    const offerId = Number(m[1]);
+    if (restrictOffers(user) && !canSeeOffer(user, offerId)) {
+      return c.json({ success: false, error: "Nie znaleziono oferty" }, 404);
+    }
+    if (leadMode && !offerInLeadMode(user, offerId)) {
       return c.json({ success: false, error: "Nie znaleziono oferty" }, 404);
     }
   }
   return next();
 });
+
+/**
+ * TRYB SZANSY (Faza 1, docs/PIPELINE-FAZA-1-KONTRAKT.md). API_TAB_MAP wpuszcza na
+ * `/offers` także konto z samym `handlowy/leady` — handlowiec robi ofertę z karty
+ * szansy bez klucza Ofert. Takie konto (odczyt bez `technical/oferty: view`, zapis bez
+ * `technical/oferty: edit`) widzi i zmienia WYŁĄCZNIE oferty z `lead_id` szansy, którą
+ * samo widzi (`canSeeLead`); reszta = 404. Biblioteka (pakiety, teksty) — tylko odczyt.
+ * Mieszane konto „Oferty: view + Leady: edit” zapisuje więc tylko oferty szans.
+ */
+export function isLeadMode(user: Parameters<typeof canView>[0] | null | undefined, write: boolean): boolean {
+  if (!user || isAdmin(user)) return false;
+  return write ? !canEdit(user, "technical/oferty") : !canView(user, "technical/oferty");
+}
+
+/** Słowa tras pod `/offers/<segment>` (wszystko inne poza czystymi cyframi = 404). */
+const OFFER_ROUTE_WORDS = new Set(["number", "packages", "texts", "catalog", "config", "from-monitoring", "public", "share"]);
+
+/** Ścieżki zapisu biblioteki ofert (wspólne dla całej firmy). */
+const LIBRARY_WRITE_RE = /\/offers\/(?:packages|texts|from-monitoring)(?:\/|$)|\/offers\/\d+\/sections\/\d+\/save-as-package$/;
+
+/** Oferta należy do szansy widocznej dla konta (warunek trybu szansy). */
+function offerInLeadMode(user: Parameters<typeof canSeeLead>[0], offerId: number): boolean {
+  const row = db
+    .select({ leadId: schema.offers.leadId })
+    .from(schema.offers)
+    .where(eq(schema.offers.id, offerId))
+    .get();
+  if (!row || row.leadId == null) return false;
+  const lead = db
+    .select({ deletedAt: schema.leads.deletedAt })
+    .from(schema.leads)
+    .where(eq(schema.leads.id, row.leadId))
+    .get();
+  if (!lead || lead.deletedAt) return false;
+  return canSeeLead(user, row.leadId);
+}
+
+/**
+ * D-3 (R3): auto-przesunięcie etapu szansy po ofercie tylko dla konta, które szansę
+ * prowadzi — `handlowy/leady: edit` (albo admin) i szansa w zasięgu. Technik z samym
+ * `technical/oferty` zakłada ofertę, ale etapem cudzej szansy nie rusza.
+ */
+function mayAdvanceLead(user: ReturnType<typeof getUser>, leadId: number): boolean {
+  if (!user) return false;
+  if (!(isAdmin(user) || canEdit(user, "handlowy/leady"))) return false;
+  return canSeeLead(user, leadId);
+}
+
+/**
+ * D-3 (R3): oferta podpinana pod szansę musi dotyczyć TEGO SAMEGO klienta — inaczej
+ * oferta klienta X lądowała w arkuszu wygranej szansy klienta Y. Porównujemy to, co
+ * oferta już wie (kontrahent z kartoteki albo NIP klienta), z klientem szansy
+ * (kontrahent albo NIP prospekta). Oferta bez klienta — przechodzi (wypełni się z szansy).
+ */
+function assertOfferClientMatchesLead(
+  dbx: Pick<typeof db, "select">,
+  head: Pick<Partial<NewOffer>, "contractorId" | "clientNip">,
+  leadId: number
+): void {
+  const lead = dbx
+    .select({ contractorId: schema.leads.contractorId, prospectNip: schema.leads.prospectNip })
+    .from(schema.leads)
+    .where(eq(schema.leads.id, leadId))
+    .get();
+  if (!lead) return;
+  const nipOf = (cid: number | null | undefined) =>
+    cid == null
+      ? ""
+      : normalizeNIP(dbx.select({ nip: schema.contractors.nip }).from(schema.contractors).where(eq(schema.contractors.id, cid)).get()?.nip ?? "");
+  const leadNip = lead.contractorId != null ? nipOf(lead.contractorId) : normalizeNIP(lead.prospectNip ?? "");
+  const mismatch = () => {
+    throw new ApiError(400, "Oferta dotyczy innego klienta niż szansa — podepnij ją pod szansę tego klienta");
+  };
+  const cid = head.contractorId ?? null;
+  if (cid != null) {
+    if (lead.contractorId != null && cid !== lead.contractorId) mismatch();
+    if (lead.contractorId == null && leadNip && nipOf(cid) && nipOf(cid) !== leadNip) mismatch();
+  }
+  const offerNip = head.clientNip ? normalizeNIP(head.clientNip) : "";
+  if (offerNip && leadNip && offerNip !== leadNip) mismatch();
+}
 
 /** Szansa podpinana pod ofertę musi być w zasięgu handlowca (inaczej 400 jak nieistniejąca). */
 function assertOfferLeadVisible(c: Context, leadId: number | null | undefined, before?: number | null): void {
@@ -97,6 +218,80 @@ function assertOfferLeadVisible(c: Context, leadId: number | null | undefined, b
   const user = getUser(c);
   if (restrictOffers(user) && !canSeeLead(user, leadId)) {
     throw new ApiError(400, `Szansa #${leadId} nie istnieje`);
+  }
+}
+
+/**
+ * Kontrahent i obiekt oferty muszą być w ZASIĘGU handlowca (Faza 0, pkt 6) — ten sam
+ * wzorzec, co przy szansie (`assertContractorReachable` w src/routes/leads.ts):
+ *   - kontrahent: „mój klient” (`contractorVisibleSql`), klient szansy tej oferty albo
+ *     klient spoza portfela wskazany po zgodnym NIP-ie (`clientNip`/`contractorNip`
+ *     w body = NIP z kartoteki; picker kontrahenta w edytorze wysyła NIP razem z id),
+ *   - obiekt: „mój obiekt” (`objectVisibleSql`), obiekt szansy tej oferty albo obiekt
+ *     kontrahenta, który właśnie przeszedł kontrolę wyżej (albo już stał na ofercie).
+ * Inaczej handlowiec zawężony mógł podpiąć dowolne id i po akceptacji wpisać zlecenie
+ * na cudzego klienta i cudzy obiekt (ADWERSARZ-1 §4b). Sprawdzamy tylko ZMIANĘ —
+ * zastany stan oferty nie blokuje edycji pozostałych pól. Konto widzące cały dział
+ * (admin, `handlowy/wszystkie`, biuro bez kluczy handlowych) — bez ograniczeń.
+ */
+function assertOfferRefsReachable(
+  c: Context,
+  body: Record<string, unknown>,
+  head: Pick<Partial<NewOffer>, "contractorId" | "objectId" | "leadId">,
+  before?: Pick<Offer, "contractorId" | "objectId">
+): void {
+  const user = getUser(c);
+  if (!restrictOffers(user)) return;
+  const scope = salesScope(user);
+  if (scope.all) return;
+
+  const lead =
+    head.leadId != null
+      ? db
+          .select({ contractorId: schema.leads.contractorId, objectId: schema.leads.objectId })
+          .from(schema.leads)
+          .where(eq(schema.leads.id, head.leadId))
+          .get()
+      : undefined;
+
+  const contractorId = head.contractorId ?? null;
+  if (contractorId != null && contractorId !== (before?.contractorId ?? null)) {
+    const own = db
+      .select({ id: schema.contractors.id })
+      .from(schema.contractors)
+      .where(and(eq(schema.contractors.id, contractorId), contractorVisibleSql(scope)))
+      .get();
+    if (!own && lead?.contractorId !== contractorId) {
+      const row = db
+        .select({ nip: schema.contractors.nip })
+        .from(schema.contractors)
+        .where(eq(schema.contractors.id, contractorId))
+        .get();
+      const claimedRaw = str(body.contractorNip) || str(body.clientNip);
+      const claimed = claimedRaw ? normalizeNIP(claimedRaw) : "";
+      if (!row?.nip || !claimed || normalizeNIP(row.nip) !== claimed) {
+        throw new ApiError(400, "Klienta spoza Twojego portfela wskaż po NIP-ie");
+      }
+    }
+  }
+
+  const objectId = head.objectId ?? null;
+  if (objectId != null && objectId !== (before?.objectId ?? null)) {
+    const own = db
+      .select({ id: schema.objects.id })
+      .from(schema.objects)
+      .where(and(eq(schema.objects.id, objectId), objectVisibleSql(scope)))
+      .get();
+    if (!own && lead?.objectId !== objectId) {
+      const row = db
+        .select({ contractorId: schema.objects.contractorId })
+        .from(schema.objects)
+        .where(eq(schema.objects.id, objectId))
+        .get();
+      if (!row || contractorId == null || row.contractorId !== contractorId) {
+        throw new ApiError(400, `Obiekt #${objectId} nie istnieje`);
+      }
+    }
   }
 }
 
@@ -212,6 +407,9 @@ function optId(v: unknown, label: string): number | null {
 }
 
 function requireId(raw: string | undefined, label: string): number {
+  // Ściśle same cyfry: `Number("731.0")`/`0x2db`/`731e0`/`+731` dawały to samo id,
+  // a middleware zasięgu ofert (regex \d+) ich nie rozpoznawał — obejście „tylko swoje”.
+  if (!raw || !/^[0-9]+$/.test(raw)) throw new ApiError(400, `Nieprawidłowy ${label}`);
   const n = Number(raw);
   if (!Number.isInteger(n) || n <= 0) throw new ApiError(400, `Nieprawidłowy ${label}`);
   return n;
@@ -259,7 +457,7 @@ export function nextOfferNumberSync(tx: Tx, date: string): string {
  * Treść KOPIUJEMY, tak samo jak przy ręcznym dołożeniu opisu — późniejsza
  * poprawka wzorca nie ma prawa ruszyć dokumentu, który już powstał.
  */
-function attachDefaultTextsSync(tx: Tx, offerId: number) {
+export function attachDefaultTextsSync(tx: Tx, offerId: number) {
   const defaults = tx
     .select()
     .from(schema.offerTexts)
@@ -287,7 +485,7 @@ function versionNumber(baseNumber: string, version: number): string {
  * Buduje `PriceSource` z aktualnych kartotek. Ładujemy komplet za jednym razem:
  * katalogi są małe (setki pozycji), a pakiet i tak sięga po wiele indeksów naraz.
  */
-function priceSourceSync(
+export function priceSourceSync(
   dbx: DbOrTx,
   markupPct: number
 ): PriceSource & {
@@ -449,6 +647,12 @@ export interface OfferDetail {
      * musi przyjść razem z dokumentem.
      */
     leadStage: LeadStage | null;
+    /**
+     * Czemu akceptacja NIE założy zlecenia (prospekt bez klienta, szansa bez obiektu,
+     * szansa z istniejącym zleceniem) — ten sam komunikat, co 400/409 z `POST /:id/accept`,
+     * żeby UI mogło go pokazać zamiast przycisku, zanim ktoś kliknie. null = brak blokady.
+     */
+    acceptBlocker: string | null;
   };
   sections: OfferSection[];
   items: (OfferItem & {
@@ -582,6 +786,7 @@ function loadOfferSync(dbx: DbOrTx, id: number): OfferDetail {
       preparedByPublic,
       leadTitle: leadRow?.title ?? null,
       leadStage: leadRow?.stage ?? null,
+      acceptBlocker: offerAcceptRefsSync(dbx, offer).blocker?.message ?? null,
     },
     sections,
     items: items.map((it) => {
@@ -862,6 +1067,15 @@ app.get("/number/:slug", async (c) =>
       )
       .all()[0];
     if (!row) throw new ApiError(404, "Nie znaleziono oferty o tym adresie");
+    // Ta sama bramka „tylko swoje”, co middleware dla `/:id` — ścieżka `/number/…`
+    // jej nie łapie, a numery są sekwencyjne (ADWERSARZ-1 §3).
+    const user = getUser(c);
+    if (restrictOffers(user) && !canSeeOffer(user, row.id)) {
+      throw new ApiError(404, "Nie znaleziono oferty o tym adresie");
+    }
+    if (isLeadMode(user, false) && !offerInLeadMode(user, row.id)) {
+      throw new ApiError(404, "Nie znaleziono oferty o tym adresie");
+    }
     return respond(c, loadOfferSync(db, row.id));
   })
 );
@@ -892,7 +1106,7 @@ app.get("/packages", async (c) =>
   })
 );
 
-app.get("/packages/:id", async (c) =>
+app.get("/packages/:id{[0-9]+}", async (c) =>
   guard(c, () => {
     const id = requireId(c.req.param("id"), "identyfikator pakietu");
     const pkg = db
@@ -937,7 +1151,7 @@ app.post("/packages", async (c) => {
 });
 
 /** PUT podmienia pakiet W CAŁOŚCI razem z pozycjami (jak szkic dokumentu magazynu). */
-app.put("/packages/:id", async (c) => {
+app.put("/packages/:id{[0-9]+}", async (c) => {
   const body = await readBody(c);
   return guard(c, () => {
     const id = requireId(c.req.param("id"), "identyfikator pakietu");
@@ -972,7 +1186,7 @@ app.put("/packages/:id", async (c) => {
 });
 
 /** DELETE = dezaktywacja; sekcje ofert wskazują na pakiet i ślad ma zostać. */
-app.delete("/packages/:id", async (c) =>
+app.delete("/packages/:id{[0-9]+}", async (c) =>
   guard(c, () => {
     const id = requireId(c.req.param("id"), "identyfikator pakietu");
     const pkg = db
@@ -1051,7 +1265,7 @@ app.get("/texts", async (c) =>
   })
 );
 
-app.get("/texts/:id", async (c) =>
+app.get("/texts/:id{[0-9]+}", async (c) =>
   guard(c, () => {
     const id = requireId(c.req.param("id"), "identyfikator opisu");
     const row = db
@@ -1088,7 +1302,7 @@ app.post("/texts", async (c) => {
 });
 
 /** PUT podmienia głowę opisu; pole pominięte w body zostaje bez zmian. */
-app.put("/texts/:id", async (c) => {
+app.put("/texts/:id{[0-9]+}", async (c) => {
   const body = await readBody(c);
   return guard(c, () => {
     const id = requireId(c.req.param("id"), "identyfikator opisu");
@@ -1138,7 +1352,7 @@ app.put("/texts/:id", async (c) => {
  * treści, ale `offer_text_blocks.text_id` ma wskazywać, skąd tekst przyszedł —
  * skasowanie wzorca zabrałoby ten ślad razem z całą biblioteką.
  */
-app.delete("/texts/:id", async (c) =>
+app.delete("/texts/:id{[0-9]+}", async (c) =>
   guard(c, () => {
     const id = requireId(c.req.param("id"), "identyfikator opisu");
     const row = db
@@ -1248,7 +1462,12 @@ function parseOfferHead(
     // że to dodatnia liczba całkowita — „0 miesięcy" to nie kontrakt, tylko puste pole.
     contractMonths: keep(
       "contractMonths",
-      () => optId(body.contractMonths, "przewidywany czas kontraktu"),
+      () => {
+        // W3-3 (R4): 1–120 mies. — długość umowy z oferty trafia do zlecenia i kartoteki.
+        const m = optId(body.contractMonths, "przewidywany czas kontraktu");
+        if (m != null && m > MAX_CONTRACT_MONTHS) throw new ApiError(400, `Przewidywany czas kontraktu: 1–${MAX_CONTRACT_MONTHS} miesięcy`);
+        return m;
+      },
       current?.contractMonths ?? null
     ),
     leaseMode,
@@ -1311,6 +1530,13 @@ app.get("/", async (c) =>
     // Handlowiec bez `handlowy/wszystkie`: tylko SWOJE oferty (src/lib/sales-scope.ts).
     const user = getUser(c);
     if (restrictOffers(user)) filters.push(offerVisibleSql(salesScope(user))!);
+    // Tryb szansy (konto bez klucza Ofert): wyłącznie oferty WIDOCZNYCH, nieusuniętych szans.
+    if (isLeadMode(user, false)) {
+      const own = leadVisibleSql(salesScope(user));
+      filters.push(
+        sql`${schema.offers.leadId} IN (SELECT leads.id FROM leads WHERE leads.deleted_at IS NULL${own ? sql` AND ${own}` : sql``})`
+      );
+    }
     const status = c.req.query("status");
     if (status && (OFFER_STATUSES as readonly string[]).includes(status)) {
       filters.push(eq(schema.offers.status, status as OfferStatus));
@@ -1422,7 +1648,7 @@ app.get("/", async (c) =>
   })
 );
 
-app.get("/:id", async (c) =>
+app.get("/:id{[0-9]+}", async (c) =>
   guard(c, () => {
     const id = requireId(c.req.param("id"), "identyfikator oferty");
     return respond(c, loadOfferSync(db, id));
@@ -1433,8 +1659,15 @@ app.post("/", async (c) => {
   const body = await readBody(c);
   return guard(c, () => {
     const head = parseOfferHead(body as Record<string, unknown>);
-    assertOfferLeadVisible(c, head.leadId);
     const user = getUser(c);
+    if (isLeadMode(user, true)) {
+      if (head.leadId == null) throw new ApiError(400, "Ofertę z modułu handlowego zakłada się z karty szansy");
+      if (!canSeeLead(user, head.leadId)) throw new ApiError(400, `Szansa #${head.leadId} nie istnieje`);
+    }
+    assertOfferLeadVisible(c, head.leadId);
+    assertOfferRefsReachable(c, body, head);
+    // Konto zawężone („tylko swoje”): oferta z szansy ZAWSZE ma handlowca szansy (Faza 1, pkt 1).
+    const forceLeadSalesperson = !salesScope(user).all;
     const created = db.transaction((tx) => {
       /*
        * OFERTA Z SZANSY — prefill, nie nadpisanie. Handlowiec klika „Nowa
@@ -1446,7 +1679,9 @@ app.post("/", async (c) => {
        */
       if (head.leadId != null) {
         const lead = tx.select().from(schema.leads).where(eq(schema.leads.id, head.leadId)).all()[0];
+        if (lead && !lead.deletedAt) assertOfferClientMatchesLead(tx, head, head.leadId);
         if (!lead || lead.deletedAt) {
+          if (isLeadMode(user, true)) throw new ApiError(400, `Szansa #${head.leadId} nie istnieje`);
           head.leadId = null;
         } else {
           const contractor = lead.contractorId
@@ -1463,13 +1698,12 @@ app.post("/", async (c) => {
           fill("clientName", contractor?.name ?? lead.prospectName ?? "", !head.clientName);
           fill("clientNip", contractor?.nip ?? lead.prospectNip ?? "", !head.clientNip);
           fill("objectId", lead.objectId, head.objectId == null);
-          fill("site", lead.title, !head.site);
-          fill(
-            "address",
-            [lead.address, lead.city].filter(Boolean).join(", "),
-            !head.address
-          );
-          fill("salespersonId", lead.salespersonId, head.salespersonId == null);
+          fill("site", lead.plannedObjectName || lead.title, !head.site);
+          // QA W3 (B5): bez dublowania miasta, gdy adres szansy już się nim kończy.
+          fill("address", joinAddress(lead.address, lead.city), !head.address);
+          // QA D8 (B5): szansa „rozbudowa” → oferta „Rozbudowa”, gdy wywołujący nie podał zakresu.
+          if (lead.kind === "rozbudowa" && !Object.prototype.hasOwnProperty.call(body, "kind")) head.kind = "rozbudowa";
+          fill("salespersonId", lead.salespersonId, head.salespersonId == null || forceLeadSalesperson);
         }
       }
 
@@ -1505,6 +1739,9 @@ app.post("/", async (c) => {
           summary: `Utworzono ofertę ${offer.number} z szansy`,
         });
         touchLead(tx, offer.leadId);
+        // Faza 2: oferta przesuwa szansę na „oferta”, jeśli bramka przechodzi (inaczej etap stoi)
+        // — tylko gdy zakłada ją konto prowadzące szansę (D-3, R3).
+        if (mayAdvanceLead(user, offer.leadId)) autoAdvanceToOffer(tx, offer.leadId, user);
       }
       return offer;
     });
@@ -1512,7 +1749,7 @@ app.post("/", async (c) => {
   });
 });
 
-app.put("/:id", async (c) => {
+app.put("/:id{[0-9]+}", async (c) => {
   const body = await readBody(c);
   return guard(c, () => {
     const id = requireId(c.req.param("id"), "identyfikator oferty");
@@ -1522,7 +1759,13 @@ app.put("/:id", async (c) => {
       assertEditable(before);
       // Nagłówek scalamy z ISTNIEJĄCYM rekordem — pominięte pole zostaje.
       const head = parseOfferHead(body, before);
+      if (isLeadMode(getUser(c), true) && head.leadId == null) {
+        throw new ApiError(400, "Oferta z karty szansy musi zostać przy szansie");
+      }
       assertOfferLeadVisible(c, head.leadId, before.leadId);
+      assertOfferRefsReachable(c, body, head, before);
+      // D-3 (R3): przepięcie na (inną) szansę — tylko oferta tego samego klienta.
+      if (head.leadId != null && head.leadId !== before.leadId) assertOfferClientMatchesLead(tx, head, head.leadId);
       const offer = tx
         .update(schema.offers)
         .set({ ...head, updatedAt: new Date().toISOString() })
@@ -1548,13 +1791,17 @@ app.put("/:id", async (c) => {
           "leaseIncludeLabour",
         ],
       });
+      // Oferta przepięta na (inną) szansę — ta sama reguła auto-przesunięcia, co przy tworzeniu.
+      if (offer.leadId != null && offer.leadId !== before.leadId && mayAdvanceLead(getUser(c), offer.leadId)) {
+        autoAdvanceToOffer(tx, offer.leadId, getUser(c));
+      }
       return offer;
     });
     return respond(c, loadOfferSync(db, updated.id), "Oferta zapisana");
   });
 });
 
-app.delete("/:id", async (c) =>
+app.delete("/:id{[0-9]+}", async (c) =>
   guard(c, () => {
     const id = requireId(c.req.param("id"), "identyfikator oferty");
     db.transaction((tx) => {
@@ -1587,7 +1834,7 @@ app.delete("/:id", async (c) =>
  * Nowa wersja zamkniętej oferty: kopia sekcji i pozycji, status z powrotem na
  * szkic. To jedyny sposób na zmianę tego, co poszło do klienta.
  */
-app.post("/:id/version", async (c) =>
+app.post("/:id{[0-9]+}/version", async (c) =>
   guard(c, () => {
     const id = requireId(c.req.param("id"), "identyfikator oferty");
     const user = getUser(c);
@@ -1696,7 +1943,7 @@ app.post("/:id/version", async (c) =>
 );
 
 /** Wysłanie: zapisuje datę i ZAMRAŻA dokument. */
-app.post("/:id/send", async (c) =>
+app.post("/:id{[0-9]+}/send", async (c) =>
   guard(c, () => {
     const id = requireId(c.req.param("id"), "identyfikator oferty");
     const updated = db.transaction((tx) => {
@@ -1737,7 +1984,7 @@ app.post("/:id/send", async (c) =>
 );
 
 /** Odrzucenie przez klienta — też zamyka dokument. */
-app.post("/:id/reject", async (c) =>
+app.post("/:id{[0-9]+}/reject", async (c) =>
   guard(c, () => {
     const id = requireId(c.req.param("id"), "identyfikator oferty");
     db.transaction((tx) => {
@@ -1801,7 +2048,7 @@ function nextSectionPositionSync(tx: Tx, offerId: number): number {
  * Dodanie sekcji. Z `packageId` sekcja powstaje z pakietu i od razu dostaje
  * rozwinięte pozycje; bez niego to pusta grupa do ręcznego wypełnienia.
  */
-app.post("/:id/sections", async (c) => {
+app.post("/:id{[0-9]+}/sections", async (c) => {
   const body = await readBody(c);
   return guard(c, () => {
     const offerId = requireId(c.req.param("id"), "identyfikator oferty");
@@ -1915,7 +2162,7 @@ app.post("/:id/sections", async (c) => {
   });
 });
 
-app.put("/:id/sections/:sid", async (c) => {
+app.put("/:id{[0-9]+}/sections/:sid{[0-9]+}", async (c) => {
   const body = await readBody(c);
   return guard(c, () => {
     const offerId = requireId(c.req.param("id"), "identyfikator oferty");
@@ -2002,7 +2249,7 @@ app.put("/:id/sections/:sid", async (c) => {
   });
 });
 
-app.delete("/:id/sections/:sid", async (c) =>
+app.delete("/:id{[0-9]+}/sections/:sid{[0-9]+}", async (c) =>
   guard(c, () => {
     const offerId = requireId(c.req.param("id"), "identyfikator oferty");
     const sid = requireId(c.req.param("sid"), "identyfikator sekcji");
@@ -2053,7 +2300,7 @@ app.delete("/:id/sections/:sid", async (c) =>
  * PRZEPISU, nie łatanie różnic. Ręczne poprawki w tej sekcji przepadają i front
  * pyta o to wprost przed wywołaniem.
  */
-app.post("/:id/sections/:sid/reexpand", async (c) => {
+app.post("/:id{[0-9]+}/sections/:sid{[0-9]+}/reexpand", async (c) => {
   const body = await readBody(c);
   return guard(c, () => {
     const offerId = requireId(c.req.param("id"), "identyfikator oferty");
@@ -2137,7 +2384,7 @@ app.post("/:id/sections/:sid/reexpand", async (c) => {
 });
 
 /** Zapis sekcji jako pakiet wielokrotnego użytku (tryb sztywny). */
-app.post("/:id/sections/:sid/save-as-package", async (c) => {
+app.post("/:id{[0-9]+}/sections/:sid{[0-9]+}/save-as-package", async (c) => {
   const body = await readBody(c);
   return guard(c, () => {
     const offerId = requireId(c.req.param("id"), "identyfikator oferty");
@@ -2242,7 +2489,7 @@ function loadTextBlockSync(tx: Tx, offerId: number, tid: number) {
  * Dołożenie opisu. Z `textId` treść przychodzi z biblioteki, bez niego powstaje
  * pusty blok do napisania ręcznie.
  */
-app.post("/:id/texts", async (c) => {
+app.post("/:id{[0-9]+}/texts", async (c) => {
   const body = await readBody(c);
   return guard(c, () => {
     const offerId = requireId(c.req.param("id"), "identyfikator oferty");
@@ -2280,7 +2527,7 @@ app.post("/:id/texts", async (c) => {
   });
 });
 
-app.put("/:id/texts/:tid", async (c) => {
+app.put("/:id{[0-9]+}/texts/:tid{[0-9]+}", async (c) => {
   const body = await readBody(c);
   return guard(c, () => {
     const offerId = requireId(c.req.param("id"), "identyfikator oferty");
@@ -2303,7 +2550,7 @@ app.put("/:id/texts/:tid", async (c) => {
   });
 });
 
-app.delete("/:id/texts/:tid", async (c) =>
+app.delete("/:id{[0-9]+}/texts/:tid{[0-9]+}", async (c) =>
   guard(c, () => {
     const offerId = requireId(c.req.param("id"), "identyfikator oferty");
     const tid = requireId(c.req.param("tid"), "identyfikator opisu");
@@ -2317,7 +2564,7 @@ app.delete("/:id/texts/:tid", async (c) =>
 );
 
 /** Nowa kolejność opisów na dokumencie — `ids` w kolejności docelowej. */
-app.post("/:id/texts/reorder", async (c) => {
+app.post("/:id{[0-9]+}/texts/reorder", async (c) => {
   const body = await readBody(c);
   return guard(c, () => {
     const offerId = requireId(c.req.param("id"), "identyfikator oferty");
@@ -2368,7 +2615,7 @@ app.post("/:id/texts/reorder", async (c) => {
 // POZYCJE
 // ---------------------------------------------------------------------------
 
-app.post("/:id/items", async (c) => {
+app.post("/:id{[0-9]+}/items", async (c) => {
   const body = await readBody(c);
   return guard(c, () => {
     const offerId = requireId(c.req.param("id"), "identyfikator oferty");
@@ -2437,7 +2684,7 @@ app.post("/:id/items", async (c) => {
   });
 });
 
-app.put("/:id/items/:iid", async (c) => {
+app.put("/:id{[0-9]+}/items/:iid{[0-9]+}", async (c) => {
   const body = await readBody(c);
   return guard(c, () => {
     const offerId = requireId(c.req.param("id"), "identyfikator oferty");
@@ -2483,7 +2730,7 @@ app.put("/:id/items/:iid", async (c) => {
   });
 });
 
-app.delete("/:id/items/:iid", async (c) =>
+app.delete("/:id{[0-9]+}/items/:iid{[0-9]+}", async (c) =>
   guard(c, () => {
     const offerId = requireId(c.req.param("id"), "identyfikator oferty");
     const iid = requireId(c.req.param("iid"), "identyfikator pozycji");
@@ -2581,7 +2828,7 @@ function repriceChangesSync(dbx: DbOrTx, offerId: number): RepriceChange[] {
 }
 
 /** Podgląd przed zapisem — lista pozycji „z czego na co". */
-app.get("/:id/reprice-preview", async (c) =>
+app.get("/:id{[0-9]+}/reprice-preview", async (c) =>
   guard(c, () => {
     const offerId = requireId(c.req.param("id"), "identyfikator oferty");
     const offer = db.select().from(schema.offers).where(eq(schema.offers.id, offerId)).all()[0];
@@ -2596,7 +2843,7 @@ app.get("/:id/reprice-preview", async (c) =>
  * wskazane, bo modal pozwala zaktualizować pojedynczy wiersz (jedna cena
  * podskoczyła, a reszty handlowiec nie chce ruszać przed wysyłką).
  */
-app.post("/:id/reprice", async (c) => {
+app.post("/:id{[0-9]+}/reprice", async (c) => {
   const body = await readBody(c);
   return guard(c, () => {
     const offerId = requireId(c.req.param("id"), "identyfikator oferty");
@@ -2668,7 +2915,8 @@ app.post("/:id/reprice", async (c) => {
 /**
  * Pola, których `orders` wymaga (NOT NULL), a oferta ich nie zna: osoba
  * zlecająca i kontakt na obiekcie. Bierzemy je z ciała żądania, a czego brak —
- * z kartoteki kontrahenta. Gdy i tam pusto, mówimy o tym wprost zamiast wkładać
+ * z osoby kontaktowej szansy/kontrahenta albo z kartoteki kontrahenta
+ * (`ContactFallback`). Gdy i tam pusto, mówimy o tym wprost zamiast wkładać
  * do bazy pustego stringa, który potem nikomu nic nie powie.
  */
 interface AcceptContact {
@@ -2680,13 +2928,16 @@ interface AcceptContact {
   contactEmail: string | null;
 }
 
-function resolveContact(
-  body: Record<string, unknown>,
-  contractor: { contactPerson: string | null; phone: string | null; email: string | null } | null
-): AcceptContact {
-  const requesterName = str(body.requesterName) || contractor?.contactPerson || "";
-  const requesterPhone = str(body.requesterPhone) || contractor?.phone || "";
-  const requesterEmail = str(body.requesterEmail) || contractor?.email || "";
+interface ContactFallback {
+  name: string;
+  phone: string;
+  email: string;
+}
+
+function resolveContact(body: Record<string, unknown>, fallback: ContactFallback): AcceptContact {
+  const requesterName = str(body.requesterName) || fallback.name;
+  const requesterPhone = str(body.requesterPhone) || fallback.phone;
+  const requesterEmail = str(body.requesterEmail) || fallback.email;
   const contactPerson = str(body.contactPerson) || requesterName;
   const contactPhone = str(body.contactPhone) || requesterPhone;
 
@@ -2699,7 +2950,7 @@ function resolveContact(
   if (missing.length) {
     throw new ApiError(
       400,
-      `Zlecenie wymaga danych, których nie ma w ofercie ani u kontrahenta: ${missing.join(", ")}`
+      `Zlecenie wymaga danych, których nie ma w ofercie, w kontaktach szansy ani u kontrahenta: ${missing.join(", ")}`
     );
   }
 
@@ -2709,22 +2960,281 @@ function resolveContact(
     requesterEmail,
     contactPerson,
     contactPhone,
-    contactEmail: str(body.contactEmail) || contractor?.email || null,
+    contactEmail: str(body.contactEmail) || fallback.email || null,
   };
+}
+
+/**
+ * Drabinka danych kontaktowych do zlecenia — ta sama, co prefill zlecenia z szansy
+ * (`GET /leads/:id/order-prefill`): najpierw osoba kontaktowa (encja `contacts`:
+ * główna u kontrahenta albo podpięta pod szansę), potem jednotekstowe pola kartoteki
+ * kontrahenta. Bez kontaktów szansy akceptacja oferty dla klienta bez kompletu
+ * danych w kartotece kończyła się 400 bez wyjścia z poziomu UI.
+ */
+function contactFallbackSync(
+  dbx: DbOrTx,
+  leadId: number | null,
+  contractor: { id: number; contactPerson: string | null; phone: string | null; email: string | null } | null
+): ContactFallback {
+  const conds: SQL[] = [];
+  if (leadId != null) conds.push(eq(schema.contacts.leadId, leadId));
+  if (contractor) conds.push(eq(schema.contacts.contractorId, contractor.id));
+  const person = conds.length
+    ? dbx
+        .select()
+        .from(schema.contacts)
+        .where(and(eq(schema.contacts.active, true), conds.length === 1 ? conds[0] : or(...conds)))
+        .orderBy(desc(schema.contacts.isPrimary), asc(schema.contacts.id))
+        .get()
+    : undefined;
+  const personName = person ? `${person.firstName} ${person.lastName}`.trim() : "";
+  return {
+    name: personName || contractor?.contactPerson || "",
+    phone: person?.phone || contractor?.phone || "",
+    email: person?.email || contractor?.email || "",
+  };
+}
+
+/** Liczba miesięcy dzierżawy wynikająca z trybu (12 / 24 / własna; bez dzierżawy — brak). */
+function leaseMonthsOf(offer: Pick<Offer, "leaseMode" | "leaseMonths">): number | null {
+  if (offer.leaseMode === "y1") return 12;
+  if (offer.leaseMode === "y2") return 24;
+  if (offer.leaseMode === "custom") return offer.leaseMonths ?? null;
+  return null;
+}
+
+/**
+ * MAPOWANIE OFERTA → POLA ZLECENIA — jedno miejsce (Faza 0, pkt 1; w Fazie 3 reużyte
+ * w prefillu formularza zlecenia z oferty).
+ *
+ *   - kwoty PO rabacie dokumentu (`monthlyPriceNet`, `leaseMonthlyNet`) — to one stoją
+ *     w edytorze, na wydruku i u klienta na papierze; wersje bez `Net` są przed rabatem,
+ *   - `contractLengthMonths` = przewidywany czas kontraktu oferty (`contract_months`)
+ *     we WSZYSTKICH wariantach (y1, y2, własny okres, bez dzierżawy) — okres umowy
+ *     to nie okres dzierżawy; puste pole oferty = puste pole zlecenia,
+ *   - `rentalLengthMonths` = okres dzierżawy z trybu (y1 → 12, y2 → 24, własny → liczba
+ *     miesięcy, bez dzierżawy → brak).
+ *
+ * Płatnik, obiekt w kartotece i kontakty NIE są tu liczone — zależą od aktualnego
+ * stanu szansy i kartoteki (`offerAcceptRefsSync`, `contactFallbackSync`).
+ */
+export function offerToOrderFields(
+  offer: Pick<Offer, "site" | "address" | "contractMonths" | "leaseMode" | "leaseMonths" | "salespersonId" | "number">,
+  totals: Pick<OfferTotals, "monthlyPriceNet" | "leaseMonthlyNet">
+) {
+  return {
+    objectName: offer.site || "—",
+    objectAddress: offer.address || null,
+    monthlyAmount: totals.monthlyPriceNet || null,
+    contractLengthMonths: offer.contractMonths ?? null,
+    rentalAmount: totals.leaseMonthlyNet || null,
+    rentalLengthMonths: leaseMonthsOf(offer),
+    salespersonId: offer.salespersonId,
+    notes: `Z oferty ${offer.number}`,
+  } satisfies Partial<typeof schema.orders.$inferInsert>;
+}
+
+/**
+ * Z KIM i NA CO idzie zlecenie z akceptacji (Faza 0, pkt 2–4) oraz czy w ogóle może
+ * powstać. Wołane przez akceptację i przez `loadOfferSync` (pole `acceptBlocker`), żeby
+ * UI i API mówiły to samo.
+ *
+ *   - kontrahent i obiekt z AKTUALNEGO stanu szansy (po konwersji), a dopiero gdy
+ *     szansa ich nie ma — z migawki oferty; oferta zrobiona przed konwersją ma tam NULL,
+ *   - szansa ma już zlecenie → 409: drugie zlecenie dla tego samego lejka to duplikat
+ *     w rejestrze (z inną kwotą), a podpięcie oferty pod istniejące zlecenie po cichu
+ *     zmieniłoby papier, z którym zlecenie wyszło. Handlowiec aktualizuje istniejące,
+ *   - brak kontrahenta (prospekt) → 400 „najpierw oznacz szansę jako wygraną”; nigdy
+ *     zlecenie bez płatnika z kartoteki i nigdy trwałe zablokowanie szansy (`order_id`
+ *     ustawiamy wyłącznie przy udanej akceptacji),
+ *   - klient z kartoteki bez obiektu (szansa przed konwersją na istniejącego klienta,
+ *     oferta bez szansy) — zlecenie powstaje jak dotąd, z pustym obiektem; to płatnik
+ *     z NIP-em, więc zlecenie da się zafakturować. Czy wymagać obiektu — do decyzji
+ *     (raport Agenta O w docs/PIPELINE-FAZA-0-KONTRAKT.md).
+ */
+/** Komunikat blokady akceptacji oferty z szansą (409 + `acceptBlocker`). */
+export const WIN_FROM_LEAD = "Wygraną i zlecenie zrób z karty szansy";
+
+interface OfferAcceptRefs {
+  lead: typeof schema.leads.$inferSelect | null;
+  contractorId: number | null;
+  objectId: number | null;
+  blocker: { status: 400 | 409; message: string } | null;
+}
+
+function offerAcceptRefsSync(dbx: DbOrTx, offer: Offer): OfferAcceptRefs {
+  const row =
+    offer.leadId == null
+      ? null
+      : dbx.select().from(schema.leads).where(eq(schema.leads.id, offer.leadId)).get() ?? null;
+  const lead = row && !row.deletedAt ? row : null;
+  const contractorId = lead?.contractorId ?? offer.contractorId ?? null;
+  // Obiekt z migawki oferty tylko wtedy, gdy oferta jest na tego samego klienta,
+  // co szansa — inaczej zlecenie klienta szansy wskazałoby obiekt innej firmy.
+  const offerObjectFits = lead?.contractorId == null || offer.contractorId === lead.contractorId;
+  const objectId = lead?.objectId ?? (offerObjectFits ? offer.objectId : null) ?? null;
+
+  let blocker: OfferAcceptRefs["blocker"] = null;
+  if (lead) {
+    /*
+     * Faza 1, pkt 4: oferta z szansy NIE zakłada zlecenia akceptacją. Wygrana i
+     * zlecenie powstają jednym krokiem z karty szansy (`POST /leads/:id/win`), który
+     * sam oznacza wybraną ofertę jako zaakceptowaną. Dzięki temu nie ma drugiej,
+     * równoległej drogi do zlecenia (decyzja właściciela 2026-11-26).
+     */
+    blocker = { status: 409, message: WIN_FROM_LEAD };
+  } else if (contractorId == null) {
+    blocker = {
+      status: 400,
+      message:
+        "Oferta nie wskazuje kontrahenta z kartoteki — wybierz go w nagłówku oferty (albo najpierw załóż klienta), potem zaakceptuj ofertę",
+    };
+  }
+  return { lead, contractorId, objectId, blocker };
+}
+
+
+/**
+ * Wspólny koniec akceptacji oferty: SZKIC WZ z pozycjami sprzętowymi (do zatwierdzenia
+ * w Magazynie, stanów nie zdejmuje) + status `accepted` z `orderId`/`warehouseDocId`
+ * + wpis w dzienniku oferty. Woła go `POST /offers/:id/accept` (oferta bez szansy)
+ * i `POST /leads/:id/win` (oferta wybrana przy wygranej) — jedna reguła „co jedzie
+ * do klienta”. Rzuca 409 przy zarchiwizowanym towarze albo braku magazynu głównego.
+ */
+export function acceptOfferWithOrderSync(
+  tx: Tx,
+  p: {
+    offer: Offer;
+    sections: OfferSection[];
+    items: OfferItem[];
+    orderId: number;
+    orderNumber: string;
+    objectId: number | null;
+    contractorName: string | null;
+    user: ReturnType<typeof getUser> | null;
+    summarySuffix?: string;
+  }
+): { docId: number | null; shippableCount: number } {
+  const { offer, sections, items, user, objectId } = p;
+  const id = offer.id;
+  // --- Szkic WZ ---
+  // Tylko sprzęt z magazynu; robocizna i abonament nie mają czego wydawać.
+  // Pomijamy pozycje opcjonalne i niewybrane warianty — do klienta jedzie
+  // to, co faktycznie kupił.
+  const countedSectionIds = new Set(
+    sections
+      .filter((s) => !s.isOptional && (!s.variantGroup || s.variantSelected))
+      .map((s) => s.id)
+  );
+  const shippable = items.filter(
+    (i) =>
+      i.source === "warehouse" &&
+      i.warehouseItemId !== null &&
+      i.kind === "material" &&
+      !i.isOptional &&
+      countedSectionIds.has(i.sectionId) &&
+      i.qty > 0
+  );
+
+  /*
+   * Towar ZARCHIWIZOWANY przechodzi przez `validateDocRefsSync` (ono
+   * sprawdza tylko istnienie), a blokuje dopiero `confirmDocumentSync` —
+   * czyli powstawał szkic WZ, którego magazynier nigdy nie zatwierdzi,
+   * i zaakceptowana oferta zostawała z martwym dokumentem. Mówimy o tym
+   * od razu, bo zarchiwizowanego sprzętu i tak nie da się wydać.
+   */
+  const archived = shippable
+    .map((i) =>
+      tx
+        .select({ name: schema.warehouseItems.name, isArchived: schema.warehouseItems.isArchived })
+        .from(schema.warehouseItems)
+        .where(eq(schema.warehouseItems.id, i.warehouseItemId as number))
+        .all()[0]
+    )
+    .filter((r) => r?.isArchived)
+    .map((r) => r!.name);
+  if (archived.length)
+    throw new ApiError(
+      409,
+      `Nie da się wydać zarchiwizowanego towaru: ${archived.join(", ")} — przywróć go w Magazynie albo usuń z oferty`
+    );
+
+  let docId: number | null = null;
+  if (shippable.length > 0) {
+    const mainWarehouse = tx
+      .select()
+      .from(schema.warehouses)
+      .where(and(eq(schema.warehouses.type, "main"), eq(schema.warehouses.isArchived, false)))
+      .all()[0];
+    if (!mainWarehouse)
+      throw new ApiError(409, "Brak magazynu głównego — nie ma z czego wystawić WZ");
+
+    const doc = createDocumentSync(
+      tx,
+      {
+        docType: "WZ",
+        warehouseFromId: mainWarehouse.id,
+        warehouseToId: null,
+        contractorName: p.contractorName,
+        invoiceNumber: null,
+        invoiceFileName: null,
+        invoiceFileData: null,
+        issuedAt: todayISO(),
+        notes: `Z oferty ${offer.number}`,
+      },
+      shippable.map((i) => ({
+        itemId: i.warehouseItemId as number,
+        quantity: i.qty,
+        unitPrice: i.unitPrice,
+      })),
+      user?.email ?? null,
+      // Szkic, nie zatwierdzenie: stany schodzą dopiero, gdy magazynier
+      // faktycznie wyda sprzęt.
+      false
+    );
+    docId = doc.id;
+  }
+
+  tx.update(schema.offers)
+    .set({
+      status: "accepted",
+      orderId: p.orderId,
+      warehouseDocId: docId,
+      updatedAt: new Date().toISOString(),
+    })
+    .where(eq(schema.offers.id, id))
+    .run();
+
+  logActivity(tx, {
+    entityType: "offer",
+    entityId: id,
+    objectId,
+    user,
+    action: "status_changed",
+    field: "status",
+    oldValue: offer.status,
+    newValue: "accepted",
+    summary:
+      `Oferta ${offer.number} zaakceptowana → zlecenie ${p.orderNumber}` +
+      (docId ? ` + szkic WZ (${shippable.length} poz.)` : " (bez pozycji do wydania)") +
+      (p.summarySuffix ?? ""),
+  });
+  return { docId, shippableCount: shippable.length };
 }
 
 /**
  * Akceptacja oferty:
  *   1. status → accepted,
- *   2. ZLECENIE z migawek oferty (abonament i dzierżawa lądują w polach, które
- *      `orders` ma od dawna: monthly_amount / rental_amount),
+ *   2. ZLECENIE z oferty (`offerToOrderFields`: kwoty po rabacie, czas kontraktu)
+ *      na kontrahenta i obiekt z AKTUALNEGO stanu szansy (`offerAcceptRefsSync`);
+ *      szansa ze zleceniem → 409, prospekt bez klienta → 400,
  *   3. SZKIC WZ z pozycjami sprzętowymi — do zatwierdzenia ręcznie w Magazynie.
  *
  * Wszystko w jednej transakcji: zaakceptowana oferta bez zlecenia albo zlecenie
  * bez śladu w ofercie to stan, którego nikt później nie posprząta.
  * Szkic WZ NIE zdejmuje stanów — ruchy powstaną dopiero przy zatwierdzeniu.
  */
-app.post("/:id/accept", async (c) => {
+app.post("/:id{[0-9]+}/accept", async (c) => {
   const body = await readBody(c);
   return guard(c, () => {
     const id = requireId(c.req.param("id"), "identyfikator oferty");
@@ -2765,24 +3275,37 @@ app.post("/:id/accept", async (c) => {
       const { values } = getCompanyConfig();
       const totals = computeOffer(offer, sections, items, values.minMarginPct);
 
-      const contractor = offer.contractorId
-        ? tx
-            .select()
-            .from(schema.contractors)
-            .where(eq(schema.contractors.id, offer.contractorId))
-            .all()[0] ?? null
-        : null;
-      const contact = resolveContact(b, contractor);
+      /*
+       * Z kim i na co: kontrahent i obiekt z AKTUALNEGO stanu szansy, blokady
+       * (zlecenie już jest / prospekt / brak obiektu) — `offerAcceptRefsSync`.
+       * Sprawdzane PRZED kontaktem i płatnikiem: komunikat „najpierw oznacz szansę
+       * jako wygraną” jest tym, co handlowiec ma usłyszeć jako pierwsze.
+       */
+      const refs = offerAcceptRefsSync(tx, offer);
+      if (refs.blocker) throw new ApiError(refs.blocker.status, refs.blocker.message);
+      const openLead = refs.lead;
+      const contractorId = refs.contractorId;
+      const objectId = refs.objectId;
+
+      const contractor =
+        contractorId != null
+          ? tx
+              .select()
+              .from(schema.contractors)
+              .where(eq(schema.contractors.id, contractorId))
+              .all()[0] ?? null
+          : null;
+      if (!contractor) throw new ApiError(400, `Kontrahent #${contractorId} nie istnieje`);
+      const contact = resolveContact(b, contactFallbackSync(tx, openLead?.id ?? null, contractor));
 
       /*
-       * Płatnik musi być kompletny. `orders.payer_nip` jest NOT NULL, ale pusty
-       * string przechodzi przez tę kontrolę — do CRM wchodziło wtedy zlecenie
-       * „—" bez NIP-u, którego nie da się zafakturować. Ta sama zasada, którą
-       * `resolveContact` stosuje do danych kontaktowych: brak danych zgłaszamy,
-       * zamiast wkładać do bazy pustkę.
+       * Płatnik = dane WYBRANEGO kontrahenta (jak w `createOrderFromInput`), a nie
+       * migawka nagłówka oferty — ta mogła zostać po prospekcie sprzed konwersji.
+       * `orders.payer_nip` jest NOT NULL, ale pusty string przeszedłby kontrolę —
+       * brak danych zgłaszamy, zamiast wkładać do bazy pustkę.
        */
-      const payerName = offer.clientName || contractor?.name || "";
-      const payerNip = offer.clientNip || contractor?.nip || "";
+      const payerName = contractor.name || offer.clientName || "";
+      const payerNip = contractor.nip || offer.clientNip || "";
       const missingPayer: string[] = [];
       if (!payerName) missingPayer.push("nazwa płatnika");
       if (!payerNip) missingPayer.push("NIP płatnika");
@@ -2800,17 +3323,9 @@ app.post("/:id/accept", async (c) => {
             .all()[0] ?? null
         : null;
 
-      /*
-       * SZANSA STOJĄCA ZA OFERTĄ. Czytamy ją tu, w transakcji akceptacji, bo
-       * decyduje o dwóch rzeczach naraz: czy zlecenie może wskazać ten lejek
-       * i czy jest gdzie dopisać wiersz osi czasu.
-       */
-      const lead =
-        offer.leadId == null
-          ? null
-          : tx.select().from(schema.leads).where(eq(schema.leads.id, offer.leadId)).all()[0] ?? null;
-      const openLead = lead && !lead.deletedAt ? lead : null;
-      const linkableLeadId = openLead && openLead.orderId === null ? openLead.id : null;
+      // Szansa bez zlecenia (z blokadą wyżej to jedyna możliwość) — zlecenie ją wskaże.
+      const linkableLeadId = openLead ? openLead.id : null;
+      const mapped = offerToOrderFields(offer, totals);
 
       // --- 1. Zlecenie ---
       // Numer bywa losowy (ZL-RRRR-NNNNN), więc kolizja na UNIQUE jest możliwa;
@@ -2821,35 +3336,21 @@ app.post("/:id/accept", async (c) => {
           order = tx
             .insert(schema.orders)
             .values({
+              ...mapped,
               orderNumber: generateOrderNumber(),
               requesterName: contact.requesterName,
               requesterPhone: contact.requesterPhone,
               requesterEmail: contact.requesterEmail,
               payerName: payerName,
               payerNip: payerNip,
-              payerContractorId: offer.contractorId,
-              objectName: offer.site || "—",
-              objectAddress: offer.address || null,
-              objectId: offer.objectId,
+              payerContractorId: contractor.id,
+              objectId,
               contactPerson: contact.contactPerson,
               contactPhone: contact.contactPhone,
               contactEmail: contact.contactEmail,
-              monthlyAmount: totals.monthlyPrice || null,
-              contractLengthMonths: offer.leaseMonths ?? null,
-              rentalAmount: totals.leaseMonthly || null,
-              rentalLengthMonths:
-                offer.leaseMode === "y1" ? 12 : offer.leaseMode === "y2" ? 24 : offer.leaseMonths,
               invoiceIssuer: issuer?.name ?? null,
               status: "new",
-              notes: `Z oferty ${offer.number}`,
-              /*
-               * Zlecenie dziedziczy handlowca z oferty, a szansę — tylko wtedy,
-               * gdy ta nie ma jeszcze swojego zlecenia (reguła „jedna szansa =
-               * jedno zlecenie” z `createOrderFromInput`). Przy szansie już
-               * obsłużonej zostaje sam handlowiec: dwa zlecenia wskazujące ten
-               * sam lejek nie miałyby jak się rozstrzygnąć w kartotece szansy.
-               */
-              salespersonId: offer.salespersonId,
+              // Zlecenie dziedziczy handlowca z oferty (w `mapped`) i szansę.
               leadId: linkableLeadId,
             })
             .returning()
@@ -2864,106 +3365,16 @@ app.post("/:id/accept", async (c) => {
       }
       if (!order) throw new ApiError(409, "Nie udało się nadać numeru zlecenia — spróbuj ponownie");
 
-      // --- 2. Szkic WZ ---
-      // Tylko sprzęt z magazynu; robocizna i abonament nie mają czego wydawać.
-      // Pomijamy pozycje opcjonalne i niewybrane warianty — do klienta jedzie
-      // to, co faktycznie kupił.
-      const countedSectionIds = new Set(
-        sections
-          .filter((s) => !s.isOptional && (!s.variantGroup || s.variantSelected))
-          .map((s) => s.id)
-      );
-      const shippable = items.filter(
-        (i) =>
-          i.source === "warehouse" &&
-          i.warehouseItemId !== null &&
-          i.kind === "material" &&
-          !i.isOptional &&
-          countedSectionIds.has(i.sectionId) &&
-          i.qty > 0
-      );
-
-      /*
-       * Towar ZARCHIWIZOWANY przechodzi przez `validateDocRefsSync` (ono
-       * sprawdza tylko istnienie), a blokuje dopiero `confirmDocumentSync` —
-       * czyli powstawał szkic WZ, którego magazynier nigdy nie zatwierdzi,
-       * i zaakceptowana oferta zostawała z martwym dokumentem. Mówimy o tym
-       * od razu, bo zarchiwizowanego sprzętu i tak nie da się wydać.
-       */
-      const archived = shippable
-        .map((i) =>
-          tx
-            .select({ name: schema.warehouseItems.name, isArchived: schema.warehouseItems.isArchived })
-            .from(schema.warehouseItems)
-            .where(eq(schema.warehouseItems.id, i.warehouseItemId as number))
-            .all()[0]
-        )
-        .filter((r) => r?.isArchived)
-        .map((r) => r!.name);
-      if (archived.length)
-        throw new ApiError(
-          409,
-          `Nie da się wydać zarchiwizowanego towaru: ${archived.join(", ")} — przywróć go w Magazynie albo usuń z oferty`
-        );
-
-      let docId: number | null = null;
-      if (shippable.length > 0) {
-        const mainWarehouse = tx
-          .select()
-          .from(schema.warehouses)
-          .where(and(eq(schema.warehouses.type, "main"), eq(schema.warehouses.isArchived, false)))
-          .all()[0];
-        if (!mainWarehouse)
-          throw new ApiError(409, "Brak magazynu głównego — nie ma z czego wystawić WZ");
-
-        const doc = createDocumentSync(
-          tx,
-          {
-            docType: "WZ",
-            warehouseFromId: mainWarehouse.id,
-            warehouseToId: null,
-            contractorName: offer.clientName || contractor?.name || null,
-            invoiceNumber: null,
-            invoiceFileName: null,
-            invoiceFileData: null,
-            issuedAt: todayISO(),
-            notes: `Z oferty ${offer.number}`,
-          },
-          shippable.map((i) => ({
-            itemId: i.warehouseItemId as number,
-            quantity: i.qty,
-            unitPrice: i.unitPrice,
-          })),
-          user?.email ?? null,
-          // Szkic, nie zatwierdzenie: stany schodzą dopiero, gdy magazynier
-          // faktycznie wyda sprzęt.
-          false
-        );
-        docId = doc.id;
-      }
-
-      tx.update(schema.offers)
-        .set({
-          status: "accepted",
-          orderId: order.id,
-          warehouseDocId: docId,
-          updatedAt: new Date().toISOString(),
-        })
-        .where(eq(schema.offers.id, id))
-        .run();
-
-      logActivity(tx, {
-        entityType: "offer",
-        entityId: id,
-        objectId: offer.objectId,
+      // --- 2. Szkic WZ + status oferty (wspólne z wygraną z karty szansy) ---
+      const { docId } = acceptOfferWithOrderSync(tx, {
+        offer,
+        sections,
+        items,
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+        objectId,
+        contractorName: offer.clientName || contractor?.name || null,
         user,
-        action: "status_changed",
-        field: "status",
-        oldValue: offer.status,
-        newValue: "accepted",
-        summary:
-          `Oferta ${offer.number} zaakceptowana → zlecenie ${order.orderNumber}` +
-          (docId ? ` + szkic WZ (${shippable.length} poz.)` : " (bez pozycji do wydania)"),
       });
 
       /*
@@ -2976,7 +3387,7 @@ app.post("/:id/accept", async (c) => {
         logActivity(tx, {
           entityType: "lead",
           entityId: openLead.id,
-          objectId: offer.objectId,
+          objectId,
           user,
           action: "linked",
           field: "offer",
@@ -2986,8 +3397,18 @@ app.post("/:id/accept", async (c) => {
             (linkableLeadId ? ` → zlecenie ${order.orderNumber}` : ""),
         });
         if (linkableLeadId) {
+          /*
+           * Link w drugą stronę + kartoteka szansy, jeśli jej brakowało (`COALESCE`,
+           * jak `createOrderFromInput`): szansa ze zleceniem nigdy nie zostaje bez
+           * klienta i obiektu tego zlecenia (ADWERSARZ-1 N2).
+           */
           tx.update(schema.leads)
-            .set({ orderId: order.id, updatedAt: sql`(datetime('now'))` })
+            .set({
+              orderId: order.id,
+              contractorId: sql`COALESCE(${schema.leads.contractorId}, ${contractor.id})`,
+              objectId: sql`COALESCE(${schema.leads.objectId}, ${objectId})`,
+              updatedAt: sql`(datetime('now'))`,
+            })
             .where(eq(schema.leads.id, linkableLeadId))
             .run();
         }
@@ -3018,12 +3439,14 @@ app.post("/:id/accept", async (c) => {
  * uzupełnia się sam. Domyka moduł Projekty, który dotąd generował ładny
  * dokument bez jednej złotówki.
  */
-app.post("/from-monitoring/:projectId", async (c) => {
+app.post("/from-monitoring/:projectId{[0-9]+}", async (c) => {
   const body = await readBody(c);
   return guard(c, () => {
     const projectId = requireId(c.req.param("projectId"), "identyfikator projektu");
     const b = body as Record<string, unknown>;
     const packageId = optId(b.packageId, "identyfikator pakietu");
+    const bodyObjectId = optId(b.objectId, "identyfikator obiektu");
+    const bodyContractorId = optId(b.contractorId, "identyfikator kontrahenta");
     const user = getUser(c);
 
     /*
@@ -3051,17 +3474,54 @@ app.post("/from-monitoring/:projectId", async (c) => {
         cameras = 0; // projekt bez zapisanego stanu — oferta powstaje pusta
       }
 
+      /*
+       * OBIEKT I KLIENT Z PROJEKTU (Faza 0, pkt 7). Front wysyła sam `packageId`,
+       * a projekt zna swój obiekt z kartoteki — bez tego oferta powstawała bez
+       * obiektu i kontrahenta, choć designer je znał. Jawne id z body (stare API)
+       * mają pierwszeństwo, ale przechodzą tę samą kontrolę zasięgu, co `POST /offers`.
+       */
+      assertOfferRefsReachable(c, b, { contractorId: bodyContractorId, objectId: bodyObjectId });
+      // Faza 3 (P3): projekt szansy → oferta szansy (szansa, handlowiec, klient i obiekt).
+      const projLead = projectLeadForOffer(tx, user, project.leadId);
+      const objectId = bodyObjectId ?? project.objectId ?? projLead?.objectId ?? null;
+      const object =
+        objectId != null
+          ? tx
+              .select({ contractorId: schema.objects.contractorId })
+              .from(schema.objects)
+              .where(eq(schema.objects.id, objectId))
+              .get()
+          : undefined;
+      if (objectId != null && !object) throw new ApiError(400, `Obiekt #${objectId} nie istnieje`);
+      const contractorId = bodyContractorId ?? object?.contractorId ?? projLead?.contractorId ?? null;
+      const contractor =
+        contractorId != null
+          ? tx
+              .select({ name: schema.contractors.name, nip: schema.contractors.nip })
+              .from(schema.contractors)
+              .where(eq(schema.contractors.id, contractorId))
+              .get()
+          : undefined;
+      if (contractorId != null && !contractor)
+        throw new ApiError(400, `Kontrahent #${contractorId} nie istnieje`);
+
       const date = todayISO();
       const offer = tx
         .insert(schema.offers)
         .values({
           number: nextOfferNumberSync(tx, date),
           date,
-          kind: "montaz",
+          // QA D8 (B5): projekt szansy „rozbudowa” → oferta „Rozbudowa”.
+          kind: projLead?.kind === "rozbudowa" ? "rozbudowa" : "montaz",
           site: project.name,
           address: project.address ?? "",
-          objectId: optId(b.objectId, "identyfikator obiektu"),
-          contractorId: optId(b.contractorId, "identyfikator kontrahenta"),
+          objectId,
+          contractorId,
+          clientName: contractor?.name ?? projLead?.prospectName ?? "",
+          clientNip: contractor?.nip ?? projLead?.prospectNip ?? "",
+          leadId: projLead?.id ?? null,
+          salespersonId: projLead?.salespersonId ?? null,
+          monitoringProjectId: project.id,
           notes: `Z projektu CCTV „${project.name}” (${cameras} kamer na planie)`,
           createdBy: user?.email ?? null,
         } as NewOffer)
@@ -3118,6 +3578,7 @@ app.post("/from-monitoring/:projectId", async (c) => {
       logActivity(tx, {
         entityType: "offer",
         entityId: offer.id,
+        objectId: offer.objectId,
         user,
         action: "created",
         summary: `Utworzono ofertę ${offer.number} z projektu CCTV „${project.name}”`,
@@ -3180,8 +3641,8 @@ function hasCountedItemSync(dbx: DbOrTx, offerId: number): boolean {
  * WYSŁANEJ, a ta jest zamrożona. Token nie jest treścią dokumentu — zamrożenie
  * chroni kwoty i pozycje, nie sposób dostarczenia.
  */
-app.post("/:id/share", (c) => {
-  const id = Number(c.req.param("id"));
+app.post("/:id{[0-9]+}/share", (c) => {
+  const id = requireId(c.req.param("id"), "identyfikator oferty");
   const offer = db.select().from(schema.offers).where(eq(schema.offers.id, id)).get();
   if (!offer) return c.json<ApiResponse<null>>({ success: false, error: "Nie znaleziono oferty" }, 404);
 
@@ -3228,8 +3689,8 @@ app.post("/:id/share", (c) => {
 });
 
 /** Cofa dostęp — stary link natychmiast przestaje działać. */
-app.delete("/:id/share", (c) => {
-  const id = Number(c.req.param("id"));
+app.delete("/:id{[0-9]+}/share", (c) => {
+  const id = requireId(c.req.param("id"), "identyfikator oferty");
   const offer = db.select().from(schema.offers).where(eq(schema.offers.id, id)).get();
   if (!offer) return c.json<ApiResponse<null>>({ success: false, error: "Nie znaleziono oferty" }, 404);
 

@@ -20,7 +20,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { SalesEntitySections } from "@/components/sales/SalesEntitySections";
+import { OwnerAssign, SalesEntitySections } from "@/components/sales/SalesEntitySections";
 import { ReadOnlyBanner } from "@/components/ReadOnlyBanner";
 import { usePerms } from "@/auth/permissions";
 import {
@@ -615,7 +615,7 @@ export function Contractors() {
                     const active = contractor.activeObjectsCount ?? 0;
                     const value =
                       contractor.objectsMonthlyValue ??
-                      rows.reduce((a, o) => a + (o.monthlyZdw ?? 0) + (o.monthlyOfi ?? 0) + (o.monthlyRental ?? 0), 0);
+                      rows.reduce((a, o) => a + (o.monthlyZdw ?? 0) + (o.monthlyOfi ?? 0) + (o.monthlyGi ?? 0) + (o.monthlyRental ?? 0), 0);
                     return (
                       <Fragment key={contractor.id}>
                         <tr className="border-b hover:bg-muted/50">
@@ -809,11 +809,12 @@ export function Contractors() {
                                             {statusLabels[o.status] || o.status}
                                           </Badge>
                                         </td>
-                                        {/* Przychód = abonament ZDW + abonament OFI + dzierżawa. */}
+                                        {/* Przychód = abonament ZDW + OFI + GI + dzierżawa. */}
                                         <td className="py-1.5 px-2 text-right tabular-nums">
                                           {formatCurrency(
                                             (o.monthlyZdw ?? 0) +
                                               (o.monthlyOfi ?? 0) +
+                                              (o.monthlyGi ?? 0) +
                                               (o.monthlyRental ?? 0)
                                           )}
                                         </td>
@@ -832,6 +833,7 @@ export function Contractors() {
                                             formatCurrency(
                                               (o.monthlyZdw ?? 0) +
                                                 (o.monthlyOfi ?? 0) +
+                                                (o.monthlyGi ?? 0) +
                                                 (o.monthlyRental ?? 0) -
                                                 o.monthlyCost
                                             )
@@ -854,7 +856,7 @@ export function Contractors() {
                                       const known = rows.length - missing;
                                       const value = rows.reduce(
                                         (a, o) =>
-                                          a + (o.monthlyZdw ?? 0) + (o.monthlyOfi ?? 0) + (o.monthlyRental ?? 0),
+                                          a + (o.monthlyZdw ?? 0) + (o.monthlyOfi ?? 0) + (o.monthlyGi ?? 0) + (o.monthlyRental ?? 0),
                                         0
                                       );
                                       const cost = rows.reduce(
@@ -978,16 +980,25 @@ export function Contractors() {
           dopiero po otwarciu (`salesFor` != null), więc żadne zapytanie nie
           wychodzi, dopóki ktoś nie kliknie ikony. */}
       <Dialog open={salesFor !== null} onOpenChange={(o) => !o && setSalesFor(null)}>
-        <DialogContent className="max-w-3xl">
+        <DialogContent className="max-h-[92vh] max-w-3xl overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Sprzedaż — {salesFor?.name}</DialogTitle>
           </DialogHeader>
           {salesFor && (
-            <SalesEntitySections
-              contractorId={salesFor.id}
-              editable={editable}
-              className="space-y-4"
-            />
+            <>
+              {/* Opiekun klienta: admin / handlowy/wszystkie (komponent sam się chowa). */}
+              <OwnerAssign
+                contractorId={salesFor.id}
+                currentId={salesFor.salespersonId ?? null}
+                onSaved={(sid) => setSalesFor((c) => (c ? { ...c, salespersonId: sid } : c))}
+              />
+              <SalesEntitySections
+                contractorId={salesFor.id}
+                editable={editable}
+                className="space-y-4"
+                client={{ id: salesFor.id, name: salesFor.name, nip: salesFor.nip, city: salesFor.city }}
+              />
+            </>
           )}
         </DialogContent>
       </Dialog>

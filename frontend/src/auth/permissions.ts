@@ -133,6 +133,48 @@ export function tabKeyForPath(pathname: string): string | null {
   return null;
 }
 
+/**
+ * Klucze, które same w sobie są „stroną startową” sekcji — kolejność = priorytet
+ * przy wyborze strony głównej konta, które nie widzi Dashboardu (QA W8).
+ * Handlowiec ląduje na swoim pulpicie, nie na zerach z kartoteki.
+ */
+const HOME_PRIORITY = [
+  "handlowy/pulpit",
+  "handlowy/leady",
+  "orders",
+  "objects",
+  "contractors",
+  "technical/kalendarz",
+  "technical/projekty",
+  "technical/oferty",
+];
+
+/** Klucze, które pokazuje Dashboard („/”) — kartoteka i umowy. */
+export const DASHBOARD_KEYS = ["contractors", "objects", "contracts"] as const;
+
+/**
+ * Strona, na której konto ma sens wylądować: „/” (Dashboard), gdy widzi choć
+ * jedną kartotekę z Dashboardu; inaczej pierwsza dostępna zakładka (pulpit
+ * handlowy przed resztą). `null` = konto bez żadnej zakładki.
+ */
+export function homePathFor(user: AuthUser | null): string | null {
+  if (!user) return null;
+  if (user.role === "admin") return "/";
+  if (DASHBOARD_KEYS.some((k) => canView(user, k))) return "/";
+  for (const k of HOME_PRIORITY) if (canView(user, k)) return `/${k}`;
+  const any = TABS.find(
+    (t) => !NON_NAVIGABLE_KEYS.has(t.key) && t.key !== "technik" && canView(user, t.key)
+  );
+  return any ? `/${any.key}` : null;
+}
+
+/** Etykieta zakładki dla komunikatu „Brak dostępu” („Ogólne · Zlecenia”). */
+export function tabLabelFor(key: string): string | null {
+  const t = TABS.find((x) => x.key === key);
+  if (!t) return null;
+  return t.group === "Ogólne" ? t.label : `${t.group} · ${t.label}`;
+}
+
 export function levelFor(user: AuthUser | null, tabKey: string): PermLevel {
   if (!user) return "none";
   if (user.role === "admin") return "edit";

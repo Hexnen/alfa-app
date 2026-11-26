@@ -45,6 +45,7 @@ import calendarRoutes, { calendarPublicRoutes } from "./calendar.js";
 import activityRoutes from "./activity.js";
 import analyticsRoutes from "./analytics.js";
 import leadsRoutes from "./leads.js";
+import leadProjectsRoutes from "./lead-projects.js";
 import contactsRoutes from "./contacts.js";
 import linksRoutes from "./links.js";
 import technikRoutes from "./technik.js";
@@ -94,8 +95,10 @@ const BODY_LIMIT_OUTLOOK_MSG = 12 * MB;
  * przyjmowała ciało dowolnej długości. Upload DWG ma własną kontrolę rozmiaru
  * w src/routes/monitoring.ts — tutaj tylko wpuszczamy go do tej klasy.
  */
-function bodyLimitFor(path: string, method: string): number {
-  if (/^\/monitoring\/\d+\/(data|snapshots|dwg-import)$/.test(path) && method !== "GET") {
+export function bodyLimitFor(path: string, method: string): number {
+  // overlays/photos: plan i zdjęcie idą jako data-URL w JSON-ie (trasa przyjmuje do 8 M / 4 M znaków) —
+  // przy domyślnych 2 MB każdy większy plan z PDF/DWG/obrazu dostawał 413 i znikał po odświeżeniu.
+  if (/^\/monitoring\/\d+\/(data|snapshots|dwg-import|overlays|photos)$/.test(path) && method !== "GET") {
     return BODY_LIMIT_DESIGNER;
   }
   if (/^\/monitoring\/snapshots\/\d+$/.test(path) && method === "PUT") return BODY_LIMIT_DESIGNER;
@@ -322,7 +325,7 @@ api.get("/stats", async (c) => {
     // Przychód miesięczny = abonament + dzierżawa sprzętu (obie kwoty płatne co miesiąc).
     const [monthlyValueSum] = await db
       .select({
-        sum: sql<number>`COALESCE(sum(COALESCE(monthly_zdw, 0) + COALESCE(monthly_ofi, 0) + COALESCE(monthly_rental, 0)), 0)`,
+        sum: sql<number>`COALESCE(sum(COALESCE(monthly_zdw, 0) + COALESCE(monthly_ofi, 0) + COALESCE(monthly_gi, 0) + COALESCE(monthly_rental, 0)), 0)`,
       })
       .from(o)
       .where(eq(o.status, "active"));
@@ -406,6 +409,8 @@ api.route("/analytics", analyticsRoutes);
 // Lejek handlowy — jak analityka, POD strażnikiem: `/leads` i `/contacts` mają
 // własne wpisy w API_TAB_MAP (src/middleware/auth.ts), a bez strażnika kwoty
 // i kontakty klientów byłyby widoczne dla każdego zalogowanego.
+// Projekt CCTV z karty szansy (Pipeline Faza 3) — ten sam wpis `/leads` w API_TAB_MAP.
+api.route("/leads", leadProjectsRoutes);
 api.route("/leads", leadsRoutes);
 api.route("/contacts", contactsRoutes);
 

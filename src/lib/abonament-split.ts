@@ -1,3 +1,4 @@
+import { SERVICE_REGISTRY } from "./service-registry.js";
 import { sql } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 
@@ -7,8 +8,10 @@ import type { SQL } from "drizzle-orm";
  * Obiekt płaci co miesiąc trzy różne rzeczy i do tej pory dwie z nich siedziały
  * w jednej kolumnie `objects.monthly_value`:
  *
- *   monthly_zdw    — zdalny dozór wizyjny: kamery, SSWiN, wideorecepcja (CMA),
+ *   monthly_zdw    — zdalny dozór wizyjny: kamery, SSWiN, wideorecepcja,
+ *                    wideoweryfikacja, KD (wszystko, co obsługuje CMA — rejestr usług),
  *   monthly_ofi    — ochrona fizyczna: ludzie stojący na obiekcie,
+ *   monthly_gi     — grupa interwencyjna (Faza 2, osobna linia — nie wliczana w inne),
  *   monthly_rental — dzierżawa sprzętu (osobna kolumna od sierpnia 2026).
  *
  * DLACZEGO TO BOLAŁO: Analityka ma przekrój usługowy (`?service=zdv|ofi|all`),
@@ -44,6 +47,7 @@ const SPLIT_INVOICE_NOTE = "Abonament rozdzielony z faktury zbiorczej";
 
 export type SplitSource =
   | "brak-kwoty"
+  | "sama-gi"
   | "brak-ofi"
   | "sama-ofi"
   | "wplyw-bankowy"
@@ -59,6 +63,10 @@ export interface SplitInput {
   hasCameras: boolean;
   hasSswin: boolean;
   hasVideoreception: boolean;
+  /** Faza 2 — usługi z rejestru; opcjonalne dla starszych wołających (skrypty migracji). */
+  hasVideoverification?: boolean | null;
+  hasKd?: boolean | null;
+  hasGi?: boolean | null;
   /** Notatki obiektu — niosą pochodzenie ceny (patrz stałe wyżej). */
   notes?: string | null;
   /** Czy cena pochodzi z rejestru CMA (`monitored_objects.extra_data1`). */
@@ -68,6 +76,8 @@ export interface SplitInput {
 export interface SplitResult {
   monthlyZdw: number | null;
   monthlyOfi: number | null;
+  /** Linia GI — wyłącznie reguła „sama GI”; przy mieszanym obiekcie kwotę GI wpisuje się osobno. */
+  monthlyGi?: number | null;
   /** Którą regułą to wyszło — do raportu migracji i do tłumaczenia się z liczby. */
   source: SplitSource;
   /** Czy trzeba dopisać `SPLIT_TODO_NOTE` do notatek (rozstrzygnięcie zgadywane). */
@@ -79,8 +89,11 @@ export function hasZdwService(o: {
   hasCameras: boolean;
   hasSswin: boolean;
   hasVideoreception: boolean;
+  hasVideoverification?: boolean | null;
+  hasKd?: boolean | null;
 }): boolean {
-  return o.hasCameras || o.hasSswin || o.hasVideoreception;
+  const flags = o as unknown as Record<string, boolean | null | undefined>;
+  return SERVICE_REGISTRY.some((d) => d.abonamentLine === "zdw" && !!flags[d.flag]);
 }
 
 /** Flagi usługowe z notatki o fakturze zbiorczej: „… Pozycje: … [ZDV] 3875 zł". */
@@ -117,6 +130,10 @@ export function splitAbonament(input: SplitInput): SplitResult {
   if (value === null) {
     return { monthlyZdw: null, monthlyOfi: null, source: "brak-kwoty", uncertain: false };
   }
+  // Sama grupa interwencyjna (bez CMA i bez OFI) — kwota należy do linii GI.
+  if (input.hasGi && !input.hasOfi && !hasZdwService(input)) {
+    return { monthlyZdw: null, monthlyOfi: null, monthlyGi: value, source: "sama-gi", uncertain: false };
+  }
   const zdw: SplitResult = { monthlyZdw: value, monthlyOfi: null, source: "brak-ofi", uncertain: false };
   if (!input.hasOfi) return zdw;
   if (!hasZdwService(input)) {
@@ -151,10 +168,11 @@ export function splitAbonament(input: SplitInput): SplitResult {
  */
 export function monthlyValueOf(
   monthlyZdw: number | null | undefined,
-  monthlyOfi: number | null | undefined
+  monthlyOfi: number | null | undefined,
+  monthlyGi?: number | null | undefined
 ): number | null {
-  if ((monthlyZdw ?? null) === null && (monthlyOfi ?? null) === null) return null;
-  return (monthlyZdw ?? 0) + (monthlyOfi ?? 0);
+  if ((monthlyZdw ?? null) === null && (monthlyOfi ?? null) === null && (monthlyGi ?? null) === null) return null;
+  return (monthlyZdw ?? 0) + (monthlyOfi ?? 0) + (monthlyGi ?? 0);
 }
 
 /**
@@ -163,22 +181,22 @@ export function monthlyValueOf(
  * interpolowaną kolumnę bez kwalifikatora tabeli, a w podzapytaniu skorelowanym
  * trafiłaby wtedy w kolumnę zapytania nadrzędnego (patrz src/routes/salespeople.ts).
  */
-export const MONTHLY_VALUE_SQL: SQL = sql`(coalesce(objects.monthly_zdw, 0) + coalesce(objects.monthly_ofi, 0))`;
+export const MONTHLY_VALUE_SQL: SQL = sql`(coalesce(objects.monthly_zdw, 0) + coalesce(objects.monthly_ofi, 0) + coalesce(objects.monthly_gi, 0))`;
 /** Przychód miesięczny obiektu: oba abonamenty + dzierżawa sprzętu. */
-export const MONTHLY_REVENUE_SQL: SQL = sql`(coalesce(objects.monthly_zdw, 0) + coalesce(objects.monthly_ofi, 0) + coalesce(objects.monthly_rental, 0))`;
+export const MONTHLY_REVENUE_SQL: SQL = sql`(coalesce(objects.monthly_zdw, 0) + coalesce(objects.monthly_ofi, 0) + coalesce(objects.monthly_gi, 0) + coalesce(objects.monthly_rental, 0))`;
 /** Czy KTÓRAKOLWIEK kwota przychodu jest uzupełniona (brak ≠ zero). */
-export const HAS_ANY_REVENUE_SQL: SQL = sql`(objects.monthly_zdw is not null or objects.monthly_ofi is not null or objects.monthly_rental is not null)`;
+export const HAS_ANY_REVENUE_SQL: SQL = sql`(objects.monthly_zdw is not null or objects.monthly_ofi is not null or objects.monthly_gi is not null or objects.monthly_rental is not null)`;
 
 /** Wariant z prefiksem aliasu tabeli — dla podzapytań z własnym aliasem obiektów. */
 export function monthlyRevenueSqlFor(alias: string): SQL {
   return sql.raw(
-    `(coalesce(${alias}.monthly_zdw, 0) + coalesce(${alias}.monthly_ofi, 0) + coalesce(${alias}.monthly_rental, 0))`
+    `(coalesce(${alias}.monthly_zdw, 0) + coalesce(${alias}.monthly_ofi, 0) + coalesce(${alias}.monthly_gi, 0) + coalesce(${alias}.monthly_rental, 0))`
   );
 }
 
 /** Wariant z prefiksem aliasu tabeli — „ma jakikolwiek przychód”. */
 export function hasAnyRevenueSqlFor(alias: string): SQL {
   return sql.raw(
-    `(${alias}.monthly_zdw is not null or ${alias}.monthly_ofi is not null or ${alias}.monthly_rental is not null)`
+    `(${alias}.monthly_zdw is not null or ${alias}.monthly_ofi is not null or ${alias}.monthly_gi is not null or ${alias}.monthly_rental is not null)`
   );
 }

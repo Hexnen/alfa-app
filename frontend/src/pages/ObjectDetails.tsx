@@ -75,7 +75,7 @@ import {
 import { ObjectInterventionSection } from "@/components/interventions/ObjectInterventionSection";
 import { ObjectContractDraftsSection } from "@/components/contracts/ObjectContractDraftsSection";
 import { ObjectMonitoringProjectsSection } from "@/components/monitoring/ObjectMonitoringProjectsSection";
-import { SalesEntitySections } from "@/components/sales/SalesEntitySections";
+import { OwnerAssign, SalesEntitySections } from "@/components/sales/SalesEntitySections";
 import { CalendarEventDialog, type CalendarDialogMode } from "@/components/CalendarEventDialog";
 import { BillingBadge, ProtocolBadge, QuoteBadge, RealizationBadge } from "@/components/CalendarEventBadges";
 import {
@@ -106,7 +106,8 @@ import {
 } from "@/components/analytics";
 import { tip, tipAttrs } from "@/components/ui/tooltip";
 import { Input } from "@/components/ui/input";
-import { cn } from "@/lib/utils";
+import { cn, joinAddress } from "@/lib/utils";
+import { SERVICE_TONES } from "@/lib/serviceRegistry";
 import { ReadOnlyBanner } from "@/components/ReadOnlyBanner";
 import { ObjectForm } from "@/components/ObjectForm";
 import { ObjectNotes } from "@/components/ObjectNotes";
@@ -168,18 +169,8 @@ const CONTRACT_TONE: Record<string, PillTone> = {
   terminated: "red",
 };
 
-/**
- * Tony rodzajów usług — kopia mapy z `components/ObjectServicesEditor.tsx:47`,
- * żeby ta sama usługa miała ten sam kolor w edytorze i w kartotece. Kopia, a nie
- * import: plik edytora eksportuje wyłącznie komponent (reguła
- * react-refresh/only-export-components).
- */
-const SERVICE_TONE: Record<ObjectServiceKind, PillTone> = {
-  kamery: "sky",
-  sswin: "amber",
-  wideorecepcja: "violet",
-  ofi: "emerald",
-};
+/** Tony rodzajów usług — z rejestru usług (ten sam kolor w edytorze i w kartotece). */
+const SERVICE_TONE: Readonly<Record<ObjectServiceKind, PillTone>> = SERVICE_TONES;
 
 const workflowOptions: Record<
   string,
@@ -483,7 +474,10 @@ export function ObjectDetails() {
           hasCameras: object.hasCameras,
           hasSswin: object.hasSswin,
           hasVideoreception: object.hasVideoreception,
+          hasVideoverification: object.hasVideoverification,
+          hasKd: object.hasKd,
           hasOfi: object.hasOfi,
+          hasGi: object.hasGi,
           cameraCount: object.cameraCount,
         };
   const activeServiceKeys = objectServicesOf(flags);
@@ -499,19 +493,26 @@ export function ObjectDetails() {
   // więc zysku ani marży nie liczymy — inaczej każdy pusty obiekt miałby 100%.
   const monthlyCost = object.monthlyCost ?? null;
   const setupCost = object.setupCost ?? null;
-  // Przychód miesięczny = abonament ZDW + abonament OFI + dzierżawa sprzętu
+  // Przychód miesięczny = abonament ZDW + abonament OFI + abonament GI + dzierżawa sprzętu
   // (klient płaci wszystkie trzy pozycje).
   const monthlyRevenue =
-    (object.monthlyZdw ?? 0) + (object.monthlyOfi ?? 0) + (object.monthlyRental ?? 0);
+    (object.monthlyZdw ?? 0) +
+    (object.monthlyOfi ?? 0) +
+    (object.monthlyGi ?? 0) +
+    (object.monthlyRental ?? 0);
   // Puste kwoty to „nieuzupełnione”, a nie 0 zł — tak samo jak przy koszcie
   // niżej. Bez tego obiekt bez kwot chwaliłby się „0,00 zł przychodu” obok
   // kreski w koszcie, jakby przychód ktoś ustalił na zero.
   const hasRevenue =
-    object.monthlyZdw != null || object.monthlyOfi != null || object.monthlyRental != null;
+    object.monthlyZdw != null ||
+    object.monthlyOfi != null ||
+    object.monthlyGi != null ||
+    object.monthlyRental != null;
   /** Rozbicie pod kwotą — pokazujemy tylko wypełnione linie, kreski nic nie wnoszą. */
   const revenueParts = [
     object.monthlyZdw != null ? `ZDW ${formatCurrency(object.monthlyZdw)}` : null,
     object.monthlyOfi != null ? `OFI ${formatCurrency(object.monthlyOfi)}` : null,
+    object.monthlyGi != null ? `GI ${formatCurrency(object.monthlyGi)}` : null,
     object.monthlyRental != null ? `dzierżawa ${formatCurrency(object.monthlyRental)}` : null,
   ].filter((s): s is string => s !== null);
   const monthlyProfit = monthlyCost === null ? null : monthlyRevenue - monthlyCost;
@@ -716,7 +717,7 @@ export function ObjectDetails() {
               <Row icon={MapPin} label="Adres">
                 {object.address || object.city ? (
                   <div className="font-medium">
-                    {[object.address, object.city].filter(Boolean).join(", ")}
+                    {joinAddress(object.address, object.city)}
                   </div>
                 ) : (
                   <Empty />
@@ -771,6 +772,10 @@ export function ObjectDetails() {
                 </div>
               </Row>
 
+              <Row icon={Building2} label="Rodzaj obiektu">
+                {object.objectKind ? object.objectKind : <Empty />}
+              </Row>
+
               <Row icon={Wrench} label="Instalacja">
                 {installationTypeLabels[object.installationType] ?? <Empty />}
               </Row>
@@ -801,6 +806,16 @@ export function ObjectDetails() {
                 ) : (
                   <Empty />
                 )}
+                {/* Przypisanie opiekuna (admin / handlowy/wszystkie) — `PATCH /leads/owners`,
+                    bez klucza `objects` edit; komponent sam się chowa bez uprawnień. */}
+                <div className="mt-1.5">
+                  <OwnerAssign
+                    objectId={object.id}
+                    currentId={object.salesperson?.id ?? null}
+                    inherited={object.salesperson?.inherited}
+                    onSaved={() => void reload(object.id)}
+                  />
+                </div>
               </Row>
 
               <Row icon={CalendarClock} label="Przew. zakończenie">
@@ -1058,6 +1073,11 @@ export function ObjectDetails() {
         objectId={object.id}
         editable={canEdit("objects")}
         className="grid gap-4 lg:grid-cols-2"
+        client={
+          object.contractor
+            ? { id: object.contractor.id, name: object.contractor.name, nip: object.contractor.nip, city: object.contractor.city }
+            : null
+        }
       />
 
       {/* --- Grupa interwencyjna: warunki i podjazdy ---

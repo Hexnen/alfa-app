@@ -12,11 +12,12 @@ import type { AnalyticsService } from "@/lib/api";
 export const SERVICE_LABELS: Record<AnalyticsService, string> = {
   zdv: "ZDV",
   ofi: "OFI",
-  all: "Oba",
+  gi: "GI",
+  all: "Wszystko",
 };
 
 /**
- * Dopisek do podpisu liczby: „ (OFI)". Przy „Oba" pusty — dopisywanie „(oba)"
+ * Dopisek do podpisu liczby: „ (OFI)". Przy „Wszystko" pusty — dopisywanie „(oba)"
  * do każdego kafelka byłoby szumem w domyślnym widoku.
  */
 export function serviceTag(service: AnalyticsService): string {

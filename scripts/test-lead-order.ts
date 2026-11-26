@@ -265,7 +265,9 @@ try {
     title: `${PREFIX} Biurowiec Centrum`,
     // „kontakt”, nie „oferta”: od wizji wzwyż pinezka jest wymagana, a test
     // prefillu sprawdza właśnie szansę BEZ pinezki (HANDLOWY-NOWA-SZANSA).
-    stage: "kontakt",
+    // Faza 2: POST od razu na „kontakt” wymaga osoby kontaktowej (bramka) — zakładamy na
+    // „nowy”, a etap ustawiamy fiksturą (bramki: test-pipeline-faza2-readiness).
+    stage: "nowy",
     contractorId: contractor.id,
     // Kontrahent spoza portfela handlowca — podpinany po NIP-ie.
     contractorNip: leadNip,
@@ -278,6 +280,7 @@ try {
   });
   ok("POST /leads → 201", created.status === 201, created);
   const leadId = dataOf<{ id: number }>(created).id;
+  db.update(schema.leads).set({ stage: "kontakt" }).where(eq(schema.leads.id, leadId)).run();
 
   // Dwie osoby: „główna” ma wygrać z pierwszą z listy.
   await S("POST", "/contacts", {
@@ -336,9 +339,25 @@ try {
     pf.objectServices.map((s) => s.service).sort().join() === "kamery,ofi",
     pf.objectServices
   );
-  ok("prefill: montaż kamer i grupa interwencyjna z usług", pf.isCameraInstallation && pf.interventionGroup, pf);
+  // Faza 2: „ochrona” (alias OFI) NIE zapala grupy interwencyjnej — GI to osobna usługa `gi`.
+  ok("prefill: montaż kamer z usług, „ochrona” ≠ grupa interwencyjna", pf.isCameraInstallation && pf.interventionGroup === false, pf);
   ok("prefill: e-mail do faktur z kartoteki kontrahenta", pf.payerInvoiceEmail === "faktury@example.invalid", pf);
   ok("prefill: szansa bez obiektu i bez pinezki → pusty link lokalizacji", pf.objectLocationUrl === "", pf);
+
+  // Faza 0 (pkt 6): współrzędne szansy idą do prefillu także bez obiektu.
+  {
+    db.update(schema.leads).set({ lat: 50.3, lng: 18.9 }).where(eq(schema.leads.id, leadId)).run();
+    const withCoords = dataOf<{ objectLat: number | null; objectLng: number | null; objectLocationUrl: string }>(
+      await S("GET", `/leads/${leadId}/order-prefill`)
+    );
+    ok("prefill bez obiektu: lat/lng z szansy", withCoords.objectLat === 50.3 && withCoords.objectLng === 18.9, withCoords);
+    ok(
+      "prefill bez obiektu: link lokalizacji złożony ze współrzędnych szansy",
+      withCoords.objectLocationUrl === "https://www.google.com/maps?q=50.3,18.9",
+      withCoords
+    );
+    db.update(schema.leads).set({ lat: null, lng: null }).where(eq(schema.leads.id, leadId)).run();
+  }
 
   // =========================================================================
   // 2. POST /orders z leadId — link w obie strony + wpis w dzienniku
@@ -405,12 +424,38 @@ try {
       fromCoords
     );
 
-    // Pinezka wpisana w szansie ma pierwszeństwo przed kartoteką.
+    // Faza 0 (pkt 6): szansa z obiektem — nazwa, adres i współrzędne z OBIEKTU,
+    // nie z tytułu/adresu szansy; lokalizacja obiektu wygrywa z pinezką szansy.
     const leadMaps = "https://maps.google.com/?q=51.1,17.03";
-    db.update(schema.leads).set({ mapsUrl: leadMaps }).where(eq(schema.leads.id, leadId)).run();
-    const fromLead = dataOf<{ objectLocationUrl: string }>(await S("GET", `/leads/${leadId}/order-prefill`));
-    ok("prefill: pinezka szansy wygrywa z kartoteką obiektu", fromLead.objectLocationUrl === leadMaps, fromLead);
-    db.update(schema.leads).set({ mapsUrl: null }).where(eq(schema.leads.id, leadId)).run();
+    db.update(schema.leads)
+      .set({ mapsUrl: leadMaps, lat: 51.1, lng: 17.03, address: "ul. Z szansy 3", city: "Wrocław" })
+      .where(eq(schema.leads.id, leadId))
+      .run();
+    db.update(schema.objects)
+      .set({ name: `${PREFIX} Nazwa z kartoteki`, address: "ul. Kartotekowa 9", city: "Bytom" })
+      .where(eq(schema.objects.id, order.objectId))
+      .run();
+    const fromObj = dataOf<{
+      objectName: string;
+      objectAddress: string;
+      objectCity: string;
+      objectLat: number | null;
+      objectLng: number | null;
+      objectLocationUrl: string;
+    }>(await S("GET", `/leads/${leadId}/order-prefill`));
+    ok("prefill z obiektem: nazwa z kartoteki obiektu", fromObj.objectName === `${PREFIX} Nazwa z kartoteki`, fromObj);
+    ok("prefill z obiektem: adres i miasto z obiektu", fromObj.objectAddress === "ul. Kartotekowa 9" && fromObj.objectCity === "Bytom", fromObj);
+    ok("prefill z obiektem: współrzędne z obiektu", fromObj.objectLat === 50.2649 && fromObj.objectLng === 19.0238, fromObj);
+    ok(
+      "prefill z obiektem: lokalizacja obiektu wygrywa z pinezką szansy",
+      fromObj.objectLocationUrl === "https://www.google.com/maps?q=50.2649,19.0238",
+      fromObj
+    );
+    // Obiekt bez żadnej lokalizacji — wtedy pinezka szansy.
+    db.update(schema.objects).set({ latitude: null, longitude: null }).where(eq(schema.objects.id, order.objectId)).run();
+    const fallback = dataOf<{ objectLocationUrl: string }>(await S("GET", `/leads/${leadId}/order-prefill`));
+    ok("prefill: obiekt bez lokalizacji → pinezka szansy", fallback.objectLocationUrl === leadMaps, fallback);
+    db.update(schema.leads).set({ mapsUrl: null, lat: null, lng: null }).where(eq(schema.leads.id, leadId)).run();
   }
 
   // =========================================================================
@@ -424,6 +469,22 @@ try {
     !db.select().from(schema.objects).where(eq(schema.objects.name, `${PREFIX} Drugi obiekt`)).get(),
     "obiekt z odrzuconej transakcji został w bazie"
   );
+
+  // =========================================================================
+  // 3b. Faza 0 (pkt 1): „Wygrana” na szansie ze zleceniem — obiekt zlecenia,
+  //     bez drugiego obiektu; ponowne wywołanie → 409
+  // =========================================================================
+  {
+    const objectsOfClient = () =>
+      db.select().from(schema.objects).where(eq(schema.objects.contractorId, contractor.id)).all().length;
+    const before = objectsOfClient();
+    // Faza 2: `convert` usunięte — `win` na szansie ze zleceniem = 409 (bez duplikatu obiektu).
+    const conv = await S("POST", `/leads/${leadId}/convert`, { object: { name: `${PREFIX} Duplikat z konwersji`, hasCameras: true } });
+    ok("POST /leads/:id/convert → 404 (trasa usunięta)", conv.status === 404, conv);
+    const again = await S("POST", `/leads/${leadId}/win`, { noOffer: true });
+    ok("win szansy ze zleceniem → 409", again.status === 409, again);
+    ok("brak duplikatu obiektu", objectsOfClient() === before, objectsOfClient());
+  }
 
   // =========================================================================
   // 4. Filtry i etykiety na liście zleceń
@@ -462,7 +523,7 @@ try {
   // =========================================================================
   const ghost = await S("POST", "/leads", {
     title: `${PREFIX} Duch`,
-    privatePerson: true,
+    prospectNip: freshNip(),
     prospectName: `${PREFIX} Duch`,
     salespersonId: salesperson.id,
   });
@@ -490,7 +551,7 @@ try {
   // =========================================================================
   const publicLead = await S("POST", "/leads", {
     title: `${PREFIX} Cudza szansa`,
-    privatePerson: true,
+    prospectNip: freshNip(),
     prospectName: `${PREFIX} Cudzy klient`,
     salespersonId: salesperson.id,
   });
@@ -527,8 +588,10 @@ try {
   // =========================================================================
   const offerLead = await S("POST", "/leads", {
     title: `${PREFIX} Szansa na ofertę`,
-    stage: "oferta",
+    stage: "nowy",
     contractorId: contractor.id,
+    services: ["sswin"],
+    installationType: "new",
     objectKind: "Biurowiec",
     mapsUrl: "https://www.google.com/maps?q=50.2649,19.0238",
     address: "ul. Ofertowa 7",
@@ -536,6 +599,7 @@ try {
     salespersonId: salesperson.id,
   });
   const offerLeadId = dataOf<{ id: number }>(offerLead).id;
+  db.update(schema.leads).set({ stage: "oferta" }).where(eq(schema.leads.id, offerLeadId)).run();
 
   const offerRes = await S("POST", "/offers", {
     date: new Date().toISOString().slice(0, 10),
@@ -586,29 +650,49 @@ try {
   ok("POST /offers/:id/items → 200", itemRes.status === 200 || itemRes.status === 201, itemRes);
   const sendRes = await S("POST", `/offers/${offer.id}/send`);
   ok("POST /offers/:id/send → 200", sendRes.status === 200, sendRes);
+  // Faza 1, pkt 4: oferta z szansy NIE zakłada zlecenia akceptacją — wygrana idzie z karty szansy.
   const accepted = await S("POST", `/offers/${offer.id}/accept`, {
     requesterName: "Maria Główna",
     requesterPhone: "601202303",
     requesterEmail: "maria@example.invalid",
   });
-  ok("POST /offers/:id/accept → 200", accepted.status === 200, accepted);
+  ok("POST /offers/:id/accept (oferta z szansą) → 409", accepted.status === 409 && /karty szansy/.test(accepted.error ?? ""), accepted);
+  const blockerHead = dataOf<{ offer: { acceptBlocker: string | null } }>(await S("GET", `/offers/${offer.id}`)).offer;
+  ok("GET /offers/:id: acceptBlocker kieruje na kartę szansy", /karty szansy/.test(blockerHead.acceptBlocker ?? ""), blockerHead);
+
+  const won = await S("POST", `/leads/${offerLeadId}/win`, {
+    offerId: offer.id,
+    requesterName: "Maria Główna",
+    requesterPhone: "601202303",
+    requesterEmail: "maria@example.invalid",
+    contactPerson: "Maria Główna",
+    contactPhone: "601202303",
+    // Faza 2: bramka wygranej — termin startu, liczba kamer (sekcja CCTV w ofercie);
+    // e-mail do faktur z kartoteki/kontaktu.
+    serviceStartDate: new Date().toISOString().slice(0, 10),
+    cameraCount: 4,
+  });
+  ok("POST /leads/:id/win z ofertą → 201", won.status === 201, won);
 
   const acceptedLog = leadLog(offerLeadId);
   ok(
-    "dziennik szansy: wpis o akceptacji oferty",
-    acceptedLog.some((e) => e.action === "linked" && (e.summary ?? "").includes("zaakceptowana")),
+    "dziennik szansy: wpis o wygranej z ofertą",
+    acceptedLog.some((e) => e.action === "won" && (e.summary ?? "").includes(offer.number)),
     acceptedLog.map((e) => `${e.action}: ${e.summary}`)
   );
   const afterAccept = leadRow(offerLeadId);
-  ok("akceptacja NIE zmienia etapu szansy", afterAccept.stage === "oferta", afterAccept);
-  ok("akceptacja podpina zlecenie do szansy", afterAccept.orderId !== null, afterAccept);
-  ok("akceptacja przesuwa last_activity_at", !!afterAccept.lastActivityAt, afterAccept);
+  ok("wygrana ustawia etap „wygrany”", afterAccept.stage === "wygrany" && !!afterAccept.wonAt, afterAccept);
+  ok("wygrana podpina zlecenie do szansy", afterAccept.orderId !== null, afterAccept);
+  ok("wygrana przesuwa last_activity_at", !!afterAccept.lastActivityAt, afterAccept);
   const acceptedOrder = db
     .select()
     .from(schema.orders)
     .where(eq(schema.orders.id, afterAccept.orderId!))
     .get();
-  ok("zlecenie z akceptacji dziedziczy handlowca oferty", acceptedOrder?.salespersonId === salesperson.id, acceptedOrder);
+  ok("zlecenie z wygranej dziedziczy handlowca szansy", acceptedOrder?.salespersonId === salesperson.id, acceptedOrder);
+  ok("zlecenie z wygranej: kwota abonamentu/notatka z oferty", (acceptedOrder?.notes ?? "").includes(offer.number), acceptedOrder);
+  const offerAfter = db.select().from(schema.offers).where(eq(schema.offers.id, offer.id)).get();
+  ok("wybrana oferta → accepted z orderId", offerAfter?.status === "accepted" && offerAfter.orderId === afterAccept.orderId, offerAfter);
 } finally {
   cleanup();
 }

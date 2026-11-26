@@ -166,6 +166,7 @@ import { tip } from "@/components/ui/tooltip";
 import { RichText } from "@/components/RichText";
 import { ShareEventDialog } from "@/components/calendar/ShareEventDialog";
 import { RangeBadge, TechnicianPickerDialog } from "@/components/calendar/TechnicianPickerDialog";
+import { LeadRequestEventCard } from "@/components/calendar/LeadRequestEventCard";
 import { useTechnicianRange } from "@/lib/use-technician-range";
 import {
   TECH_TAB_LABEL,
@@ -4870,6 +4871,10 @@ export function CalendarEventDialog({
 
   const scrollBody = (
     <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+      {/* Faza 3: zadanie z prośby handlowca o projekt → „Załóż projekt dla szansy”. */}
+      {event && cfg.department === "technical" && event.type === "przygotowanie" && !event.deletedAt && (
+        <LeadRequestEventCard eventId={event.id} />
+      )}
       {readOnly ? viewBody : formBody}
       {historySection}
       {error && (

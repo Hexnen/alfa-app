@@ -63,6 +63,43 @@ export interface VersionUpdate {
  */
 export const UPDATES_CURRENT: VersionUpdate[] = [
   {
+    version: "1.25.0",
+    date: "2026-11-26",
+    title: "Lejek sprzedaży: od szansy do zlecenia",
+    entries: [
+      {
+        text: "Karta szansy pokazuje, czego brakuje do następnego etapu, i pozwala uzupełnić to na miejscu, zamiast szukać pól w pełnym formularzu",
+        type: "feat",
+        module: "handlowy",
+      },
+      {
+        text: "Ofertę robi się wprost z karty szansy, a wygrana od razu zakłada zlecenie wypełnione danymi z oferty i szansy",
+        type: "feat",
+        module: "handlowy",
+      },
+      {
+        text: "Szansę można założyć na istniejący obiekt: rozbudowa pokazuje zestawienie „było → będzie”, a zmianę warunków zatwierdza biuro",
+        type: "feat",
+        module: "handlowy",
+      },
+      {
+        text: "Projekt monitoringu zakłada się z karty szansy albo zleca technikowi jednym kliknięciem",
+        type: "feat",
+        module: "handlowy",
+      },
+      {
+        text: "Plan do projektu można wczytać z pliku JPG lub PNG i ustawić mu skalę, bez przerabiania go na PDF",
+        type: "feat",
+        module: "techniczny",
+      },
+      {
+        text: "Usługi mają jedną wspólną listę: OFI i grupa interwencyjna są osobno, doszły kontrola dostępu i wideoweryfikacja",
+        type: "tweak",
+        module: "ogolne",
+      },
+    ],
+  },
+  {
     version: "1.24.0–1.24.2",
     date: "2026-11-04",
     title: "Technicy: obszar działania i mapa",

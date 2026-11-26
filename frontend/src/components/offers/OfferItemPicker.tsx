@@ -8,13 +8,14 @@
  * kontrolki zmuszałoby do ciągłego przełączania kontekstu.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Package, Wrench } from "lucide-react";
+import { PencilLine, Package, Wrench } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import type { Service, OfferCatalogItem } from "@/lib/api";
 import { fmtPln, fmtQty } from "./offersShared";
 
 export interface PickedItem {
-  source: "warehouse" | "service";
+  /** `manual` — pozycja spoza katalogu, wpisana z ręki (nazwa = to, co wpisano). */
+  source: "warehouse" | "service" | "manual";
   warehouseItemId?: number;
   serviceId?: number;
   name: string;
@@ -80,7 +81,19 @@ export function OfferItemPicker({
     ].slice(0, MAX_SUGGESTIONS * 2);
   }, [query, items, services]);
 
-  const showList = open && suggestions.length > 0;
+  /*
+   * Pozycja spoza katalogu (QA W1): przy pustym katalogu handlowiec nie miał jak
+   * dopisać np. „Abonament monitoringu” — wyszukiwarka nic nie znajdowała.
+   * Ostatni wiersz listy = „Dodaj «…» jako własną pozycję”; Enter robi to samo,
+   * gdy nic z katalogu nie pasuje.
+   */
+  const manualName = query.trim();
+  const canManual = manualName.length >= 2;
+  const showList = open && (suggestions.length > 0 || canManual);
+  const pickManual = () => {
+    if (!canManual) return;
+    pick({ source: "manual", name: manualName, unit: "szt" });
+  };
   useEffect(() => {
     if (!showList) return;
     const measure = () => {
@@ -116,6 +129,12 @@ export function OfferItemPicker({
         onChange={(e) => {
           setQuery(e.target.value);
           setOpen(true);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" && suggestions.length === 0 && canManual) {
+            e.preventDefault();
+            pickManual();
+          }
         }}
         onFocus={() => setOpen(true)}
         onBlur={() => {
@@ -184,6 +203,24 @@ export function OfferItemPicker({
                 </span>
               </button>
             )
+          )}
+          {canManual && (
+            <button
+              type="button"
+              className="flex min-h-[44px] w-full items-center gap-2 border-t px-3 py-2 text-left text-sm hover:bg-accent md:min-h-0"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                if (blurTimer.current) window.clearTimeout(blurTimer.current);
+                pickManual();
+              }}
+              data-testid="offer-item-manual"
+            >
+              <PencilLine className="h-4 w-4 shrink-0 text-muted-foreground" />
+              <span className="flex-1 truncate">
+                Dodaj „{manualName}” jako własną pozycję
+              </span>
+              <span className="shrink-0 text-xs text-muted-foreground">cena do wpisania</span>
+            </button>
           )}
         </div>
       )}

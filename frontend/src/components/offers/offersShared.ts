@@ -2,6 +2,7 @@
  * Etykiety, tony i formatery modułu Ofert — w konwencji `warehouseShared.ts`.
  */
 import type { PillTone } from "@/lib/calendar-labels";
+import { SERVICE_REGISTRY } from "@/lib/serviceRegistry";
 import type {
   OfferItemBilling,
   OfferItemKind,
@@ -24,30 +25,56 @@ export const OFFER_KIND_LABEL: Record<OfferKind, string> = {
   serwis: "Serwis",
 };
 
+/**
+ * Kategorie sekcji oferty. Te, które sprzedają usługę obiektu, biorą etykietę
+ * i ton z rejestru usług (`@/lib/serviceRegistry`, `offerCategory`) — ta sama
+ * usługa ma ten sam kolor w ofercie, szansie i kartotece. Wyjątek: `cctv`
+ * zostaje „CCTV” (oferta mówi językiem systemów, nie usług).
+ */
+const SERVICE_CATEGORY_META = Object.fromEntries(
+  SERVICE_REGISTRY.map((d) => [d.offerCategory, { label: d.label, tone: d.tone }])
+) as Record<string, { label: string; tone: PillTone }>;
+
 export const OFFER_CATEGORY_META: Record<
   OfferSectionCategory,
   { label: string; tone: PillTone }
 > = {
-  cctv: { label: "CCTV", tone: "sky" },
-  sswin: { label: "SSWiN", tone: "violet" },
-  kd: { label: "Kontrola dostępu", tone: "indigo" },
-  wideoweryfikacja: { label: "Wideoweryfikacja", tone: "teal" },
-  abonament: { label: "Abonament", tone: "emerald" },
+  cctv: { label: "CCTV", tone: SERVICE_CATEGORY_META.cctv.tone },
+  sswin: SERVICE_CATEGORY_META.sswin,
+  kd: SERVICE_CATEGORY_META.kd,
+  wideoweryfikacja: SERVICE_CATEGORY_META.wideoweryfikacja,
+  wideorecepcja: SERVICE_CATEGORY_META.wideorecepcja,
+  ofi: SERVICE_CATEGORY_META.ofi,
+  gi: SERVICE_CATEGORY_META.gi,
+  abonament: { label: "Abonament", tone: "orange" },
   inne: { label: "Inne", tone: "muted" },
+};
+
+/** Klasy Tailwind per ton — pełne literały, żeby JIT je znalazł. */
+const TONE_UI: Partial<Record<PillTone, { bar: string; soft: string }>> = {
+  sky: { bar: "bg-sky-500", soft: "bg-sky-500/15 text-sky-700 dark:text-sky-300" },
+  amber: { bar: "bg-amber-500", soft: "bg-amber-500/15 text-amber-700 dark:text-amber-300" },
+  violet: { bar: "bg-violet-500", soft: "bg-violet-500/15 text-violet-700 dark:text-violet-300" },
+  indigo: { bar: "bg-indigo-500", soft: "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300" },
+  teal: { bar: "bg-teal-500", soft: "bg-teal-500/15 text-teal-700 dark:text-teal-300" },
+  emerald: { bar: "bg-emerald-500", soft: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" },
+  rose: { bar: "bg-rose-500", soft: "bg-rose-500/15 text-rose-700 dark:text-rose-300" },
+  orange: { bar: "bg-orange-500", soft: "bg-orange-500/15 text-orange-700 dark:text-orange-300" },
+  muted: { bar: "bg-slate-500", soft: "bg-slate-500/15 text-slate-700 dark:text-slate-300" },
 };
 
 /**
  * Kolory kategorii jako klasy Tailwind — pasek i kafel ikony w nagłówku dialogu,
  * dokładnie tak, jak `EVENT_TYPE_UI` robi to dla typów wydarzeń w kalendarzu.
+ * Abonament ma własny ton („orange”) — „emerald” należy teraz do OFI.
  */
-export const OFFER_CATEGORY_UI: Record<OfferSectionCategory, { bar: string; soft: string }> = {
-  cctv: { bar: "bg-sky-500", soft: "bg-sky-500/15 text-sky-700 dark:text-sky-300" },
-  sswin: { bar: "bg-violet-500", soft: "bg-violet-500/15 text-violet-700 dark:text-violet-300" },
-  kd: { bar: "bg-indigo-500", soft: "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300" },
-  wideoweryfikacja: { bar: "bg-teal-500", soft: "bg-teal-500/15 text-teal-700 dark:text-teal-300" },
-  abonament: { bar: "bg-emerald-500", soft: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300" },
-  inne: { bar: "bg-slate-500", soft: "bg-slate-500/15 text-slate-700 dark:text-slate-300" },
-};
+export const OFFER_CATEGORY_UI: Record<OfferSectionCategory, { bar: string; soft: string }> =
+  Object.fromEntries(
+    (Object.keys(OFFER_CATEGORY_META) as OfferSectionCategory[]).map((c) => [
+      c,
+      TONE_UI[OFFER_CATEGORY_META[c].tone] ?? TONE_UI.muted!,
+    ])
+  ) as Record<OfferSectionCategory, { bar: string; soft: string }>;
 
 export const OFFER_ITEM_KIND_LABEL: Record<OfferItemKind, string> = {
   material: "Sprzęt",
@@ -71,6 +98,9 @@ export const OFFER_SCOPE_LABEL: Record<string, string> = {
   sswin: "SSWiN",
   kd: "KD",
   wideoweryfikacja: "wideoweryfikacja",
+  wideorecepcja: "wideorecepcja",
+  ofi: "OFI",
+  gi: "GI",
   abonament: "abonament",
   inne: "inne",
   dzierzawa: "dzierżawa",
@@ -89,6 +119,9 @@ export const OFFER_QUICK_CATEGORIES: OfferSectionCategory[] = [
   "sswin",
   "kd",
   "wideoweryfikacja",
+  "wideorecepcja",
+  "ofi",
+  "gi",
   "abonament",
 ];
 
@@ -118,3 +151,15 @@ export const fmtPct = (v: number | null | undefined): string =>
 const qtyFormat = new Intl.NumberFormat("pl-PL", { maximumFractionDigits: 3 });
 export const fmtQty = (v: number | null | undefined): string =>
   qtyFormat.format(Number(v || 0));
+
+/**
+ * Sekcje, w których pozycja usługowa/ręczna jest domyślnie MIESIĘCZNA (QA W1):
+ * abonament monitoringu i dwie osobne linie abonamentu — OFI i grupa
+ * interwencyjna. Towar z magazynu zawsze zostaje jednorazowy.
+ */
+const MONTHLY_CATEGORIES = new Set<OfferSectionCategory>(["abonament", "ofi", "gi"]);
+
+/** Domyślny cykl nowej pozycji usługowej/ręcznej: sekcja abonamentowa albo „abonament” w nazwie. */
+export function defaultMonthly(category: OfferSectionCategory, name: string): boolean {
+  return MONTHLY_CATEGORIES.has(category) || /abonament/i.test(name);
+}

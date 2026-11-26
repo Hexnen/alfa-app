@@ -37,19 +37,10 @@ import {
   objectServiceLabels,
   todayIsoLocal,
 } from "@/lib/utils";
+import { SERVICE_TONES } from "@/lib/serviceRegistry";
 
-/**
- * Tony pigułek rodzajów usług. Kamery „sky” jak serwis w kalendarzu, OFI
- * „emerald” (ochrona fizyczna liczy się zupełnie inaczej niż dozór z centrum),
- * SSWiN „amber”, wideorecepcja „violet” — cztery tony, które da się rozróżnić
- * także w trybie ciemnym (`PILL_TONE`).
- */
-const SERVICE_TONE: Record<ObjectServiceKind, PillTone> = {
-  kamery: "sky",
-  sswin: "amber",
-  wideorecepcja: "violet",
-  ofi: "emerald",
-};
+/** Tony pigułek rodzajów usług — z rejestru usług (ten sam kolor w całym systemie). */
+const SERVICE_TONE: Readonly<Record<ObjectServiceKind, PillTone>> = SERVICE_TONES;
 
 /**
  * Wiersz roboczy: pola dat i liczby kamer trzymamy jako TEKST, bo w trakcie

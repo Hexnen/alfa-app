@@ -201,7 +201,7 @@ app.get("/", async (c) => {
         where coalesce(objects.salesperson_id, contractors.salesperson_id) = salespeople.id
       )`,
       objectsMonthlyValue: sql<number>`(
-        select coalesce(sum(coalesce(objects.monthly_zdw, 0) + coalesce(objects.monthly_ofi, 0) + coalesce(objects.monthly_rental, 0)), 0) from objects
+        select coalesce(sum(coalesce(objects.monthly_zdw, 0) + coalesce(objects.monthly_ofi, 0) + coalesce(objects.monthly_gi, 0) + coalesce(objects.monthly_rental, 0)), 0) from objects
         join contractors on contractors.id = objects.contractor_id
         where coalesce(objects.salesperson_id, contractors.salesperson_id) = salespeople.id
       )`,

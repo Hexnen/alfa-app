@@ -1,4 +1,4 @@
-import { Suspense, lazy } from "react";
+import { Suspense, lazy, type ReactNode } from "react";
 import { MaintenanceGate } from "./components/MaintenanceGate";
 import {
   BrowserRouter,
@@ -6,11 +6,13 @@ import {
   Route,
   Navigate,
   useLocation,
+  useNavigate,
 } from "react-router-dom";
+import { Lock } from "lucide-react";
 import { Layout } from "./components/Layout";
 import { PluginImportBridge } from "./components/PluginImportBridge";
 import { useAuth } from "./auth/AuthProvider";
-import { usePerms, tabKeyForPath } from "./auth/permissions";
+import { usePerms, tabKeyForPath, homePathFor, tabLabelFor } from "./auth/permissions";
 import AuthScreen from "./auth/AuthScreen";
 
 /*
@@ -112,6 +114,11 @@ const HandlowyPulpit = lazy(() =>
 );
 const HandlowyLeady = lazy(() =>
   import("./pages/HandlowyLeady").then((m) => ({ default: m.HandlowyLeady })),
+);
+const HandlowyOferta = lazy(() =>
+  import("./pages/HandlowyOferta").then((m) => ({
+    default: m.HandlowyOferta,
+  }))
 );
 const HandlowyLeadDetails = lazy(() =>
   import("./pages/HandlowyLeadDetails").then((m) => ({
@@ -256,11 +263,11 @@ function AuthedApp() {
 
   return (
     <Layout>
-      <AccessGuard />
       {/* Nasłuch sygnału z wtyczki przeglądarki — musi być w zalogowanej części
           i WEWNĄTRZ routera (używa `useNavigate`), a nie w `App`, gdzie
           obejmowałby też publiczne trasy bez sesji. */}
       <PluginImportBridge />
+      <AccessGuard>
       <Suspense fallback={<PageFallback />}>
         <Routes>
         <Route path="/" element={<Dashboard />} />
@@ -319,6 +326,8 @@ function AuthedApp() {
           <Route path="/handlowy/pulpit" element={<HandlowyPulpit />} />
           <Route path="/handlowy/leady" element={<HandlowyLeady />} />
           <Route path="/handlowy/leady/:id" element={<HandlowyLeadDetails />} />
+          {/* Oferta z karty szansy — klucz `handlowy/leady` (tabKeyForPath), bez `technical/oferty`. */}
+          <Route path="/handlowy/leady/:id/oferta/:offerId" element={<HandlowyOferta />} />
           <Route path="/handlowy/kalendarz" element={<HandlowyKalendarz />} />
           <Route path="/handlowy/aktywnosci" element={<HandlowyAktywnosci />} />
           <Route path="/handlowy/kontakty" element={<HandlowyKontakty />} />
@@ -342,22 +351,79 @@ function AuthedApp() {
           <Route path="/admin/konserwacja" element={<AdminMaintenance />} />
         </Routes>
       </Suspense>
+      </AccessGuard>
     </Layout>
   );
 }
 
-// Przekierowuje na Dashboard, gdy bieżąca ścieżka wymaga uprawnień, których
-// użytkownik nie ma (dostęp przez wpisany URL). Sekcja /admin tylko dla admina.
-function AccessGuard() {
+/*
+ * Strażnik tras: ścieżka wymagająca uprawnień, których konto nie ma (wejście
+ * z linku w mailu, z zakładki przeglądarki, z ręki) — zamiast CICHEGO
+ * przekierowania na „/” (QA W7: handlowiec lądował na Dashboardzie i nie
+ * wiedział, co się stało) pokazujemy ekran „Brak dostępu” z powrotem.
+ * Strona docelowa się nie montuje, więc nie strzela w API po 403.
+ */
+function AccessGuard({ children }: { children: ReactNode }) {
   const loc = useLocation();
   const perms = usePerms();
   const path = loc.pathname;
   if (path.startsWith("/admin")) {
-    return perms.isAdmin ? null : <Navigate to="/" replace />;
+    return perms.isAdmin ? <>{children}</> : <NoAccess section="Administracja" />;
   }
   const key = tabKeyForPath(path);
-  if (key && !perms.canView(key)) return <Navigate to="/" replace />;
-  return null;
+  if (key && !perms.canView(key)) return <NoAccess section={tabLabelFor(key)} />;
+  return <>{children}</>;
+}
+
+function NoAccess({ section }: { section: string | null }) {
+  const navigate = useNavigate();
+  const { user } = useAuth();
+  const home = homePathFor(user);
+  // Historia z wnętrza aplikacji → „Wróć” cofa; wejście prosto z linku → strona startowa.
+  const canGoBack = typeof window !== "undefined" && (window.history.state?.idx ?? 0) > 0;
+  return (
+    <div className="flex min-h-[50vh] items-center justify-center px-4 py-10" data-testid="no-access">
+      <div className="w-full max-w-md space-y-4 rounded-lg border bg-card p-6 text-center shadow-sm">
+        <span className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-muted" aria-hidden>
+          <Lock className="h-6 w-6 text-muted-foreground" />
+        </span>
+        <div className="space-y-1.5">
+          <h1 className="text-lg font-semibold">Brak dostępu do tej strony</h1>
+          <p className="text-sm text-muted-foreground">
+            {section ? (
+              <>
+                Twoje konto nie ma uprawnień do sekcji „{section}”.
+              </>
+            ) : (
+              <>Twoje konto nie ma uprawnień do tej strony.</>
+            )}{" "}
+            Jeśli potrzebujesz tu zajrzeć, poproś administratora o dostęp.
+          </p>
+        </div>
+        <div className="flex flex-col-reverse justify-center gap-2 sm:flex-row">
+          {canGoBack && (
+            <button
+              type="button"
+              onClick={() => navigate(-1)}
+              className="h-11 rounded-md border border-input bg-background px-4 text-sm font-medium hover:bg-accent sm:h-10"
+            >
+              Wróć
+            </button>
+          )}
+          {home && (
+            <button
+              type="button"
+              onClick={() => navigate(home, { replace: true })}
+              className="h-11 rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground hover:bg-primary/90 sm:h-10"
+              data-testid="no-access-home"
+            >
+              Przejdź do strony startowej
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
 }
 
 export default App;

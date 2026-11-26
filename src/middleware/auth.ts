@@ -148,7 +148,9 @@ const API_TAB_MAP: { prefix: string; tabs: string[]; writeTabs?: string[] }[] = 
   // Protokoły, Wyceny) — same dane rejestrowe, bez kwot. Przed "/contractors".
   {
     prefix: "/contractors/pick",
-    tabs: ["contractors", "technical/oferty", "technical/protokoly", "technical/wyceny"],
+    // `handlowy/leady`: edytor oferty osadzony na karcie szansy (Faza 1). Trasa sama
+    // zawęża wyniki do „moich klientów” (ownContractorsScope w contractors.ts).
+    tabs: ["contractors", "technical/oferty", "technical/protokoly", "technical/wyceny", "handlowy/leady"],
     writeTabs: ["contractors"],
   },
   { prefix: "/contractors", tabs: ["contractors"] },
@@ -309,11 +311,22 @@ const API_TAB_MAP: { prefix: string; tabs: string[]; writeTabs?: string[] }[] = 
   { prefix: "/pricelist", tabs: ["technical/cennik"] },
   // Katalog usług czyta nie tylko własna zakładka, ale i edytor ofert —
   // bez tego handlowiec z dostępem wyłącznie do ofert nie doda robocizny.
-  { prefix: "/services", tabs: ["technical/uslugi", "technical/oferty"] },
+  // `handlowy/leady` (Faza 1): robocizna w ofercie z karty szansy. Zapis i tak
+  // wyłącznie z `technical/uslugi` (canWriteServices w services.ts), koszty wycinane.
+  { prefix: "/services", tabs: ["technical/uslugi", "technical/oferty", "handlowy/leady"] },
   // Oferty. Klucz kosztowy `technical/oferty-koszty` NIE jest tutaj: on nie
   // otwiera ani nie zamyka tras, tylko decyduje, czy w odpowiedzi zostają pola
   // kosztowe (redactCosts w src/routes/offers.ts).
-  { prefix: "/offers", tabs: ["technical/oferty"] },
+  //
+  // `handlowy/leady` (Faza 1, docs/PIPELINE-FAZA-1-KONTRAKT.md): handlowiec robi
+  // ofertę z karty szansy bez klucza Ofert. Ta mapa jest tylko grubą bramką — konto
+  // bez `technical/oferty` jest w src/routes/offers.ts w TRYBIE SZANSY: widzi wyłącznie
+  // oferty widocznych szans, a zapis biblioteki (pakiety, teksty) dostaje 403.
+  {
+    prefix: "/offers",
+    tabs: ["technical/oferty", "handlowy/leady"],
+    writeTabs: ["technical/oferty", "handlowy/leady"],
+  },
   // Słownik techników czyta też kalendarz (przypisania), ale ZAPIS (tworzenie,
   // edycja, powiązanie z kontem panelu technika) — wyłącznie „technical/technicy".
   // Bez writeTabs `technical/kalendarz: edit` pozwalał na CRUD techników
@@ -329,6 +342,18 @@ const API_TAB_MAP: { prefix: string; tabs: string[]; writeTabs?: string[] }[] = 
   // bez wartości szans i ofert). Kalendarz handlowy, Aktywności i Kontakty
   // podpinają szansę, choć nie mają listy szans. PRZED "/leads".
   // docs/AUDYT-UPRAWNIEN-B.md #4, #7.
+  {
+    // Historia szans/ofert/zleceń na karcie obiektu i kontrahenta (Faza 1) — czyta ją
+    // też biuro z kluczem kartoteki. Tylko GET; wiersze zawęża salesScope w leads.ts.
+    prefix: "/leads/by-object",
+    tabs: ["handlowy/leady", "handlowy/pulpit", "objects", "contractors"],
+    writeTabs: [],
+  },
+  {
+    prefix: "/leads/by-contractor",
+    tabs: ["handlowy/leady", "handlowy/pulpit", "objects", "contractors"],
+    writeTabs: [],
+  },
   {
     prefix: "/leads/pick",
     tabs: [
@@ -377,7 +402,7 @@ const API_TAB_MAP: { prefix: string; tabs: string[]; writeTabs?: string[] }[] = 
   // wypłat, więc szeroki odczyt jest bezpieczny. Zapis — tylko z „spolki".
   {
     prefix: "/companies",
-    tabs: ["spolki", "objects", ...HR_TABS, "technical/oferty", "contractors"],
+    tabs: ["spolki", "objects", ...HR_TABS, "technical/oferty", "handlowy/leady", "contractors"],
     writeTabs: ["spolki"],
   },
   // Import raportu obiektów nadpisuje CAŁY rejestr — zostaje wyłącznie przy
@@ -387,8 +412,17 @@ const API_TAB_MAP: { prefix: string; tabs: string[]; writeTabs?: string[] }[] = 
   // Rejestr czytają dwa ekrany: kartoteka techniczna i ekran mapowania w CMA
   // (mapowanie na kartotekę obiektów robi operator monitoringu).
   { prefix: "/monitored-objects", tabs: ["technical/obiekty", "cma/obiekty"] },
-  { prefix: "/monitoring", tabs: ["technical/projekty"] },
-  { prefix: "/camera-models", tabs: ["technical/szablony"] },
+  // `handlowy/leady` (Pipeline Faza 3): handlowiec otwiera designer z karty szansy.
+  // To TYLKO gruba bramka — bez `technical/projekty` router zawęża wiersze do projektów
+  // widocznych szans (src/lib/monitoring-scope.ts, `assertProjectAccess` w każdej trasie).
+  {
+    prefix: "/monitoring",
+    tabs: ["technical/projekty", "handlowy/leady"],
+    writeTabs: ["technical/projekty", "handlowy/leady"],
+  },
+  // Biblioteka szablonów kamer: designer handlowca CZYTA ją z `handlowy/leady`, zapis
+  // wyłącznie `technical/szablony`.
+  { prefix: "/camera-models", tabs: ["technical/szablony", "handlowy/leady"], writeTabs: ["technical/szablony"] },
   { prefix: "/warehouse", tabs: ["technical/magazyn"] },
   { prefix: "/manuals", tabs: ["technical/manuale"] },
   // Kalendarz obsługuje DWA działy jednym routerem, więc ten wpis jest tylko grubą

@@ -10,20 +10,23 @@
  * a inni listą — i nie ma powodu, żeby po każdym wejściu wybierali od nowa.
  *
  * Zamknięcia mają własne dialogi: „przegrany” wymusza powód (inaczej statystyka
- * przegranych jest bezużyteczna), a „wygrany” prowadzi przez założenie
- * kontrahenta i obiektu — kanban nie zamyka szansy po cichu.
+ * przegranych jest bezużyteczna), a „wygrany” otwiera arkusz „Wygrana — utwórz
+ * zlecenie” (Faza 1) — kanban nie zamyka szansy po cichu. Na telefonie zmiana
+ * etapu idzie przez „Przenieś do…” na karcie (DnD nie działa na dotyku).
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   AlertTriangle,
   ArrowDown,
+  ArrowRightLeft,
   ArrowUp,
   ChevronLeft,
   ChevronRight,
   ChevronsUpDown,
   Columns3,
   List,
+  Lock,
   Plus,
   Search,
   X,
@@ -42,9 +45,14 @@ import {
 import { KpiRow, KpiTile } from "@/components/analytics";
 import { ReadOnlyBanner } from "@/components/ReadOnlyBanner";
 import { LeadBoard } from "@/components/sales/LeadBoard";
-import { LeadConvertDialog } from "@/components/sales/LeadConvertDialog";
+import { LeadMoveSheet } from "@/components/sales/LeadMoveSheet";
+import { SalesNoticeBar } from "@/components/sales/SalesNoticeBar";
+import { LeadWinSheet } from "@/components/sales/LeadWinSheet";
 import { LeadDialog } from "@/components/sales/LeadDialog";
 import { LeadLostDialog } from "@/components/sales/LeadLostDialog";
+import { useLeadStageMove } from "@/components/sales/useLeadStageMove";
+import { blockedCount } from "@/lib/leadReadiness";
+import { LEAD_KINDS, type LeadKind } from "@/lib/serviceRegistry";
 import { SalesScopeToggle, SalesUnlinkedNotice, useSalesScope } from "@/components/sales/SalesScopeToggle";
 import { usePerms } from "@/auth/permissions";
 import {
@@ -68,7 +76,8 @@ import {
   LEAD_STAGES,
   LEAD_STAGE_META,
   leadHref,
-  leadMissingLocation,
+  LEAD_KIND_META,
+  leadKindPill,
   fmtWhen,
   rottingTip,
   stagePillClass,
@@ -140,6 +149,8 @@ export function HandlowyLeady() {
   const [stageFilter, setStageFilter] = useState<LeadStage | "all">("all");
   const [sourceFilter, setSourceFilter] = useState<LeadSource | "all">("all");
   const [serviceFilter, setServiceFilter] = useState<LeadService | "all">("all");
+  /** Rodzaj szansy (Faza 2): nowy obiekt / rozbudowa / odnowienie. */
+  const [kindFilter, setKindFilter] = useState<LeadKind | "all">("all");
   const [salespersonFilter, setSalespersonFilter] = useState<number | "none" | "all">("all");
   const [onlyRotting, setOnlyRotting] = useState(false);
   const [includeClosed, setIncludeClosed] = useState(false);
@@ -168,7 +179,8 @@ export function HandlowyLeady() {
   const [formStage, setFormStage] = useState<LeadStage | undefined>(undefined);
   const [formNonce, setFormNonce] = useState(0);
   const [lostLead, setLostLead] = useState<Lead | null>(null);
-  const [convertLead, setConvertLead] = useState<Lead | null>(null);
+  const [winLead, setWinLead] = useState<Lead | null>(null);
+  const [moveLeadFor, setMoveLeadFor] = useState<Lead | null>(null);
 
   useEffect(() => writeStored(VIEW_KEY, view), [view]);
 
@@ -198,6 +210,7 @@ export function HandlowyLeady() {
     stageFilter,
     sourceFilter,
     serviceFilter,
+    kindFilter,
     String(salespersonFilter),
     scope,
     onlyRotting ? "1" : "",
@@ -240,6 +253,7 @@ export function HandlowyLeady() {
         salespersonId: scopeParam ? "me" : salespersonFilter === "all" || salespersonFilter === "none" ? undefined : [salespersonFilter],
         q: search || undefined,
         service: serviceFilter === "all" ? undefined : serviceFilter,
+        kind: kindFilter === "all" ? undefined : kindFilter,
       });
       setColumns(res.data?.columns ?? []);
       setError(null);
@@ -259,6 +273,7 @@ export function HandlowyLeady() {
         stage: stageFilter === "all" ? undefined : [stageFilter],
         source: sourceFilter === "all" ? undefined : sourceFilter,
         service: serviceFilter === "all" ? undefined : serviceFilter,
+        kind: kindFilter === "all" ? undefined : kindFilter,
         salespersonId: listSalesperson,
         rotting: onlyRotting || undefined,
         includeClosed: includeClosed || undefined,
@@ -267,6 +282,7 @@ export function HandlowyLeady() {
         page,
         pageSize: PAGE_SIZE,
       });
+      // Filtr rodzaju liczy backend (`?kind=`, [zm. R3]) — paginacja i sumy też.
       setItems(res.data?.items ?? []);
       setTotal(res.data?.total ?? 0);
       setListSummary(res.data?.summary ?? null);
@@ -303,6 +319,7 @@ export function HandlowyLeady() {
     stageFilter !== "all" ||
     sourceFilter !== "all" ||
     serviceFilter !== "all" ||
+    kindFilter !== "all" ||
     salespersonFilter !== "all" ||
     onlyRotting ||
     includeClosed;
@@ -312,33 +329,36 @@ export function HandlowyLeady() {
     setStageFilter("all");
     setSourceFilter("all");
     setServiceFilter("all");
+    setKindFilter("all");
     setSalespersonFilter("all");
     setOnlyRotting(false);
     setIncludeClosed(false);
   };
 
+  /*
+   * Zmiana etapu (Faza 2) — kanban, „Przenieś do…” i lista: odmowa bramki
+   * otwiera arkusz braków etapu docelowego (z „Przenieś tylko do …”).
+   */
+  const stageMove = useLeadStageMove({
+    onChanged: async () => {
+      setError(null);
+      await reload();
+    },
+    onWin: (lead) => setWinLead(lead),
+    onLost: (lead) => setLostLead(lead),
+    onAction: (lead, kind) =>
+      kind === "createOffer" ? navigate(`/handlowy/leady/${lead.id}/oferta/nowa`) : navigate(leadHref(lead.id)),
+  });
+
   /**
-   * Drop karty na inną kolumnę. Zamknięcia idą przez dialogi (powód / konwersja),
-   * a zwykła zmiana etapu jest optymistyczna: karta przeskakuje od razu, a przy
-   * błędzie wraca tam, skąd ją wzięto.
+   * Drop karty na inną kolumnę. Zamknięcia idą przez dialogi (powód / arkusz wygranej).
+   * Etap z kłódką (bramka nie przepuści) — bez optymistycznego przeskoku: od razu
+   * arkusz braków. Reszta optymistycznie: karta przeskakuje, a przy błędzie wraca.
    */
   const moveLead = async (lead: Lead, stage: LeadStage) => {
     if (!editable) return;
-    if (stage === "przegrany") {
-      setLostLead(lead);
-      return;
-    }
-    if (stage === "wygrany") {
-      setConvertLead(lead);
-      return;
-    }
-    if (leadMissingLocation(lead, stage)) {
-      // Od wizji wzwyż backend wymaga rodzaju obiektu i pinezki — zamiast błędu
-      // otwieramy edycję z docelowym etapem, żeby uzupełnić braki jednym zapisem.
-      setFormLead(lead);
-      setFormStage(stage);
-      setFormNonce((n) => n + 1);
-      setFormOpen(true);
+    if (stage === "przegrany" || stage === "wygrany" || (blockedCount(lead, stage) ?? 0) > 0) {
+      await stageMove.move(lead, stage);
       return;
     }
     const snapshot = columns;
@@ -353,15 +373,12 @@ export function HandlowyLeady() {
         return col;
       })
     );
-    try {
-      await leadsApi.setStage(lead.id, { stage });
-      setError(null);
-      await reload();
-    } catch (e) {
-      setColumns(snapshot);
-      setError(e instanceof Error ? e.message : "Nie udało się zmienić etapu.");
-    }
+    const ok = await stageMove.move(lead, stage);
+    if (!ok) setColumns(snapshot);
   };
+
+  /** Kanban — filtr rodzaju liczy backend (`/leads/board?kind=`, [zm. R3]). */
+  const boardColumns = columns;
 
   const confirmLost = async (reason: LeadLostReason, note: string | null) => {
     if (!lostLead) return;
@@ -466,6 +483,7 @@ export function HandlowyLeady() {
       {scopeUnlinked && <SalesUnlinkedNotice />}
 
       {!editable && <ReadOnlyBanner />}
+      <SalesNoticeBar />
 
       <KpiRow>
         <KpiTile
@@ -535,6 +553,20 @@ export function HandlowyLeady() {
             {LEAD_SERVICES.map((s) => (
               <SelectItem key={s} value={s}>
                 {LEAD_SERVICE_META[s].label}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+
+        <Select value={kindFilter} onValueChange={(v) => setKindFilter(v as LeadKind | "all")}>
+          <SelectTrigger className="w-[170px]" data-testid="leady-filter-kind">
+            <SelectValue placeholder="Rodzaj" />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">Wszystkie rodzaje</SelectItem>
+            {LEAD_KINDS.map((k) => (
+              <SelectItem key={k} value={k}>
+                {LEAD_KIND_META[k].short}
               </SelectItem>
             ))}
           </SelectContent>
@@ -629,25 +661,27 @@ export function HandlowyLeady() {
         )}
       </div>
 
-      {error && (
+      {(error || stageMove.error) && (
         <p
           className="flex items-center gap-2 rounded-md border border-destructive/40 bg-destructive/10 px-3 py-2 text-sm text-destructive"
           role="alert"
           data-testid="leady-error"
         >
           <AlertTriangle className="h-4 w-4 shrink-0" />
-          {error}
+          {error ?? stageMove.error}
         </p>
       )}
 
       {view === "board" ? (
         <LeadBoard
-          columns={columns}
+          columns={boardColumns}
+          kindFilter={kindFilter === "all" ? null : kindFilter}
           editable={editable}
           loading={loading}
           onOpen={(lead) => navigate(leadHref(lead.id))}
           onMove={moveLead}
           onCreate={editable ? (stage) => openCreate(stage) : undefined}
+          onMoveMenu={editable ? (lead) => setMoveLeadFor(lead) : undefined}
         />
       ) : (
         <>
@@ -673,11 +707,15 @@ export function HandlowyLeady() {
                         <SortHeader label="Zamknięcie" sortKey="expectedCloseDate" />
                         <SortHeader label="Następna aktywność" sortKey="nextActivityAt" />
                         <SortHeader label="Ostatni kontakt" sortKey="lastActivityAt" />
+                        {editable && <th className="w-12 px-2 py-3" aria-label="Akcje" />}
                       </tr>
                     </thead>
                     <tbody>
                       {items.map((lead) => {
                         const rot = rottingTip(lead);
+                        const kindPill = leadKindPill(lead.kind);
+                        const r = lead.readiness;
+                        const toNext = r?.nextStage && r.missing.length > 0 ? r : null;
                         return (
                           <tr
                             key={lead.id}
@@ -703,12 +741,27 @@ export function HandlowyLeady() {
                                   <span className="sr-only">Szansa wymaga uwagi</span>
                                 </span>
                               )}
+                              {kindPill && (
+                                <span className={cn(kindPill.className, "ml-1.5 align-middle")} {...tip(kindPill.hint)}>
+                                  {kindPill.label}
+                                </span>
+                              )}
                             </td>
                             <td className="px-2 py-3">{lead.clientLabel || "—"}</td>
                             <td className="px-2 py-3">
                               <span className={stagePillClass(lead.stage)}>
                                 {LEAD_STAGE_META[lead.stage]?.label ?? lead.stage}
                               </span>
+                              {toNext && toNext.nextStage && (
+                                <span
+                                  className="mt-0.5 flex items-center gap-1 whitespace-nowrap text-[11px] text-muted-foreground"
+                                  {...tip(toNext.missing.map((m) => m.label).join(", "))}
+                                  data-testid={`leady-row-missing-${lead.id}`}
+                                >
+                                  <Lock className="h-3 w-3" aria-hidden />
+                                  do {toNext.nextStage === "wygrany" ? "wygranej" : LEAD_STAGE_META[toNext.nextStage]?.label}: {toNext.missing.length}
+                                </span>
+                              )}
                             </td>
                             <td className="px-2 py-3">
                               {lead.salespersonName ? (
@@ -757,6 +810,21 @@ export function HandlowyLeady() {
                             <td className="px-2 py-3 text-muted-foreground">
                               {lead.lastActivityAt ? fmtRelative(lead.lastActivityAt) : "—"}
                             </td>
+                            {editable && (
+                              <td className="px-1 py-1 text-right">
+                                <Button
+                                  variant="ghost"
+                                  size="icon"
+                                  className="h-11 w-11 md:h-8 md:w-8"
+                                  onClick={() => setMoveLeadFor(lead)}
+                                  aria-label={`Przenieś „${lead.title}” do…`}
+                                  data-testid={`leady-row-move-${lead.id}`}
+                                  {...tip("Przenieś do…")}
+                                >
+                                  <ArrowRightLeft className="h-4 w-4" />
+                                </Button>
+                              </td>
+                            )}
                           </tr>
                         );
                       })}
@@ -803,7 +871,12 @@ export function HandlowyLeady() {
           stageOverride={formLead ? formStage : undefined}
           defaultSalespersonId={mySalespersonId}
           onClose={() => setFormOpen(false)}
-          onSaved={() => void reload()}
+          onSaved={(saved) => {
+            // Nowa szansa → od razu jej karta (jak z karty obiektu; QA D1) —
+            // tam „Co dalej” prowadzi przez kolejne braki. Edycja zostaje na liście.
+            if (!formLead && saved?.id) navigate(`/handlowy/leady/${saved.id}`);
+            else void reload();
+          }}
         />
       )}
 
@@ -816,17 +889,29 @@ export function HandlowyLeady() {
         />
       )}
 
-      {convertLead && (
-        <LeadConvertDialog
+      {winLead && (
+        <LeadWinSheet
           open
-          lead={convertLead}
-          onClose={() => setConvertLead(null)}
-          onConverted={() => {
-            setConvertLead(null);
-            void reload();
-          }}
+          leadId={winLead.id}
+          onClose={() => setWinLead(null)}
+          onWon={() => void reload()}
         />
       )}
+
+      {moveLeadFor && (
+        <LeadMoveSheet
+          open
+          title={moveLeadFor.title}
+          stage={moveLeadFor.stage}
+          hasOrder={moveLeadFor.orderId != null}
+          readiness={moveLeadFor.readiness}
+          kind={moveLeadFor.kind}
+          onClose={() => setMoveLeadFor(null)}
+          onPick={(stage) => void moveLead(moveLeadFor, stage)}
+        />
+      )}
+
+      {stageMove.sheet}
     </div>
   );
 }

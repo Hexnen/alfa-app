@@ -32,6 +32,7 @@ import { MailLogTable } from "@/components/MailLogTable";
 import { usePerms } from "@/auth/permissions";
 import { ReadOnlyBanner } from "@/components/ReadOnlyBanner";
 import { RichText } from "@/components/RichText";
+import { OrderApplyToObject } from "@/components/OrderApplyToObject";
 
 const orderStatusLabels: Record<string, string> = {
   new: "Nowe",
@@ -140,6 +141,17 @@ export function OrderDetails() {
           )}
         </div>
       )}
+
+      {/* Rozbudowa / dosprzedaż na istniejącym obiekcie (Faza 2): różnica
+          „było → będzie” i jawne „Wprowadź do kartoteki”. */}
+      <OrderApplyToObject
+        order={order}
+        onApplied={() => {
+          getOrder(order.id)
+            .then((res) => res.data && setOrder(res.data))
+            .catch(console.error);
+        }}
+      />
 
       {/* Main content grid */}
       <div className="grid gap-6 lg:grid-cols-3">

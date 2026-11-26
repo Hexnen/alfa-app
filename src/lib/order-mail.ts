@@ -19,6 +19,7 @@
  * zewnętrznego CSS ani webfontów, szerokość 640 px. Klienci pocztowi (Outlook,
  * Gmail) wycinają <style> z <head> i nie znają nowoczesnego layoutu.
  */
+import { SERVICE_LABELS } from "./service-registry.js";
 import type { orders } from "../db/schema.js";
 
 type OrderRow = typeof orders.$inferSelect;
@@ -155,12 +156,12 @@ interface MailServicePeriod {
   cameraCount: number | null;
 }
 
-const SERVICE_NAMES: Record<string, string> = {
-  kamery: "Kamery",
-  sswin: "SSWiN",
-  wideorecepcja: "Wideo recepcja",
-  ofi: "Ochrona fizyczna",
-};
+/**
+ * Etykiety z rejestru usług (src/lib/service-registry.ts). Jedyny wyjątek:
+ * „Wideo recepcja” — tak to pole nazywa szablon maila (pod silnik Worda) w każdym
+ * innym miejscu, więc lista okresów mówi tym samym językiem, co reszta maila.
+ */
+const SERVICE_NAMES: Record<string, string> = { ...SERVICE_LABELS, wideorecepcja: "Wideo recepcja" };
 
 function servicePeriodsOf(order: OrderMailInput): MailServicePeriod[] | null {
   const raw: unknown = (order as { objectServices?: unknown }).objectServices;

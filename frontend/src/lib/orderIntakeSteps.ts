@@ -16,16 +16,8 @@ export const INVOICE_ISSUERS = [
   "ALFA GROUP S SP Z O.O.",
 ] as const;
 
-/** Rodzaje obiektów oferowane w kroku „Dane obiektu" (pole opcjonalne). */
-export const OBJECT_KINDS = [
-  "Salon samochodowy",
-  "Wspólnota mieszkaniowa",
-  "Farma fotowoltaiczna",
-  "Teren budowy",
-  "Teren produkcyjny",
-  "Dom prywatny",
-  "Inne",
-] as const;
+/** Rodzaje obiektów oferowane w kroku „Dane obiektu" (pole opcjonalne) — słownik z rejestru usług. */
+export { OBJECT_KINDS } from "./serviceRegistry";
 
 /** Single form state shape used by both forms (text inputs kept as strings). */
 export interface OrderIntakeFormState {

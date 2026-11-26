@@ -12,6 +12,7 @@
  * `google\.[a-z.]+` przepuszczał `google.evil.com`.
  */
 import { parseString, STR, ValidationError } from "./validate.js";
+import { isVoivodeship } from "./voivodeships.js";
 
 /**
  * Skąd biorą się linki: użytkownik wkleja z aplikacji Google Maps —
@@ -268,4 +269,89 @@ export function parseGoogleMapsUrl(raw: string): GoogleMapsLink | null {
   // dla wołającego to samo, co „nie link do Map".
   if (out.lat === undefined && !out.label && !out.query) return null;
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// CZYSTY ADRES „ulica nr, miasto” (Faza 2 pipeline'u, pkt 4)
+// ---------------------------------------------------------------------------
+
+/**
+ * Obcina z KOŃCA linii adresu człony, które dokleja geokoder, a których kartoteka
+ * nie trzyma w polu adresu: „województwo mazowieckie” / samo „mazowieckie”,
+ * „Polska”, kod pocztowy stojący samotnie jako człon. Zostaje „ulica nr, miasto”.
+ *
+ * Tylko KOŃCÓWKA i tylko całe człony po przecinku — nazwa ulicy „Mazowiecka”
+ * albo miasto „Polska Cerekiew” nie są ruszane. `null`/pusty → bez zmian.
+ * Lustro dla frontu (`LocationPicker`, `reverseGeocode` w `frontend/src/lib/maps-url.ts`).
+ */
+export function cleanAddressLine<T extends string | null | undefined>(raw: T): T {
+  if (typeof raw !== "string" || !raw.trim()) return raw;
+  const parts = raw.split(",").map((p) => p.trim()).filter(Boolean);
+  const isNoise = (p: string) => {
+    const v = p.normalize("NFC").toLowerCase().replace(/\s+/g, " ");
+    if (v === "polska" || v === "poland") return true;
+    if (/^\d{2}-\d{3}$/.test(v)) return true;
+    const bare = v.replace(/^województwo\s+/, "").replace(/^woj\.\s*/, "");
+    return isVoivodeship(bare);
+  };
+  while (parts.length > 1 && isNoise(parts[parts.length - 1])) parts.pop();
+  return parts.join(", ") as T;
+}
+
+// ---------------------------------------------------------------------------
+// ADRES BEZ ZDUBLOWANEGO MIASTA (QA W3, agent B5)
+// ---------------------------------------------------------------------------
+
+const normPart = (p: string) => p.normalize("NFC").toLowerCase().replace(/\s+/g, " ").trim();
+
+/**
+ * Adres obiektu/szansy BEZ końcowego członu równego miastu. Kartoteka trzyma miasto
+ * w osobnym polu, a geokoder (i stare zapisy z wyszukiwarki pinezki) oddawał linię
+ * „ul. Chemików 7, Płock” — złożona z `city` dawała „ul. Chemików 7, Płock, Płock”.
+ *
+ * Najpierw `cleanAddressLine` (województwo, „Polska”, samotny kod), potem z końca
+ * znikają człony równe miastu (bez względu na wielkość liter), także „09-400 Płock”.
+ * Zawsze zostaje co najmniej jeden człon — sam „Płock” w adresie nie jest ruszany.
+ * Jedyny helper dla wszystkich wejść: szansa (POST/PUT, `PATCH /:id/object`),
+ * obiekt (POST/PUT `/objects`), zlecenie (`parseOrderFields` → także wygrana).
+ */
+export function stripTrailingCity<T extends string | null | undefined>(address: T, city: string | null | undefined): T {
+  const cleaned = cleanAddressLine(address);
+  if (typeof cleaned !== "string" || !cleaned.trim()) return cleaned;
+  const c = typeof city === "string" ? normPart(city) : "";
+  if (!c) return cleaned;
+  const parts = cleaned.split(",").map((p) => p.trim()).filter(Boolean);
+  const isCity = (p: string) => {
+    const v = normPart(p);
+    return v === c || v.replace(/^\d{2}-\d{3}\s+/, "") === c;
+  };
+  while (parts.length > 1 && isCity(parts[parts.length - 1])) parts.pop();
+  return parts.join(", ") as T;
+}
+
+/** „ulica nr, miasto” do wyświetlenia/oferty — bez dublowania miasta (lustro `joinAddress` frontu). */
+export function joinAddress(address: string | null | undefined, city: string | null | undefined): string {
+  const a = stripTrailingCity(address ?? "", city) ?? "";
+  return [a, city ?? ""].map((s) => s.trim()).filter(Boolean).join(", ");
+}
+
+/**
+ * Współrzędne pinezki: jawne lat/lng (pinezka bez linku też się liczy), a bez nich —
+ * wyczytane z linku Google Maps (`@lat,lng`, `?q=lat,lng`, `!3d…!4d…`). Krótkie linki
+ * (`maps.app.goo.gl`) bez rozwinięcia nie niosą współrzędnych → null.
+ */
+export function pinCoords(
+  mapsUrl: string | null | undefined,
+  lat: number | null | undefined,
+  lng: number | null | undefined
+): { lat: number; lng: number } | null {
+  if (lat != null && lng != null && Number.isFinite(lat) && Number.isFinite(lng)) return { lat, lng };
+  if (!mapsUrl) return null;
+  const p = parseGoogleMapsUrl(mapsUrl);
+  return p && p.lat !== undefined && p.lng !== undefined ? { lat: p.lat, lng: p.lng } : null;
+}
+
+/** Link Google Maps z samych współrzędnych (pinezka bez linku). */
+export function mapsUrlFromCoords(lat: number | null | undefined, lng: number | null | undefined): string | null {
+  return lat != null && lng != null ? `https://www.google.com/maps?q=${lat},${lng}` : null;
 }

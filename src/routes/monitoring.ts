@@ -1,6 +1,6 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { db, schema } from "../db/index.js";
-import { eq, desc, asc, or, sql } from "drizzle-orm";
+import { eq, desc, asc, or, sql, and, inArray, type SQL } from "drizzle-orm";
 import type {
   MonitoringProject,
   NewMonitoringProject,
@@ -15,8 +15,81 @@ import {
 } from "../services/dwg-import.js";
 import { readFile } from "node:fs/promises";
 import { bodyLimit } from "hono/body-limit";
+import { getUser } from "../middleware/auth.js";
+import { ApiError } from "../lib/calendar-labels.js";
+import { GateError } from "../lib/lead-readiness.js";
+import {
+  assertProjectAccess,
+  hasFullProjectAccess,
+  projectVisibleSql,
+  requireProjectMode,
+  strictId,
+  type ProjectAccessMode,
+} from "../lib/monitoring-scope.js";
+import {
+  createProjectForLead,
+  leadBrief,
+  leadProjects,
+  projectSummaryById,
+  projectStats,
+  requestJsons,
+  liveLead,
+} from "../lib/lead-projects.js";
+import { sanitizeProjectState, sanitizeProjectStateJson, TEXT_LIMITS } from "../lib/monitoring-state.js";
+import { DEFAULT_OFFER } from "../lib/monitoring-offer.js";
 
 const app = new Hono();
+
+/*
+ * DOSTĘP WIERSZOWY (Pipeline leadów Faza 3, docs/PIPELINE-FAZA-3-KONTRAKT.md §1).
+ *
+ * `/monitoring` w API_TAB_MAP wpuszcza `technical/projekty` ORAZ `handlowy/leady`.
+ * Konto bez klucza Projektów („tryb szansy”) widzi i zmienia WYŁĄCZNIE projekty
+ * swoich widocznych szans — KAŻDA trasa niżej woła `assertProjectAccess` (trasy po id
+ * zdjęcia/planu/wersji/zadania DWG — po ustaleniu projektu) albo `projectVisibleSql`
+ * (listy). Id w ścieżce: wyłącznie cyfry (`{[0-9]+}` + `strictId`), a każdy pierwszy
+ * segment, który nie jest cyframi ani słowem trasy, kończy się 404 tutaj.
+ */
+const ROUTE_WORDS = new Set(["by-object", "pick", "photos", "overlays", "dwg-import", "snapshots", "lead-requests"]);
+
+app.use("*", async (c, next) => {
+  const m = /\/monitoring\/([^/]+)/.exec(c.req.path);
+  const seg = m?.[1];
+  if (seg !== undefined && !/^[0-9]+$/.test(seg) && !ROUTE_WORDS.has(seg)) {
+    return c.json({ success: false, error: "Nie znaleziono" }, 404);
+  }
+  return next();
+});
+
+/** Błędy dostępu/walidacji → JSON; reszta → 500 z komunikatem. */
+function fail(c: Context, error: unknown) {
+  if (error instanceof GateError) {
+    return c.json({ success: false, error: error.message, ...error.payload }, error.status);
+  }
+  if (error instanceof ApiError) return c.json({ success: false, error: error.message }, error.status);
+  console.error("Błąd /monitoring:", error);
+  return c.json({ success: false, error: "Błąd projektu CCTV" }, 500);
+}
+
+const isWrite = (c: Context) => !["GET", "HEAD", "OPTIONS"].includes(c.req.method.toUpperCase());
+const modeOf = (c: Context): ProjectAccessMode => (isWrite(c) ? "edit" : "view");
+
+/** Id projektu z `:id` (same cyfry) + kontrola dostępu do wiersza. */
+function projectFrom(c: Context, param = "id") {
+  return assertProjectAccess(getUser(c), strictId(c.req.param(param)), modeOf(c));
+}
+
+/** Projekt, do którego należy wiersz podrzędny (zdjęcie/plan/wersja) + kontrola dostępu. */
+function projectOfChild(c: Context, projectId: number | null | undefined, notFound: string) {
+  if (projectId == null) throw new ApiError(404, notFound);
+  try {
+    return assertProjectAccess(getUser(c), projectId, modeOf(c));
+  } catch (e) {
+    // Wiersz podrzędny cudzego projektu = „nie istnieje” (ten sam komunikat, co brak wiersza).
+    if (e instanceof ApiError && e.status === 404) throw new ApiError(404, notFound);
+    throw e;
+  }
+}
 
 /**
  * Sufit dla ciał stanu projektu (autozapis designera i snapshoty): stan niesie
@@ -30,6 +103,66 @@ const stateBodyLimit = bodyLimit({
   maxSize: STATE_MAX_BYTES,
   onError: (c) => c.json({ success: false, error: "Stan projektu jest za duży (limit 30 MB)" }, 413),
 });
+
+/**
+ * D3-6 (R4): sufit objętości JEDNEGO projektu — stan + zdjęcia + plany + wersje. Od Fazy 3
+ * projekt szansy pisze każdy handlowiec, a limit na żądanie (30 MB) × liczba zdjęć/planów/
+ * wersji dawał ≈1 GB+ na projekt. Największy projekt na produkcji ma dziś ~3 MB.
+ */
+const PROJECT_MAX_BYTES = 80 * 1024 * 1024;
+
+/**
+ * D4-3 (R5): objętość liczona od CAŁEGO ładunku projektu — także pola tekstowe (nazwa, adres, notatki,
+ * oferta, podpisy zdjęć, nazwy/meta planów, nazwy wersji), nie tylko kolumny `data`.
+ * `skip` pomija kolumny, które właśnie są nadpisywane (ich nowa długość idzie w `addBytes`).
+ */
+function projectBytes(projectId: number, opts: { skipData?: boolean; skipMeta?: boolean } = {}): number {
+  const row = db.get<{ n: number | null }>(sql`SELECT
+      coalesce((SELECT ${opts.skipData ? sql`0` : sql`length(coalesce(data,''))`}
+                     + ${opts.skipMeta ? sql`0` : sql`length(coalesce(name,'')) + length(coalesce(address,'')) + length(coalesce(notes,'')) + length(coalesce(offer,''))`}
+                FROM monitoring_projects WHERE id = ${projectId}), 0)
+      + coalesce((SELECT sum(length(data) + length(coalesce(caption,''))) FROM monitoring_photos WHERE project_id = ${projectId}), 0)
+      + coalesce((SELECT sum(length(data) + length(coalesce(name,'')) + length(coalesce(meta,''))) FROM monitoring_overlays WHERE project_id = ${projectId}), 0)
+      + coalesce((SELECT sum(length(data) + length(coalesce(name,''))) FROM monitoring_snapshots WHERE project_id = ${projectId}), 0) AS n`);
+  return Number(row?.n ?? 0);
+}
+
+/** 400 `PROJECT_TOO_LARGE`, gdy zapis przekroczyłby sufit projektu. */
+function assertProjectVolume(projectId: number, addBytes: number, opts: { replacingData?: boolean; replacingMeta?: boolean } = {}): void {
+  const total = projectBytes(projectId, { skipData: opts.replacingData, skipMeta: opts.replacingMeta }) + addBytes;
+  if (total > PROJECT_MAX_BYTES) {
+    throw new GateError(
+      400,
+      `Projekt przekroczyłby limit ${Math.round(PROJECT_MAX_BYTES / 1024 / 1024)} MB (stan, zdjęcia, plany i wersje razem) — usuń stare wersje albo zbędne zdjęcia/plany`,
+      { code: "PROJECT_TOO_LARGE" }
+    );
+  }
+}
+
+
+/**
+ * D4-4 (R5): w trybie szansy USUWANIE (projektu, wersji, zdjęć, planów) tylko na projekcie, który konto
+ * samo założyło (`created_by`). Projekt technika podpięty do szansy handlowiec czyta i edytuje (zapis
+ * stanu zostaje — tego wymaga współpraca), ale nie kasuje jego wersji (jedyna droga przywrócenia),
+ * zdjęć ani planów. Projekt bez `created_by` (sprzed migracji 0125) — fail-closed.
+ */
+function assertOwnProjectForDelete(c: Context, projectId: number | null | undefined, full?: boolean): void {
+  const user = getUser(c);
+  if (full ?? hasFullProjectAccess(user, "edit")) return;
+  const row =
+    projectId == null
+      ? undefined
+      : db.select({ createdBy: schema.monitoringProjects.createdBy }).from(schema.monitoringProjects).where(eq(schema.monitoringProjects.id, projectId)).get();
+  if (!row || row.createdBy == null || row.createdBy !== user?.id) {
+    throw new GateError(403, "Ten projekt założył ktoś inny (np. dział techniczny) — usunąć z niego wersje, zdjęcia i plany może autor albo dział techniczny", {
+      code: "PROJECT_NOT_OWN",
+    });
+  }
+}
+const childProjectId = (table: "photos" | "overlays" | "snapshots", childId: number): number | null => {
+  const t = table === "photos" ? schema.monitoringPhotos : table === "overlays" ? schema.monitoringOverlays : schema.monitoringSnapshots;
+  return db.select({ projectId: t.projectId }).from(t).where(eq(t.id, childId)).get()?.projectId ?? null;
+};
 
 /**
  * Obiekt z kartoteki podpięty pod projekt — tyle, ile potrzebuje lista projektów
@@ -103,39 +236,67 @@ async function parseObjectId(
   return { value: id };
 }
 
-// Lista projektów
+/** Ciało JSON albo 400 (zamiast 500 na śmieciach). */
+async function jsonBody(c: Context): Promise<Record<string, unknown>> {
+  try {
+    const b = await c.req.json();
+    if (!b || typeof b !== "object" || Array.isArray(b)) throw new Error("not object");
+    return b as Record<string, unknown>;
+  } catch {
+    throw new ApiError(400, "Nieprawidłowy JSON");
+  }
+}
+
+/** Kolumny projektu bez ciężkiego stanu — dla list. */
+function listWhere(c: Context, extra?: SQL): SQL | undefined {
+  const scope = projectVisibleSql(getUser(c), "view");
+  if (scope && extra) return and(scope, extra);
+  return scope ?? extra;
+}
+
+// Lista projektów (tryb szansy: tylko projekty widocznych szans)
 app.get("/", async (c) => {
-  const rows = await db
-    .select({ project: schema.monitoringProjects, object: OBJECT_COLUMNS })
-    .from(schema.monitoringProjects)
-    .leftJoin(schema.objects, eq(schema.monitoringProjects.objectId, schema.objects.id))
-    .orderBy(desc(schema.monitoringProjects.updatedAt));
-  return c.json({
-    success: true,
-    data: rows.map((r) => withCounts(r.project, joinedObject(r.object))),
-  });
+  try {
+    const rows = await db
+      .select({ project: schema.monitoringProjects, object: OBJECT_COLUMNS })
+      .from(schema.monitoringProjects)
+      .leftJoin(schema.objects, eq(schema.monitoringProjects.objectId, schema.objects.id))
+      .where(listWhere(c))
+      .orderBy(desc(schema.monitoringProjects.updatedAt));
+    return c.json({
+      success: true,
+      data: rows.map((r) => withCounts(r.project, joinedObject(r.object))),
+    });
+  } catch (error) {
+    return fail(c, error);
+  }
 });
 
 /**
  * Projekty JEDNEGO obiektu — sekcja „Projekty CCTV" na karcie obiektu.
  * Stoi PRZED trasami z gołym `/:id`, żeby czytelnie było widać, że `by-object`
- * to stały człon ścieżki, a nie identyfikator projektu.
+ * to stały człon ścieżki, a nie identyfikator projektu. Tryb szansy: zawężone.
  */
-app.get("/by-object/:objectId", async (c) => {
-  const objectId = parseInt(c.req.param("objectId"));
-  if (!Number.isInteger(objectId) || objectId <= 0) {
-    return c.json({ success: false, error: "Nieprawidłowy identyfikator obiektu" }, 400);
+app.get("/by-object/:objectId{[0-9]+}", async (c) => {
+  try {
+    // Trasa przyjmuje same cyfry (`{[0-9]+}`); 0 = 400 jak dotąd.
+    const objectId = Number(c.req.param("objectId"));
+    if (!Number.isSafeInteger(objectId) || objectId <= 0) {
+      throw new ApiError(400, "Nieprawidłowy identyfikator obiektu");
+    }
+    const rows = await db
+      .select({ project: schema.monitoringProjects, object: OBJECT_COLUMNS })
+      .from(schema.monitoringProjects)
+      .leftJoin(schema.objects, eq(schema.monitoringProjects.objectId, schema.objects.id))
+      .where(listWhere(c, eq(schema.monitoringProjects.objectId, objectId)))
+      .orderBy(desc(schema.monitoringProjects.updatedAt));
+    return c.json({
+      success: true,
+      data: { items: rows.map((r) => withCounts(r.project, joinedObject(r.object))) },
+    });
+  } catch (error) {
+    return fail(c, error);
   }
-  const rows = await db
-    .select({ project: schema.monitoringProjects, object: OBJECT_COLUMNS })
-    .from(schema.monitoringProjects)
-    .leftJoin(schema.objects, eq(schema.monitoringProjects.objectId, schema.objects.id))
-    .where(eq(schema.monitoringProjects.objectId, objectId))
-    .orderBy(desc(schema.monitoringProjects.updatedAt));
-  return c.json({
-    success: true,
-    data: { items: rows.map((r) => withCounts(r.project, joinedObject(r.object))) },
-  });
 });
 
 /**
@@ -143,50 +304,235 @@ app.get("/by-object/:objectId", async (c) => {
  * `/contracts/drafts/pick/objects`): własny lekki endpoint pod prefiksem
  * `/monitoring` znaczy, że projektant z samym kluczem `technical/projekty`
  * podepnie projekt pod obiekt, nie mając dostępu do całej kartoteki.
+ * Tryb szansy: 403 — to cała kartoteka obiektów, a obiekt projektu szansy
+ * bierze się z szansy.
  */
 app.get("/pick/objects", async (c) => {
-  const q = (c.req.query("q") ?? "").trim().toLowerCase();
-  const pattern = `%${q}%`;
-  const rows = await db
-    .select({ ...OBJECT_COLUMNS, contractorName: schema.contractors.name })
-    .from(schema.objects)
-    .leftJoin(schema.contractors, eq(schema.objects.contractorId, schema.contractors.id))
-    .where(
-      q
-        ? or(
-            sql`lower(${schema.objects.name}) like ${pattern}`,
-            sql`lower(coalesce(${schema.objects.address}, '')) like ${pattern}`,
-            sql`lower(coalesce(${schema.objects.city}, '')) like ${pattern}`,
-            sql`lower(coalesce(${schema.contractors.name}, '')) like ${pattern}`
-          )
-        : undefined
-    )
-    .orderBy(asc(sql`lower(${schema.objects.name})`))
-    .limit(PICK_LIMIT);
-  return c.json({ success: true, data: { items: rows } });
+  try {
+    if (!requireProjectMode(getUser(c), "view")) {
+      throw new ApiError(403, "Wybór obiektu z kartoteki — tylko z kluczem Projekty");
+    }
+    const q = (c.req.query("q") ?? "").trim().toLowerCase();
+    const pattern = `%${q}%`;
+    const rows = await db
+      .select({ ...OBJECT_COLUMNS, contractorName: schema.contractors.name })
+      .from(schema.objects)
+      .leftJoin(schema.contractors, eq(schema.objects.contractorId, schema.contractors.id))
+      .where(
+        q
+          ? or(
+              sql`lower(${schema.objects.name}) like ${pattern}`,
+              sql`lower(coalesce(${schema.objects.address}, '')) like ${pattern}`,
+              sql`lower(coalesce(${schema.objects.city}, '')) like ${pattern}`,
+              sql`lower(coalesce(${schema.contractors.name}, '')) like ${pattern}`
+            )
+          : undefined
+      )
+      .orderBy(asc(sql`lower(${schema.objects.name})`))
+      .limit(PICK_LIMIT);
+    return c.json({ success: true, data: { items: rows } });
+  } catch (error) {
+    return fail(c, error);
+  }
 });
 
-// Nowy projekt
+// ---------------------------------------------------------------------------
+// Prośby handlowców o projekt (technik; tryb pełny). §3 kontraktu Fazy 3.
+// ---------------------------------------------------------------------------
+
+/** Tylko tryb pełny (`technical/projekty`) — handlowiec ma swoje trasy pod `/leads`. */
+function requireTechnical(c: Context, mode: ProjectAccessMode): void {
+  if (!hasFullProjectAccess(getUser(c), mode)) {
+    requireProjectMode(getUser(c), mode); // 403 „brak dostępu”, gdy konto nie ma żadnego trybu
+    throw new ApiError(403, "Prośby o projekt obsługuje dział techniczny (klucz Projekty)");
+  }
+}
+
+function requestBrief(r: typeof schema.leadProjectRequests.$inferSelect) {
+  const lead = db.select().from(schema.leads).where(eq(schema.leads.id, r.leadId)).get();
+  const [json] = requestJsons(db, [r]);
+  return {
+    ...json,
+    lead: lead ? leadBrief(db, lead) : null,
+    projects: lead
+      ? leadProjects(db, lead.id).map((p) => ({ id: p.id, name: p.name, cameras: projectStats(p.data).cameras }))
+      : [],
+  };
+}
+
+app.get("/lead-requests", async (c) => {
+  try {
+    requireTechnical(c, "view");
+    const status = c.req.query("status") ?? "pending";
+    if (!["pending", "all"].includes(status)) throw new ApiError(400, "Parametr status: pending albo all");
+    const conds: SQL[] = [];
+    if (status === "pending") conds.push(eq(schema.leadProjectRequests.status, "pending"));
+    const ev = c.req.query("eventId");
+    if (ev !== undefined) {
+      if (!/^[0-9]+$/.test(ev)) throw new ApiError(400, "Parametr eventId: liczba");
+      conds.push(eq(schema.leadProjectRequests.eventId, Number(ev)));
+    }
+    // Szanse w koszu nie wracają (prośba „wisi”, ale nie ma czego projektować).
+    conds.push(
+      inArray(
+        schema.leadProjectRequests.leadId,
+        db.select({ id: schema.leads.id }).from(schema.leads).where(sql`${schema.leads.deletedAt} IS NULL`)
+      )
+    );
+    const rows = db
+      .select()
+      .from(schema.leadProjectRequests)
+      .where(and(...conds))
+      .orderBy(desc(schema.leadProjectRequests.id))
+      .limit(200)
+      .all();
+    return c.json({ success: true, data: { items: rows.map(requestBrief) } });
+  } catch (error) {
+    return fail(c, error);
+  }
+});
+
+function requestRow(c: Context) {
+  const rid = strictId(c.req.param("rid"), "Prośba nie istnieje");
+  const r = db.select().from(schema.leadProjectRequests).where(eq(schema.leadProjectRequests.id, rid)).get();
+  if (!r) throw new ApiError(404, "Prośba nie istnieje");
+  return r;
+}
+
+app.get("/lead-requests/:rid{[0-9]+}", async (c) => {
+  try {
+    requireTechnical(c, "view");
+    const r = requestRow(c);
+    liveLead(db, r.leadId); // szansa w koszu = 404
+    return c.json({ success: true, data: requestBrief(r) });
+  } catch (error) {
+    return fail(c, error);
+  }
+});
+
+/**
+ * Technik zakłada projekt dla szansy z prośby (bez `projectId`) albo podpina istniejący
+ * projekt (bez szansy albo już tej szansy). Prośba → `done`. Bez prośby technik NIE
+ * podepnie projektu pod szansę — inaczej dowolny projekt trafiałby do cudzego lejka.
+ */
+app.post("/lead-requests/:rid{[0-9]+}/project", async (c) => {
+  try {
+    requireTechnical(c, "edit");
+    const user = getUser(c);
+    const r0 = requestRow(c);
+    const body = await jsonBody(c).catch(() => ({}) as Record<string, unknown>);
+    let attachId: number | null = null;
+    if (body.projectId !== undefined && body.projectId !== null && body.projectId !== "") {
+      if (typeof body.projectId !== "number" || !Number.isSafeInteger(body.projectId) || body.projectId <= 0) {
+        throw new ApiError(400, "Nieprawidłowy identyfikator projektu");
+      }
+      attachId = body.projectId;
+    }
+    const name = typeof body.name === "string" ? body.name : null;
+    const result = db.transaction((tx) => {
+      // Ponowny odczyt w transakcji — równoległe „Załóż projekt” nie zrobią dwóch zmian statusu po cichu.
+      const r = tx.select().from(schema.leadProjectRequests).where(eq(schema.leadProjectRequests.id, r0.id)).get();
+      if (!r) throw new ApiError(404, "Prośba nie istnieje");
+      if (r.status === "cancelled") throw new GateError(409, "Prośba została wycofana przez handlowca", { code: "REQUEST_CANCELLED" });
+      // W3-1 (R4): prośba zrealizowana nie przyjmuje kolejnych projektów — inaczej jedna stara
+      // prośba na stałe otwierała podpinanie dowolnych projektów pod szansę. Wyjątek: ponowne
+      // podpięcie TEGO SAMEGO projektu (podwójny klik) — idempotentnie, bez zmian.
+      if (r.status === "done") {
+        if (attachId != null && attachId === r.projectId) return { projectId: attachId, changed: false };
+        throw new GateError(409, "Prośba jest już zrealizowana — kolejny projekt handlowiec zamawia nową prośbą", {
+          code: "REQUEST_DONE",
+        });
+      }
+      const lead = liveLead(tx, r.leadId);
+      // D3-2 (R4): przegrana szansa = zamknięta (prośbę zamyka też sama przegrana).
+      if (lead.stage === "przegrany") {
+        throw new GateError(409, "Szansa jest przegrana — projekt nie jest już potrzebny", { code: "LEAD_CLOSED" });
+      }
+      let projectId: number;
+      if (attachId != null) {
+        const p = tx.select().from(schema.monitoringProjects).where(eq(schema.monitoringProjects.id, attachId)).get();
+        if (!p) throw new ApiError(404, "Projekt nie istnieje");
+        if (p.leadId != null && p.leadId !== lead.id) {
+          throw new GateError(409, "Projekt należy już do innej szansy", { code: "PROJECT_OF_OTHER_LEAD" });
+        }
+        // W3-1 (R4): wyłącznie projekt bez obiektu albo projekt TEGO SAMEGO obiektu co szansa —
+        // projekt cudzego obiektu dałby handlowcowi wgląd (i zapis) w dane obiektu spoza portfela.
+        if (p.objectId != null && p.objectId !== lead.objectId) {
+          throw new GateError(409, "Projekt dotyczy innego obiektu niż szansa — podepnij projekt bez obiektu albo tego samego obiektu", {
+            code: "PROJECT_OF_OTHER_OBJECT",
+          });
+        }
+        // D4-6 (R5): projekt BEZ obiektu i bez szansy (luźny projekt techniczny — może dotyczyć innego klienta)
+        // wolno podpiąć tylko, gdy założył go ten technik albo powstał po prośbie (czyli dla niej).
+        if (p.objectId == null && p.leadId == null && p.createdBy !== user.id) {
+          const fresh = tx.get<{ ok: number }>(
+            sql`SELECT julianday(${p.createdAt}) >= julianday(${r.createdAt}) AS ok`
+          );
+          if (!fresh?.ok) {
+            throw new GateError(409, "Ten projekt bez obiektu założył ktoś inny przed prośbą — podepnij projekt tego obiektu, własny albo załóż nowy", {
+              code: "PROJECT_NOT_ATTACHABLE",
+            });
+          }
+        }
+        tx.update(schema.monitoringProjects)
+          .set({
+            leadId: lead.id,
+            objectId: p.objectId ?? lead.objectId ?? null,
+            updatedAt: new Date().toISOString(),
+          })
+          .where(eq(schema.monitoringProjects.id, p.id))
+          .run();
+        projectId = p.id;
+      } else {
+        projectId = createProjectForLead(tx, lead, user, { name }).id;
+      }
+      tx.update(schema.leadProjectRequests)
+        .set({ status: "done", projectId, doneBy: user.id, doneAt: new Date().toISOString() })
+        .where(eq(schema.leadProjectRequests.id, r.id))
+        .run();
+      return { projectId, changed: true };
+    });
+    const r = db.select().from(schema.leadProjectRequests).where(eq(schema.leadProjectRequests.id, r0.id)).get()!;
+    return c.json(
+      { success: true, data: { project: projectSummaryById(db, result.projectId), request: requestJsons(db, [r])[0] } },
+      result.changed ? 201 : 200
+    );
+  } catch (error) {
+    return fail(c, error);
+  }
+});
+
+// Nowy projekt (tryb pełny; projekt szansy zakłada się z karty szansy)
 app.post("/", async (c) => {
-  const body = await c.req.json();
-  const name = typeof body.name === "string" ? body.name.trim() : "";
-  if (!name) {
-    return c.json({ success: false, error: "Nazwa jest wymagana" }, 400);
+  try {
+    const user = getUser(c);
+    if (!requireProjectMode(user, "edit")) {
+      throw new ApiError(403, "Projekt szansy zakłada się z karty szansy");
+    }
+    const body = await jsonBody(c);
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name) {
+      return c.json({ success: false, error: "Nazwa jest wymagana" }, 400);
+    }
+    const objectId = await parseObjectId(body);
+    if (objectId.error) {
+      return c.json({ success: false, error: objectId.error }, 400);
+    }
+    // `leadId` z ciała jest IGNOROWANY — szansę podpinają trasy prośby / karty szansy.
+    const [project] = await db
+      .insert(schema.monitoringProjects)
+      .values({
+        name,
+        address: typeof body.address === "string" ? body.address.trim() : "",
+        notes: typeof body.notes === "string" ? body.notes : "",
+        objectId: objectId.value ?? null,
+        createdBy: user.id,
+      })
+      .returning();
+    return c.json({ success: true, data: withCounts(project, await loadObject(project.objectId)) }, 201);
+  } catch (error) {
+    return fail(c, error);
   }
-  const objectId = await parseObjectId(body);
-  if (objectId.error) {
-    return c.json({ success: false, error: objectId.error }, 400);
-  }
-  const [project] = await db
-    .insert(schema.monitoringProjects)
-    .values({
-      name,
-      address: typeof body.address === "string" ? body.address.trim() : "",
-      notes: typeof body.notes === "string" ? body.notes : "",
-      objectId: objectId.value ?? null,
-    })
-    .returning();
-  return c.json({ success: true, data: withCounts(project, await loadObject(project.objectId)) }, 201);
 });
 
 /** Obiekt podpięty pod projekt — dociągany po zapisie, żeby odpowiedź była pełna. */
@@ -197,362 +543,545 @@ async function loadObject(objectId: number | null): Promise<ProjectObject | null
 }
 
 // Pojedynczy projekt (z pełnym stanem — dla designera)
-app.get("/:id", async (c) => {
-  const id = parseInt(c.req.param("id"));
-  const [row] = await db
-    .select({ project: schema.monitoringProjects, object: OBJECT_COLUMNS })
-    .from(schema.monitoringProjects)
-    .leftJoin(schema.objects, eq(schema.monitoringProjects.objectId, schema.objects.id))
-    .where(eq(schema.monitoringProjects.id, id));
-  if (!row) {
-    return c.json({ success: false, error: "Projekt nie istnieje" }, 404);
+app.get("/:id{[0-9]+}", async (c) => {
+  try {
+    const { id } = projectFrom(c);
+    const [row] = await db
+      .select({ project: schema.monitoringProjects, object: OBJECT_COLUMNS })
+      .from(schema.monitoringProjects)
+      .leftJoin(schema.objects, eq(schema.monitoringProjects.objectId, schema.objects.id))
+      .where(eq(schema.monitoringProjects.id, id));
+    if (!row) {
+      return c.json({ success: false, error: "Projekt nie istnieje" }, 404);
+    }
+    return c.json({ success: true, data: { ...row.project, object: joinedObject(row.object) } });
+  } catch (error) {
+    return fail(c, error);
   }
-  return c.json({ success: true, data: { ...row.project, object: joinedObject(row.object) } });
 });
 
 // Edycja metadanych (nazwa / adres / notatki)
-app.put("/:id", async (c) => {
-  const id = parseInt(c.req.param("id"));
-  const body = await c.req.json();
-  const updates: Partial<NewMonitoringProject> = {};
-  if (typeof body.name === "string" && body.name.trim()) {
-    updates.name = body.name.trim();
+app.put("/:id{[0-9]+}", async (c) => {
+  try {
+    const access = projectFrom(c);
+    const id = access.id;
+    const body = await jsonBody(c);
+    const updates: Partial<NewMonitoringProject> = {};
+    // D4-3 (R5): limity długości pól tekstowych (wcześniej 20 MB notatek i 10 MB oferty przechodziło).
+    const tooLong = (v: string, max: number, label: string) => {
+      if (v.length > max) throw new ApiError(400, `${label}: maksymalnie ${max.toLocaleString("pl-PL")} znaków`);
+      return v;
+    };
+    if (typeof body.name === "string" && body.name.trim()) {
+      updates.name = tooLong(body.name.trim(), TEXT_LIMITS.short, "Nazwa projektu");
+    }
+    if (typeof body.address === "string") updates.address = tooLong(body.address.trim(), TEXT_LIMITS.short, "Adres");
+    if (typeof body.notes === "string") updates.notes = tooLong(body.notes, TEXT_LIMITS.notes, "Notatki");
+    if (body.offer !== undefined) {
+      // D4-1 (R5): oferta = tylko znane pola tekstowe (liczba/obiekt w polu → 400 zamiast późniejszego 500 na GET /offer).
+      if (typeof body.offer !== "object" || body.offer === null || Array.isArray(body.offer)) {
+        throw new ApiError(400, "Nieprawidłowe pole: offer");
+      }
+      const raw = body.offer as Record<string, unknown>;
+      const offer: Record<string, string> = {};
+      for (const k of Object.keys(DEFAULT_OFFER)) {
+        const v = raw[k];
+        if (v === undefined || v === null) continue;
+        if (typeof v !== "string") throw new ApiError(400, `Nieprawidłowe pole oferty: ${k} (oczekiwany tekst)`);
+        offer[k] = tooLong(v, TEXT_LIMITS.offerField, `Oferta — ${k}`);
+      }
+      updates.offer = tooLong(JSON.stringify(offer), TEXT_LIMITS.offer, "Oferta");
+    }
+    if (updates.name !== undefined || updates.address !== undefined || updates.notes !== undefined || updates.offer !== undefined) {
+      const cur = db
+        .select({ name: schema.monitoringProjects.name, address: schema.monitoringProjects.address, notes: schema.monitoringProjects.notes, offer: schema.monitoringProjects.offer })
+        .from(schema.monitoringProjects)
+        .where(eq(schema.monitoringProjects.id, id))
+        .get();
+      const len = (v: string | null | undefined) => (v ?? "").length;
+      const metaLen =
+        len(updates.name ?? cur?.name) + len(updates.address ?? cur?.address) + len(updates.notes ?? cur?.notes) + len(updates.offer ?? cur?.offer);
+      assertProjectVolume(id, metaLen, { replacingMeta: true });
+    }
+    const objectId = await parseObjectId(body);
+    if (objectId.error) {
+      return c.json({ success: false, error: objectId.error }, 400);
+    }
+    if (objectId.value !== undefined) {
+      // Tryb szansy: obiekt projektu bierze się z szansy — podpięcie dowolnego obiektu
+      // z kartoteki odsłaniałoby w odpowiedzi jego nazwę i adres (IDOR).
+      if (!access.full && objectId.value !== access.objectId) {
+        throw new ApiError(403, "Obiekt projektu szansy zmienia się na szansie");
+      }
+      updates.objectId = objectId.value;
+    }
+    // `leadId` z ciała jest IGNOROWANY (patrz POST /).
+    const [project] = await db
+      .update(schema.monitoringProjects)
+      .set({ ...updates, updatedAt: new Date().toISOString() })
+      .where(eq(schema.monitoringProjects.id, id))
+      .returning();
+    if (!project) {
+      return c.json({ success: false, error: "Projekt nie istnieje" }, 404);
+    }
+    return c.json({ success: true, data: withCounts(project, await loadObject(project.objectId)) });
+  } catch (error) {
+    return fail(c, error);
   }
-  if (typeof body.address === "string") updates.address = body.address.trim();
-  if (typeof body.notes === "string") updates.notes = body.notes;
-  if (typeof body.offer === "object" && body.offer !== null) {
-    updates.offer = JSON.stringify(body.offer);
-  }
-  const objectId = await parseObjectId(body);
-  if (objectId.error) {
-    return c.json({ success: false, error: objectId.error }, 400);
-  }
-  if (objectId.value !== undefined) updates.objectId = objectId.value;
-  const [project] = await db
-    .update(schema.monitoringProjects)
-    .set({ ...updates, updatedAt: new Date().toISOString() })
-    .where(eq(schema.monitoringProjects.id, id))
-    .returning();
-  if (!project) {
-    return c.json({ success: false, error: "Projekt nie istnieje" }, 404);
-  }
-  return c.json({ success: true, data: withCounts(project, await loadObject(project.objectId)) });
 });
 
 // Autozapis stanu z designera — body to pełny obiekt stanu (JSON)
-app.put("/:id/data", async (c) => {
-  const id = parseInt(c.req.param("id"));
-  let state: unknown;
+app.put("/:id{[0-9]+}/data", stateBodyLimit, async (c) => {
   try {
-    state = await c.req.json();
-  } catch {
-    return c.json({ success: false, error: "Nieprawidłowy JSON" }, 400);
+    const { id } = projectFrom(c);
+    let state: unknown;
+    try {
+      state = await c.req.json();
+    } catch {
+      return c.json({ success: false, error: "Nieprawidłowy JSON" }, 400);
+    }
+    if (typeof state !== "object" || state === null || Array.isArray(state)) {
+      return c.json({ success: false, error: "Nieprawidłowy stan projektu" }, 400);
+    }
+    // K4-1 (R5): typy pól (liczby, id, kolory, znane klucze) normalizowane na serwerze — każde konto, każdy tryb.
+    const dataJson = JSON.stringify(sanitizeProjectState(state));
+    assertProjectVolume(id, dataJson.length, { replacingData: true });
+    const [project] = await db
+      .update(schema.monitoringProjects)
+      .set({ data: dataJson, updatedAt: new Date().toISOString() })
+      .where(eq(schema.monitoringProjects.id, id))
+      .returning({ id: schema.monitoringProjects.id });
+    if (!project) {
+      return c.json({ success: false, error: "Projekt nie istnieje" }, 404);
+    }
+    return c.json({ success: true });
+  } catch (error) {
+    return fail(c, error);
   }
-  if (typeof state !== "object" || state === null || Array.isArray(state)) {
-    return c.json({ success: false, error: "Nieprawidłowy stan projektu" }, 400);
-  }
-  const [project] = await db
-    .update(schema.monitoringProjects)
-    .set({ data: JSON.stringify(state), updatedAt: new Date().toISOString() })
-    .where(eq(schema.monitoringProjects.id, id))
-    .returning({ id: schema.monitoringProjects.id });
-  if (!project) {
-    return c.json({ success: false, error: "Projekt nie istnieje" }, 404);
-  }
-  return c.json({ success: true });
 });
 
 // Gotowa oferta HTML — otwierana w nowej karcie; ?download=1 wymusza pobranie
-app.get("/:id/offer", async (c) => {
-  const id = parseInt(c.req.param("id"));
-  const [project] = await db
-    .select()
-    .from(schema.monitoringProjects)
-    .where(eq(schema.monitoringProjects.id, id));
-  if (!project) {
-    return c.json({ success: false, error: "Projekt nie istnieje" }, 404);
+app.get("/:id{[0-9]+}/offer", async (c) => {
+  try {
+    const { id } = projectFrom(c);
+    const [project] = await db
+      .select()
+      .from(schema.monitoringProjects)
+      .where(eq(schema.monitoringProjects.id, id));
+    if (!project) {
+      return c.json({ success: false, error: "Projekt nie istnieje" }, 404);
+    }
+    const photos = await db
+      .select()
+      .from(schema.monitoringPhotos)
+      .where(eq(schema.monitoringPhotos.projectId, id))
+      .orderBy(
+        asc(schema.monitoringPhotos.sortOrder),
+        asc(schema.monitoringPhotos.id)
+      );
+    const html = renderOffer(project, photos);
+    if (c.req.query("download")) {
+      const slug =
+        project.name
+          .toLowerCase()
+          .replace(/[^a-z0-9ąćęłńóśźż]+/gi, "-")
+          .replace(/^-|-$/g, "") || "projekt";
+      c.header(
+        "Content-Disposition",
+        `attachment; filename="oferta-${encodeURIComponent(slug)}.html"`
+      );
+    }
+    return c.html(html);
+  } catch (error) {
+    return fail(c, error);
   }
-  const photos = await db
-    .select()
-    .from(schema.monitoringPhotos)
-    .where(eq(schema.monitoringPhotos.projectId, id))
-    .orderBy(
-      asc(schema.monitoringPhotos.sortOrder),
-      asc(schema.monitoringPhotos.id)
-    );
-  const html = renderOffer(project, photos);
-  if (c.req.query("download")) {
-    const slug =
-      project.name
-        .toLowerCase()
-        .replace(/[^a-z0-9ąćęłńóśźż]+/gi, "-")
-        .replace(/^-|-$/g, "") || "projekt";
-    c.header(
-      "Content-Disposition",
-      `attachment; filename="oferta-${encodeURIComponent(slug)}.html"`
-    );
+});
+
+/**
+ * Miniatura projektu = pierwsze zdjęcie z wizji (designer nie robi zrzutów mapy).
+ * Bajty obrazu z data-URL; 404, gdy projekt nie ma zdjęć.
+ */
+app.get("/:id{[0-9]+}/thumbnail", async (c) => {
+  try {
+    const { id } = projectFrom(c);
+    const photo = db
+      .select({ data: schema.monitoringPhotos.data })
+      .from(schema.monitoringPhotos)
+      .where(eq(schema.monitoringPhotos.projectId, id))
+      .orderBy(asc(schema.monitoringPhotos.sortOrder), asc(schema.monitoringPhotos.id))
+      .limit(1)
+      .get();
+    const m = photo ? /^data:(image\/(?:jpeg|png|webp));base64,(.*)$/s.exec(photo.data) : null;
+    if (!m) return c.json({ success: false, error: "Brak miniatury" }, 404);
+    c.header("Content-Type", m[1]);
+    c.header("Cache-Control", "private, max-age=300");
+    c.header("X-Content-Type-Options", "nosniff");
+    return c.body(new Uint8Array(Buffer.from(m[2], "base64")));
+  } catch (error) {
+    return fail(c, error);
   }
-  return c.html(html);
 });
 
 // --- Zdjęcia z wizji (do galerii w ofercie) ---
 
-app.get("/:id/photos", async (c) => {
-  const id = parseInt(c.req.param("id"));
-  const photos = await db
-    .select()
+app.get("/:id{[0-9]+}/photos", async (c) => {
+  try {
+    const { id } = projectFrom(c);
+    const photos = await db
+      .select()
+      .from(schema.monitoringPhotos)
+      .where(eq(schema.monitoringPhotos.projectId, id))
+      .orderBy(
+        asc(schema.monitoringPhotos.sortOrder),
+        asc(schema.monitoringPhotos.id)
+      );
+    return c.json({ success: true, data: photos });
+  } catch (error) {
+    return fail(c, error);
+  }
+});
+
+app.post("/:id{[0-9]+}/photos", async (c) => {
+  try {
+    const { id } = projectFrom(c);
+    const body = await jsonBody(c);
+    const data = typeof body.data === "string" ? body.data : "";
+    // D3-10 (R4): sygnatura bajtów jak przy planach — nagłówek data-URL nie wystarcza.
+    if (!/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(data) || !overlayImageSignatureOk(data)) {
+      return c.json({ success: false, error: "Nieprawidłowe zdjęcie" }, 400);
+    }
+    if (data.length > 4_000_000) {
+      return c.json(
+        { success: false, error: "Zdjęcie za duże (max ~3 MB po kompresji)" },
+        400
+      );
+    }
+    assertProjectVolume(id, data.length);
+    // Compute the next sort_order inside the INSERT so the read-modify-write
+    // is a single atomic statement — concurrent uploads can't collide on it.
+    const [photo] = await db
+      .insert(schema.monitoringPhotos)
+      .values({
+        projectId: id,
+        caption: typeof body.caption === "string" ? body.caption.trim().slice(0, TEXT_LIMITS.short) : "",
+        attention: body.attention === true,
+        sortOrder: sql<number>`(SELECT COALESCE(max(sort_order), 0) + 1 FROM monitoring_photos WHERE project_id = ${id})`,
+        data,
+      })
+      .returning();
+    return c.json({ success: true, data: photo }, 201);
+  } catch (error) {
+    return fail(c, error);
+  }
+});
+
+function photoProject(c: Context): number {
+  const photoId = strictId(c.req.param("photoId"), "Zdjęcie nie istnieje");
+  const row = db
+    .select({ projectId: schema.monitoringPhotos.projectId })
     .from(schema.monitoringPhotos)
-    .where(eq(schema.monitoringPhotos.projectId, id))
-    .orderBy(
-      asc(schema.monitoringPhotos.sortOrder),
-      asc(schema.monitoringPhotos.id)
-    );
-  return c.json({ success: true, data: photos });
-});
-
-app.post("/:id/photos", async (c) => {
-  const id = parseInt(c.req.param("id"));
-  const [project] = await db
-    .select({ id: schema.monitoringProjects.id })
-    .from(schema.monitoringProjects)
-    .where(eq(schema.monitoringProjects.id, id));
-  if (!project) {
-    return c.json({ success: false, error: "Projekt nie istnieje" }, 404);
-  }
-  const body = await c.req.json();
-  const data = typeof body.data === "string" ? body.data : "";
-  if (!/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(data)) {
-    return c.json({ success: false, error: "Nieprawidłowe zdjęcie" }, 400);
-  }
-  if (data.length > 4_000_000) {
-    return c.json(
-      { success: false, error: "Zdjęcie za duże (max ~3 MB po kompresji)" },
-      400
-    );
-  }
-  // Compute the next sort_order inside the INSERT so the read-modify-write
-  // is a single atomic statement — concurrent uploads can't collide on it.
-  const [photo] = await db
-    .insert(schema.monitoringPhotos)
-    .values({
-      projectId: id,
-      caption: typeof body.caption === "string" ? body.caption.trim() : "",
-      attention: body.attention === true,
-      sortOrder: sql<number>`(SELECT COALESCE(max(sort_order), 0) + 1 FROM monitoring_photos WHERE project_id = ${id})`,
-      data,
-    })
-    .returning();
-  return c.json({ success: true, data: photo }, 201);
-});
-
-app.put("/photos/:photoId", async (c) => {
-  const photoId = parseInt(c.req.param("photoId"));
-  const body = await c.req.json();
-  const updates: Partial<NewMonitoringPhoto> = {};
-  if (typeof body.caption === "string") updates.caption = body.caption.trim();
-  if (typeof body.attention === "boolean") updates.attention = body.attention;
-  if (typeof body.sortOrder === "number") updates.sortOrder = body.sortOrder;
-  const [photo] = await db
-    .update(schema.monitoringPhotos)
-    .set(updates)
     .where(eq(schema.monitoringPhotos.id, photoId))
-    .returning();
-  if (!photo) {
-    return c.json({ success: false, error: "Zdjęcie nie istnieje" }, 404);
+    .get();
+  projectOfChild(c, row?.projectId, "Zdjęcie nie istnieje");
+  return photoId;
+}
+
+app.put("/photos/:photoId{[0-9]+}", async (c) => {
+  try {
+    const photoId = photoProject(c);
+    const body = await jsonBody(c);
+    const updates: Partial<NewMonitoringPhoto> = {};
+    if (typeof body.caption === "string") {
+      // D4-3 (R5): podpis ≤ 500 znaków (było 10 MB × liczba zdjęć).
+      if (body.caption.trim().length > TEXT_LIMITS.short) throw new ApiError(400, `Podpis: maksymalnie ${TEXT_LIMITS.short} znaków`);
+      updates.caption = body.caption.trim();
+    }
+    if (typeof body.attention === "boolean") updates.attention = body.attention;
+    if (typeof body.sortOrder === "number") updates.sortOrder = body.sortOrder;
+    if (Object.keys(updates).length === 0) {
+      return c.json({ success: false, error: "Brak zmian" }, 400);
+    }
+    const [photo] = await db
+      .update(schema.monitoringPhotos)
+      .set(updates)
+      .where(eq(schema.monitoringPhotos.id, photoId))
+      .returning();
+    if (!photo) {
+      return c.json({ success: false, error: "Zdjęcie nie istnieje" }, 404);
+    }
+    return c.json({ success: true, data: photo });
+  } catch (error) {
+    return fail(c, error);
   }
-  return c.json({ success: true, data: photo });
 });
 
-app.delete("/photos/:photoId", async (c) => {
-  const photoId = parseInt(c.req.param("photoId"));
-  const [photo] = await db
-    .delete(schema.monitoringPhotos)
-    .where(eq(schema.monitoringPhotos.id, photoId))
-    .returning({ id: schema.monitoringPhotos.id });
-  if (!photo) {
-    return c.json({ success: false, error: "Zdjęcie nie istnieje" }, 404);
+app.delete("/photos/:photoId{[0-9]+}", async (c) => {
+  try {
+    const photoId = photoProject(c);
+    assertOwnProjectForDelete(c, childProjectId("photos", photoId));
+    const [photo] = await db
+      .delete(schema.monitoringPhotos)
+      .where(eq(schema.monitoringPhotos.id, photoId))
+      .returning({ id: schema.monitoringPhotos.id });
+    if (!photo) {
+      return c.json({ success: false, error: "Zdjęcie nie istnieje" }, 404);
+    }
+    return c.json({ success: true, data: null });
+  } catch (error) {
+    return fail(c, error);
   }
-  return c.json({ success: true, data: null });
 });
 
-app.get("/:id/overlays", async (c) => {
-  const id = parseInt(c.req.param("id"));
-  const overlays = await db
-    .select()
+app.get("/:id{[0-9]+}/overlays", async (c) => {
+  try {
+    const { id } = projectFrom(c);
+    const overlays = await db
+      .select()
+      .from(schema.monitoringOverlays)
+      .where(eq(schema.monitoringOverlays.projectId, id))
+      .orderBy(
+        asc(schema.monitoringOverlays.sortOrder),
+        asc(schema.monitoringOverlays.id)
+      );
+    return c.json({ success: true, data: overlays });
+  } catch (error) {
+    return fail(c, error);
+  }
+});
+
+/**
+ * Plan (podkład) to data-URL obrazu. Sam regex sprawdza tylko nagłówek — tu
+ * dodatkowo: zdekodowane pierwsze bajty muszą mieć sygnaturę zadeklarowanego
+ * typu (JPEG FF D8 FF, PNG 89 50 4E 47, WebP RIFF....WEBP). Front zawsze
+ * wysyła WebP (docs/PROJEKTY-PLANY-GRAFICZNE.md).
+ */
+function overlayImageSignatureOk(dataUrl: string): boolean {
+  const m = /^data:image\/(jpeg|png|webp);base64,/.exec(dataUrl);
+  if (!m) return false;
+  const head = Buffer.from(dataUrl.slice(m[0].length, m[0].length + 24), "base64");
+  if (m[1] === "jpeg") return head.length >= 3 && head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff;
+  if (m[1] === "png")
+    return head.length >= 4 && head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47;
+  return (
+    head.length >= 12 &&
+    head.toString("latin1", 0, 4) === "RIFF" &&
+    head.toString("latin1", 8, 12) === "WEBP"
+  );
+}
+
+app.post("/:id{[0-9]+}/overlays", async (c) => {
+  try {
+    const { id } = projectFrom(c);
+    const body = await jsonBody(c);
+    const data = typeof body.data === "string" ? body.data : "";
+    if (
+      !/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(data) ||
+      !overlayImageSignatureOk(data)
+    ) {
+      return c.json({ success: false, error: "Nieprawidłowy plan" }, 400);
+    }
+    if (data.length > 8_000_000) {
+      return c.json({ success: false, error: "Plan za duży (max ~6 MB)" }, 400);
+    }
+    assertProjectVolume(id, data.length);
+    const swLat = body.swLat;
+    const swLng = body.swLng;
+    const neLat = body.neLat;
+    const neLng = body.neLng;
+    if (
+      typeof swLat !== "number" || !Number.isFinite(swLat) ||
+      typeof swLng !== "number" || !Number.isFinite(swLng) ||
+      typeof neLat !== "number" || !Number.isFinite(neLat) ||
+      typeof neLng !== "number" || !Number.isFinite(neLng)
+    ) {
+      return c.json({ success: false, error: "Brak współrzędnych planu" }, 400);
+    }
+    // Compute the next sort_order inside the INSERT so the read-modify-write
+    // is a single atomic statement — concurrent uploads can't collide on it.
+    const [overlay] = await db
+      .insert(schema.monitoringOverlays)
+      .values({
+        projectId: id,
+        name: typeof body.name === "string" ? body.name.trim().slice(0, TEXT_LIMITS.short) : "",
+        data,
+        swLat,
+        swLng,
+        neLat,
+        neLng,
+        rotation: typeof body.rotation === "number" ? body.rotation : 0,
+        opacity: typeof body.opacity === "number" ? body.opacity : 0.7,
+        meta:
+          typeof body.meta === "string" && body.meta.length <= 2000
+            ? body.meta
+            : null,
+        visible: true,
+        locked: body.locked === true,
+        sortOrder: sql<number>`(SELECT COALESCE(max(sort_order), 0) + 1 FROM monitoring_overlays WHERE project_id = ${id})`,
+      })
+      .returning();
+    return c.json({ success: true, data: overlay }, 201);
+  } catch (error) {
+    return fail(c, error);
+  }
+});
+
+function overlayProject(c: Context): number {
+  const overlayId = strictId(c.req.param("overlayId"), "Plan nie istnieje");
+  const row = db
+    .select({ projectId: schema.monitoringOverlays.projectId })
     .from(schema.monitoringOverlays)
-    .where(eq(schema.monitoringOverlays.projectId, id))
-    .orderBy(
-      asc(schema.monitoringOverlays.sortOrder),
-      asc(schema.monitoringOverlays.id)
-    );
-  return c.json({ success: true, data: overlays });
-});
-
-app.post("/:id/overlays", async (c) => {
-  const id = parseInt(c.req.param("id"));
-  const [project] = await db
-    .select({ id: schema.monitoringProjects.id })
-    .from(schema.monitoringProjects)
-    .where(eq(schema.monitoringProjects.id, id));
-  if (!project) {
-    return c.json({ success: false, error: "Projekt nie istnieje" }, 404);
-  }
-  const body = await c.req.json();
-  const data = typeof body.data === "string" ? body.data : "";
-  if (!/^data:image\/(jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/.test(data)) {
-    return c.json({ success: false, error: "Nieprawidłowy plan" }, 400);
-  }
-  if (data.length > 8_000_000) {
-    return c.json({ success: false, error: "Plan za duży (max ~6 MB)" }, 400);
-  }
-  const swLat = body.swLat;
-  const swLng = body.swLng;
-  const neLat = body.neLat;
-  const neLng = body.neLng;
-  if (
-    !Number.isFinite(swLat) ||
-    !Number.isFinite(swLng) ||
-    !Number.isFinite(neLat) ||
-    !Number.isFinite(neLng)
-  ) {
-    return c.json({ success: false, error: "Brak współrzędnych planu" }, 400);
-  }
-  // Compute the next sort_order inside the INSERT so the read-modify-write
-  // is a single atomic statement — concurrent uploads can't collide on it.
-  const [overlay] = await db
-    .insert(schema.monitoringOverlays)
-    .values({
-      projectId: id,
-      name: typeof body.name === "string" ? body.name.trim() : "",
-      data,
-      swLat,
-      swLng,
-      neLat,
-      neLng,
-      rotation: typeof body.rotation === "number" ? body.rotation : 0,
-      opacity: typeof body.opacity === "number" ? body.opacity : 0.7,
-      meta:
-        typeof body.meta === "string" && body.meta.length <= 2000
-          ? body.meta
-          : null,
-      visible: true,
-      locked: body.locked === true,
-      sortOrder: sql<number>`(SELECT COALESCE(max(sort_order), 0) + 1 FROM monitoring_overlays WHERE project_id = ${id})`,
-    })
-    .returning();
-  return c.json({ success: true, data: overlay }, 201);
-});
-
-app.put("/overlays/:overlayId", async (c) => {
-  const overlayId = parseInt(c.req.param("overlayId"));
-  const body = await c.req.json();
-  const updates: Partial<NewMonitoringOverlay> = {};
-  if (typeof body.name === "string") updates.name = body.name.trim();
-  if (Number.isFinite(body.swLat)) updates.swLat = body.swLat;
-  if (Number.isFinite(body.swLng)) updates.swLng = body.swLng;
-  if (Number.isFinite(body.neLat)) updates.neLat = body.neLat;
-  if (Number.isFinite(body.neLng)) updates.neLng = body.neLng;
-  if (typeof body.rotation === "number") updates.rotation = body.rotation;
-  if (typeof body.opacity === "number")
-    updates.opacity = Math.min(1, Math.max(0, body.opacity));
-  if (typeof body.visible === "boolean") updates.visible = body.visible;
-  if (typeof body.locked === "boolean") updates.locked = body.locked;
-  if (typeof body.sortOrder === "number") updates.sortOrder = body.sortOrder;
-  if (body.meta === null) updates.meta = null;
-  else if (typeof body.meta === "string" && body.meta.length <= 2000)
-    updates.meta = body.meta;
-  const [overlay] = await db
-    .update(schema.monitoringOverlays)
-    .set(updates)
     .where(eq(schema.monitoringOverlays.id, overlayId))
-    .returning();
-  if (!overlay) {
-    return c.json({ success: false, error: "Plan nie istnieje" }, 404);
+    .get();
+  projectOfChild(c, row?.projectId, "Plan nie istnieje");
+  return overlayId;
+}
+
+app.put("/overlays/:overlayId{[0-9]+}", async (c) => {
+  try {
+    const overlayId = overlayProject(c);
+    const body = await jsonBody(c);
+    const updates: Partial<NewMonitoringOverlay> = {};
+    const fin = (v: unknown): v is number => typeof v === "number" && Number.isFinite(v);
+    if (typeof body.name === "string") {
+      if (body.name.trim().length > TEXT_LIMITS.short) throw new ApiError(400, `Nazwa planu: maksymalnie ${TEXT_LIMITS.short} znaków`);
+      updates.name = body.name.trim();
+    }
+    if (fin(body.swLat)) updates.swLat = body.swLat;
+    if (fin(body.swLng)) updates.swLng = body.swLng;
+    if (fin(body.neLat)) updates.neLat = body.neLat;
+    if (fin(body.neLng)) updates.neLng = body.neLng;
+    if (typeof body.rotation === "number") updates.rotation = body.rotation;
+    if (typeof body.opacity === "number")
+      updates.opacity = Math.min(1, Math.max(0, body.opacity));
+    if (typeof body.visible === "boolean") updates.visible = body.visible;
+    if (typeof body.locked === "boolean") updates.locked = body.locked;
+    if (typeof body.sortOrder === "number") updates.sortOrder = body.sortOrder;
+    if (body.meta === null) updates.meta = null;
+    else if (typeof body.meta === "string" && body.meta.length <= 2000)
+      updates.meta = body.meta;
+    if (Object.keys(updates).length === 0) {
+      return c.json({ success: false, error: "Brak zmian" }, 400);
+    }
+    const [overlay] = await db
+      .update(schema.monitoringOverlays)
+      .set(updates)
+      .where(eq(schema.monitoringOverlays.id, overlayId))
+      .returning();
+    if (!overlay) {
+      return c.json({ success: false, error: "Plan nie istnieje" }, 404);
+    }
+    return c.json({ success: true, data: overlay });
+  } catch (error) {
+    return fail(c, error);
   }
-  return c.json({ success: true, data: overlay });
 });
 
 // --- Import DWG: asynchroniczny job konwersji (LibreDWG + ezdxf + resvg) ---
 
 const DWG_MAX_BYTES = 30 * 1024 * 1024;
 
-app.post("/:id/dwg-import", async (c) => {
-  const id = parseInt(c.req.param("id"));
-  const [project] = await db
-    .select({ id: schema.monitoringProjects.id })
-    .from(schema.monitoringProjects)
-    .where(eq(schema.monitoringProjects.id, id));
-  if (!project) {
-    return c.json({ success: false, error: "Projekt nie istnieje" }, 404);
+app.post("/:id{[0-9]+}/dwg-import", async (c) => {
+  try {
+    const { id } = projectFrom(c);
+    const len = parseInt(c.req.header("content-length") || "0");
+    if (len > DWG_MAX_BYTES + 64 * 1024) {
+      return c.json({ success: false, error: "Plik za duży (max 30 MB)" }, 413);
+    }
+    const body = await c.req.parseBody();
+    const file = body.file;
+    if (!(file instanceof File) || !/\.dwg$/i.test(file.name)) {
+      return c.json({ success: false, error: "Prześlij plik .dwg (pole 'file')" }, 400);
+    }
+    if (file.size > DWG_MAX_BYTES) {
+      return c.json({ success: false, error: "Plik za duży (max 30 MB)" }, 413);
+    }
+    const buf = Buffer.from(await file.arrayBuffer());
+    // sygnatura DWG: "AC10xx"
+    if (!buf.subarray(0, 2).equals(Buffer.from("AC"))) {
+      return c.json({ success: false, error: "To nie wygląda na plik DWG" }, 400);
+    }
+    const job = createDwgJob(id, file.name, buf);
+    return c.json({ success: true, data: { jobId: job.id } }, 201);
+  } catch (error) {
+    return fail(c, error);
   }
-  const len = parseInt(c.req.header("content-length") || "0");
-  if (len > DWG_MAX_BYTES + 64 * 1024) {
-    return c.json({ success: false, error: "Plik za duży (max 30 MB)" }, 413);
-  }
-  const body = await c.req.parseBody();
-  const file = body.file;
-  if (!(file instanceof File) || !/\.dwg$/i.test(file.name)) {
-    return c.json({ success: false, error: "Prześlij plik .dwg (pole 'file')" }, 400);
-  }
-  if (file.size > DWG_MAX_BYTES) {
-    return c.json({ success: false, error: "Plik za duży (max 30 MB)" }, 413);
-  }
-  const buf = Buffer.from(await file.arrayBuffer());
-  // sygnatura DWG: "AC10xx"
-  if (!buf.subarray(0, 2).equals(Buffer.from("AC"))) {
-    return c.json({ success: false, error: "To nie wygląda na plik DWG" }, 400);
-  }
-  const job = createDwgJob(id, file.name, buf);
-  return c.json({ success: true, data: { jobId: job.id } }, 201);
 });
 
+/**
+ * Zadanie DWG należy do projektu (`job.projectId`) — dostęp liczy się z projektu.
+ * Cudze / nieznane / wygasłe zadanie = 404 „Zadanie nie istnieje”.
+ */
+function dwgJobFor(c: Context) {
+  const job = getDwgJob(c.req.param("jobId") ?? "");
+  if (!job) throw new ApiError(404, "Zadanie nie istnieje");
+  projectOfChild(c, job.projectId, "Zadanie nie istnieje");
+  return job;
+}
+
 app.get("/dwg-import/:jobId", (c) => {
-  const job = getDwgJob(c.req.param("jobId"));
-  if (!job) return c.json({ success: false, error: "Zadanie nie istnieje" }, 404);
-  return c.json({
-    success: true,
-    data: {
-      stage: job.stage,
-      stageLabel: job.stageLabel,
-      progress: job.progress,
-      error: job.error ?? null,
-      result: job.result
-        ? { meta: job.result.meta, pngBytes: job.result.pngBytes }
-        : null,
-    },
-  });
+  try {
+    const job = dwgJobFor(c);
+    return c.json({
+      success: true,
+      data: {
+        stage: job.stage,
+        stageLabel: job.stageLabel,
+        progress: job.progress,
+        error: job.error ?? null,
+        result: job.result
+          ? { meta: job.result.meta, pngBytes: job.result.pngBytes }
+          : null,
+      },
+    });
+  } catch (error) {
+    return fail(c, error);
+  }
 });
 
 app.get("/dwg-import/:jobId/image", async (c) => {
-  const job = getDwgJob(c.req.param("jobId"));
-  if (!job || !job.result) {
-    return c.json({ success: false, error: "Obraz nie jest gotowy" }, 404);
-  }
   try {
-    const png = await readFile(job.result.pngPath);
-    c.header("Content-Type", "image/png");
-    c.header("Cache-Control", "no-store");
-    return c.body(new Uint8Array(png)); // PNG ~1-4 MB — bufor zamiast streamu (prostota)
-  } catch {
-    return c.json({ success: false, error: "Obraz wygasł" }, 410);
+    const job = dwgJobFor(c);
+    if (!job.result) {
+      return c.json({ success: false, error: "Obraz nie jest gotowy" }, 404);
+    }
+    try {
+      const png = await readFile(job.result.pngPath);
+      c.header("Content-Type", "image/png");
+      c.header("Cache-Control", "no-store");
+      return c.body(new Uint8Array(png)); // PNG ~1-4 MB — bufor zamiast streamu (prostota)
+    } catch {
+      return c.json({ success: false, error: "Obraz wygasł" }, 410);
+    }
+  } catch (error) {
+    return fail(c, error);
   }
 });
 
 app.delete("/dwg-import/:jobId", (c) => {
-  cancelDwgJob(c.req.param("jobId"));
-  return c.json({ success: true, data: null });
+  try {
+    const job = dwgJobFor(c);
+    cancelDwgJob(job.id);
+    return c.json({ success: true, data: null });
+  } catch (error) {
+    return fail(c, error);
+  }
 });
 
-app.delete("/overlays/:overlayId", async (c) => {
-  const overlayId = parseInt(c.req.param("overlayId"));
-  const [overlay] = await db
-    .delete(schema.monitoringOverlays)
-    .where(eq(schema.monitoringOverlays.id, overlayId))
-    .returning({ id: schema.monitoringOverlays.id });
-  if (!overlay) {
-    return c.json({ success: false, error: "Plan nie istnieje" }, 404);
+app.delete("/overlays/:overlayId{[0-9]+}", async (c) => {
+  try {
+    const overlayId = overlayProject(c);
+    assertOwnProjectForDelete(c, childProjectId("overlays", overlayId));
+    const [overlay] = await db
+      .delete(schema.monitoringOverlays)
+      .where(eq(schema.monitoringOverlays.id, overlayId))
+      .returning({ id: schema.monitoringOverlays.id });
+    if (!overlay) {
+      return c.json({ success: false, error: "Plan nie istnieje" }, 404);
+    }
+    return c.json({ success: true, data: null });
+  } catch (error) {
+    return fail(c, error);
   }
-  return c.json({ success: true, data: null });
 });
 
 // --- Nazwane wersje (snapshoty) stanu projektu ---
@@ -560,129 +1089,170 @@ app.delete("/overlays/:overlayId", async (c) => {
 const MAX_SNAPSHOTS_PER_PROJECT = 30;
 
 // Lekka lista — bez pola data (pełny stan bywa duży)
-app.get("/:id/snapshots", async (c) => {
-  const id = parseInt(c.req.param("id"));
-  const snapshots = await db
-    .select({
-      id: schema.monitoringSnapshots.id,
-      name: schema.monitoringSnapshots.name,
-      createdAt: schema.monitoringSnapshots.createdAt,
-    })
-    .from(schema.monitoringSnapshots)
-    .where(eq(schema.monitoringSnapshots.projectId, id))
-    .orderBy(
-      desc(schema.monitoringSnapshots.createdAt),
-      desc(schema.monitoringSnapshots.id)
-    );
-  return c.json({ success: true, data: snapshots });
+app.get("/:id{[0-9]+}/snapshots", async (c) => {
+  try {
+    const { id } = projectFrom(c);
+    const snapshots = await db
+      .select({
+        id: schema.monitoringSnapshots.id,
+        name: schema.monitoringSnapshots.name,
+        createdAt: schema.monitoringSnapshots.createdAt,
+      })
+      .from(schema.monitoringSnapshots)
+      .where(eq(schema.monitoringSnapshots.projectId, id))
+      .orderBy(
+        desc(schema.monitoringSnapshots.createdAt),
+        desc(schema.monitoringSnapshots.id)
+      );
+    return c.json({ success: true, data: snapshots });
+  } catch (error) {
+    return fail(c, error);
+  }
 });
+
+function snapshotProject(c: Context): number {
+  const snapshotId = strictId(c.req.param("snapshotId"), "Wersja nie istnieje");
+  const row = db
+    .select({ projectId: schema.monitoringSnapshots.projectId })
+    .from(schema.monitoringSnapshots)
+    .where(eq(schema.monitoringSnapshots.id, snapshotId))
+    .get();
+  projectOfChild(c, row?.projectId, "Wersja nie istnieje");
+  return snapshotId;
+}
 
 // Pełny rekord z data — do przywrócenia stanu w designerze
-app.get("/snapshots/:snapshotId", async (c) => {
-  const snapshotId = parseInt(c.req.param("snapshotId"));
-  const [snapshot] = await db
-    .select()
-    .from(schema.monitoringSnapshots)
-    .where(eq(schema.monitoringSnapshots.id, snapshotId));
-  if (!snapshot) {
-    return c.json({ success: false, error: "Wersja nie istnieje" }, 404);
+app.get("/snapshots/:snapshotId{[0-9]+}", async (c) => {
+  try {
+    const snapshotId = snapshotProject(c);
+    const [snapshot] = await db
+      .select()
+      .from(schema.monitoringSnapshots)
+      .where(eq(schema.monitoringSnapshots.id, snapshotId));
+    if (!snapshot) {
+      return c.json({ success: false, error: "Wersja nie istnieje" }, 404);
+    }
+    return c.json({ success: true, data: snapshot });
+  } catch (error) {
+    return fail(c, error);
   }
-  return c.json({ success: true, data: snapshot });
 });
 
-app.post("/:id/snapshots", async (c) => {
-  const id = parseInt(c.req.param("id"));
-  const [project] = await db
-    .select({ id: schema.monitoringProjects.id })
-    .from(schema.monitoringProjects)
-    .where(eq(schema.monitoringProjects.id, id));
-  if (!project) {
-    return c.json({ success: false, error: "Projekt nie istnieje" }, 404);
+app.post("/:id{[0-9]+}/snapshots", async (c) => {
+  try {
+    const { id } = projectFrom(c);
+    const body = await jsonBody(c);
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name) {
+      return c.json({ success: false, error: "Nazwa wersji jest wymagana" }, 400);
+    }
+    if (name.length > TEXT_LIMITS.short) {
+      return c.json({ success: false, error: `Nazwa wersji: maksymalnie ${TEXT_LIMITS.short} znaków` }, 400);
+    }
+    // data: JSON stanu projektu — jako string albo obiekt (jak PUT /:id/data); K4-1 (R5): normalizowany jak stan.
+    let data: string | null = "";
+    if (typeof body.data === "string" && body.data) {
+      data = sanitizeProjectStateJson(body.data);
+    } else if (typeof body.data === "object" && body.data !== null && !Array.isArray(body.data)) {
+      data = JSON.stringify(sanitizeProjectState(body.data));
+    }
+    if (data === null) {
+      return c.json({ success: false, error: "Nieprawidłowy stan projektu (data)" }, 400);
+    }
+    if (!data) {
+      return c.json({ success: false, error: "Brak stanu projektu (data)" }, 400);
+    }
+    assertProjectVolume(id, data.length + name.length);
+    const [{ count }] = await db
+      .select({ count: sql<number>`count(*)` })
+      .from(schema.monitoringSnapshots)
+      .where(eq(schema.monitoringSnapshots.projectId, id));
+    if (count >= MAX_SNAPSHOTS_PER_PROJECT) {
+      return c.json(
+        {
+          success: false,
+          error: `Osiągnięto limit ${MAX_SNAPSHOTS_PER_PROJECT} wersji dla projektu — usuń starsze wersje, aby zapisać nową`,
+        },
+        400
+      );
+    }
+    const [snapshot] = await db
+      .insert(schema.monitoringSnapshots)
+      .values({ projectId: id, name, data })
+      .returning({
+        id: schema.monitoringSnapshots.id,
+        name: schema.monitoringSnapshots.name,
+        createdAt: schema.monitoringSnapshots.createdAt,
+      });
+    return c.json({ success: true, data: snapshot }, 201);
+  } catch (error) {
+    return fail(c, error);
   }
-  const body = await c.req.json();
-  const name = typeof body.name === "string" ? body.name.trim() : "";
-  if (!name) {
-    return c.json({ success: false, error: "Nazwa wersji jest wymagana" }, 400);
-  }
-  // data: JSON stanu projektu — jako string albo obiekt (jak PUT /:id/data)
-  let data = "";
-  if (typeof body.data === "string" && body.data) {
-    data = body.data;
-  } else if (typeof body.data === "object" && body.data !== null) {
-    data = JSON.stringify(body.data);
-  }
-  if (!data) {
-    return c.json({ success: false, error: "Brak stanu projektu (data)" }, 400);
-  }
-  const [{ count }] = await db
-    .select({ count: sql<number>`count(*)` })
-    .from(schema.monitoringSnapshots)
-    .where(eq(schema.monitoringSnapshots.projectId, id));
-  if (count >= MAX_SNAPSHOTS_PER_PROJECT) {
-    return c.json(
-      {
-        success: false,
-        error: `Osiągnięto limit ${MAX_SNAPSHOTS_PER_PROJECT} wersji dla projektu — usuń starsze wersje, aby zapisać nową`,
-      },
-      400
-    );
-  }
-  const [snapshot] = await db
-    .insert(schema.monitoringSnapshots)
-    .values({ projectId: id, name, data })
-    .returning({
-      id: schema.monitoringSnapshots.id,
-      name: schema.monitoringSnapshots.name,
-      createdAt: schema.monitoringSnapshots.createdAt,
-    });
-  return c.json({ success: true, data: snapshot }, 201);
 });
 
 // Zmiana nazwy wersji
-app.put("/snapshots/:snapshotId", async (c) => {
-  const snapshotId = parseInt(c.req.param("snapshotId"));
-  const body = await c.req.json();
-  const name = typeof body.name === "string" ? body.name.trim() : "";
-  if (!name) {
-    return c.json({ success: false, error: "Nazwa wersji jest wymagana" }, 400);
+app.put("/snapshots/:snapshotId{[0-9]+}", async (c) => {
+  try {
+    const snapshotId = snapshotProject(c);
+    const body = await jsonBody(c);
+    const name = typeof body.name === "string" ? body.name.trim() : "";
+    if (!name) {
+      return c.json({ success: false, error: "Nazwa wersji jest wymagana" }, 400);
+    }
+    if (name.length > TEXT_LIMITS.short) {
+      return c.json({ success: false, error: `Nazwa wersji: maksymalnie ${TEXT_LIMITS.short} znaków` }, 400);
+    }
+    const [snapshot] = await db
+      .update(schema.monitoringSnapshots)
+      .set({ name })
+      .where(eq(schema.monitoringSnapshots.id, snapshotId))
+      .returning({
+        id: schema.monitoringSnapshots.id,
+        name: schema.monitoringSnapshots.name,
+        createdAt: schema.monitoringSnapshots.createdAt,
+      });
+    if (!snapshot) {
+      return c.json({ success: false, error: "Wersja nie istnieje" }, 404);
+    }
+    return c.json({ success: true, data: snapshot });
+  } catch (error) {
+    return fail(c, error);
   }
-  const [snapshot] = await db
-    .update(schema.monitoringSnapshots)
-    .set({ name })
-    .where(eq(schema.monitoringSnapshots.id, snapshotId))
-    .returning({
-      id: schema.monitoringSnapshots.id,
-      name: schema.monitoringSnapshots.name,
-      createdAt: schema.monitoringSnapshots.createdAt,
-    });
-  if (!snapshot) {
-    return c.json({ success: false, error: "Wersja nie istnieje" }, 404);
-  }
-  return c.json({ success: true, data: snapshot });
 });
 
-app.delete("/snapshots/:snapshotId", async (c) => {
-  const snapshotId = parseInt(c.req.param("snapshotId"));
-  const [snapshot] = await db
-    .delete(schema.monitoringSnapshots)
-    .where(eq(schema.monitoringSnapshots.id, snapshotId))
-    .returning({ id: schema.monitoringSnapshots.id });
-  if (!snapshot) {
-    return c.json({ success: false, error: "Wersja nie istnieje" }, 404);
+app.delete("/snapshots/:snapshotId{[0-9]+}", async (c) => {
+  try {
+    const snapshotId = snapshotProject(c);
+    assertOwnProjectForDelete(c, childProjectId("snapshots", snapshotId));
+    const [snapshot] = await db
+      .delete(schema.monitoringSnapshots)
+      .where(eq(schema.monitoringSnapshots.id, snapshotId))
+      .returning({ id: schema.monitoringSnapshots.id });
+    if (!snapshot) {
+      return c.json({ success: false, error: "Wersja nie istnieje" }, 404);
+    }
+    return c.json({ success: true, data: null });
+  } catch (error) {
+    return fail(c, error);
   }
-  return c.json({ success: true, data: null });
 });
 
-app.delete("/:id", async (c) => {
-  const id = parseInt(c.req.param("id"));
-  const [project] = await db
-    .delete(schema.monitoringProjects)
-    .where(eq(schema.monitoringProjects.id, id))
-    .returning({ id: schema.monitoringProjects.id });
-  if (!project) {
-    return c.json({ success: false, error: "Projekt nie istnieje" }, 404);
+app.delete("/:id{[0-9]+}", async (c) => {
+  try {
+    const { id, full } = projectFrom(c);
+    // W3-1/D3-7 (R4) + D4-4 (R5): w trybie szansy usuwa tylko autor projektu.
+    assertOwnProjectForDelete(c, id, full);
+    const [project] = await db
+      .delete(schema.monitoringProjects)
+      .where(eq(schema.monitoringProjects.id, id))
+      .returning({ id: schema.monitoringProjects.id });
+    if (!project) {
+      return c.json({ success: false, error: "Projekt nie istnieje" }, 404);
+    }
+    return c.json({ success: true, data: null });
+  } catch (error) {
+    return fail(c, error);
   }
-  return c.json({ success: true, data: null });
 });
 
 export default app;

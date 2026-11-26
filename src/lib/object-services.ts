@@ -8,14 +8,16 @@ import type {
   ObjectServiceKind,
   ObjectType,
 } from "../types/index.js";
+import {
+  SERVICE_KEYS,
+  SERVICE_LABELS,
+  SERVICE_REGISTRY,
+  type ServiceFlagField,
+  type ServiceFlags,
+} from "./service-registry.js";
 
-/** Usługi obiektu w kształcie, w jakim przychodzą z formularzy. */
-export interface ObjectServiceFlags {
-  hasCameras?: boolean | null;
-  hasSswin?: boolean | null;
-  hasVideoreception?: boolean | null;
-  hasOfi?: boolean | null;
-}
+/** Usługi obiektu w kształcie, w jakim przychodzą z formularzy (pola z rejestru usług). */
+export type ObjectServiceFlags = ServiceFlags;
 
 /**
  * Dawny „typ ochrony” wyliczony z usług.
@@ -27,7 +29,9 @@ export interface ObjectServiceFlags {
  * wyglądały tak samo jak przemigrowane. Znika razem z kolumną.
  */
 export function legacyObjectType(s: ObjectServiceFlags): ObjectType {
-  const cameras = !!s.hasCameras || !!s.hasVideoreception;
+  // Wideoweryfikacja to też obraz z kamer → „monitoring”; KD i GI nie mają
+  // odpowiednika w starym typie i go nie zmieniają.
+  const cameras = !!s.hasCameras || !!s.hasVideoreception || !!s.hasVideoverification;
   const sswin = !!s.hasSswin;
   if (cameras && sswin) return "mixed";
   if (cameras) return "monitoring";
@@ -43,19 +47,13 @@ export function legacyObjectType(s: ObjectServiceFlags): ObjectType {
 // ---------------------------------------------------------------------------
 
 /**
- * Kolejność = kolejność w UI (formularz, karta obiektu, mail). Jeden słownik dla
- * walidacji, etykiet i pętli po usługach — rozjazd oznaczałby trzy miejsca do
- * poprawienia przy dodaniu piątej usługi.
+ * Kolejność = kolejność w UI (formularz, karta obiektu, mail). Od Fazy 2 to
+ * klucze rejestru usług (src/lib/service-registry.ts) — jedno źródło prawdy.
  */
-export const OBJECT_SERVICE_KINDS = ["kamery", "sswin", "wideorecepcja", "ofi"] as const;
+export const OBJECT_SERVICE_KINDS = SERVICE_KEYS;
 
-/** Polskie nazwy do komunikatów walidacji i do maila zlecenia. */
-export const OBJECT_SERVICE_LABELS: Record<ObjectServiceKind, string> = {
-  kamery: "Kamery",
-  sswin: "SSWiN",
-  wideorecepcja: "Wideorecepcja",
-  ofi: "Ochrona fizyczna",
-};
+/** Polskie nazwy do komunikatów walidacji i do maila zlecenia (z rejestru). */
+export const OBJECT_SERVICE_LABELS: Record<ObjectServiceKind, string> = SERVICE_LABELS;
 
 /** Wiersz okresu w kształcie, w jakim wraca z bazy (albo w jakim go liczymy). */
 export interface ServicePeriodLike {
@@ -67,12 +65,11 @@ export interface ServicePeriodLike {
 }
 
 /** Flagi obiektu wyliczone z okresów — dokładnie te kolumny, co cache w `objects`. */
-export interface ComputedObjectFlags {
-  hasCameras: boolean;
-  hasSswin: boolean;
-  hasVideoreception: boolean;
-  hasOfi: boolean;
-  cameraCount: number | null;
+export type ComputedObjectFlags = Record<ServiceFlagField, boolean> & { cameraCount: number | null };
+
+/** Same flagi z wyniku (bez `cameraCount`) — do `set()` i porównań. */
+function flagFields(f: ComputedObjectFlags): Record<ServiceFlagField, boolean> {
+  return Object.fromEntries(SERVICE_REGISTRY.map((d) => [d.flag, f[d.flag]])) as Record<ServiceFlagField, boolean>;
 }
 
 /** „Dziś" w strefie aplikacji (Europe/Warsaw) — porównywalne ze `start_date`/`end_date`. */
@@ -167,13 +164,9 @@ function computeFlags(active: readonly ServicePeriodLike[]): ComputedObjectFlags
       ? null
       : cameras.reduce((sum, r) => sum + (r.cameraCount ?? 0), 0);
   }
-  return {
-    hasCameras: cameras.length > 0,
-    hasSswin: active.some((r) => r.service === "sswin"),
-    hasVideoreception: active.some((r) => r.service === "wideorecepcja"),
-    hasOfi: active.some((r) => r.service === "ofi"),
-    cameraCount,
-  };
+  const out = { cameraCount } as ComputedObjectFlags;
+  for (const d of SERVICE_REGISTRY) out[d.flag] = active.some((r) => r.service === d.key);
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -299,10 +292,7 @@ export function syncObjectServiceFlags(
   const flags = flagsFromServices(rows, today);
   tx.update(schema.objects)
     .set({
-      hasCameras: flags.hasCameras,
-      hasSswin: flags.hasSswin,
-      hasVideoreception: flags.hasVideoreception,
-      hasOfi: flags.hasOfi,
+      ...flagFields(flags),
       cameraCount: flags.cameraCount,
       type: legacyObjectType(flags),
     })
@@ -349,7 +339,10 @@ export function syncAllObjectServiceFlags(today = todayIso()): number {
       hasCameras: schema.objects.hasCameras,
       hasSswin: schema.objects.hasSswin,
       hasVideoreception: schema.objects.hasVideoreception,
+      hasVideoverification: schema.objects.hasVideoverification,
+      hasKd: schema.objects.hasKd,
       hasOfi: schema.objects.hasOfi,
+      hasGi: schema.objects.hasGi,
       cameraCount: schema.objects.cameraCount,
       type: schema.objects.type,
     })
@@ -365,10 +358,7 @@ export function syncAllObjectServiceFlags(today = todayIso()): number {
       // Zapisujemy tylko realne różnice — bulk po całej kartotece nie ma
       // powodu dotykać `updated_at` obiektów, na których nic się nie zmieniło.
       if (
-        o.hasCameras === flags.hasCameras &&
-        o.hasSswin === flags.hasSswin &&
-        o.hasVideoreception === flags.hasVideoreception &&
-        o.hasOfi === flags.hasOfi &&
+        SERVICE_REGISTRY.every((d) => o[d.flag] === flags[d.flag]) &&
         o.cameraCount === flags.cameraCount &&
         o.type === type
       ) {
@@ -376,10 +366,7 @@ export function syncAllObjectServiceFlags(today = todayIso()): number {
       }
       tx.update(schema.objects)
         .set({
-          hasCameras: flags.hasCameras,
-          hasSswin: flags.hasSswin,
-          hasVideoreception: flags.hasVideoreception,
-          hasOfi: flags.hasOfi,
+          ...flagFields(flags),
           cameraCount: flags.cameraCount,
           type,
         })
@@ -492,13 +479,7 @@ export function applyServiceRows(
 export function upsertServiceRowsFromFlags(
   tx: ObjectServicesTx,
   objectId: number,
-  flags: {
-    hasCameras?: boolean | null;
-    hasSswin?: boolean | null;
-    hasVideoreception?: boolean | null;
-    hasOfi?: boolean | null;
-    cameraCount?: number | null;
-  },
+  flags: ObjectServiceFlags & { cameraCount?: number | null },
   startDate: string,
   opts: {
     endDate?: string | null;
@@ -511,11 +492,7 @@ export function upsertServiceRowsFromFlags(
     startEstimated?: boolean;
   } = {}
 ): number {
-  const wanted: ObjectServiceKind[] = [];
-  if (flags.hasCameras) wanted.push("kamery");
-  if (flags.hasSswin) wanted.push("sswin");
-  if (flags.hasVideoreception) wanted.push("wideorecepcja");
-  if (flags.hasOfi) wanted.push("ofi");
+  const wanted: ObjectServiceKind[] = SERVICE_REGISTRY.filter((d) => !!flags[d.flag]).map((d) => d.key);
   if (wanted.length === 0) return 0;
 
   const existing = new Set(

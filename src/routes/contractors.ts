@@ -102,9 +102,9 @@ const SORT_COLUMNS = {
   salesperson: sql`lower(coalesce(${schema.salespeople.lastName}, 'zzzz'))`,
   objects: sql`count(${schema.objects.id})`,
   // Przychód miesięczny portfela = abonament + dzierżawa sprzętu ze wszystkich obiektów.
-  value: sql`coalesce(sum(coalesce(objects.monthly_zdw, 0) + coalesce(objects.monthly_ofi, 0) + coalesce(objects.monthly_rental, 0)), 0)`,
+  value: sql`coalesce(sum(coalesce(objects.monthly_zdw, 0) + coalesce(objects.monthly_ofi, 0) + coalesce(objects.monthly_gi, 0) + coalesce(objects.monthly_rental, 0)), 0)`,
   cost: sql`coalesce(sum(objects.monthly_cost), 0)`,
-  profit: sql`coalesce(sum(coalesce(objects.monthly_zdw, 0) + coalesce(objects.monthly_ofi, 0) + coalesce(objects.monthly_rental, 0)), 0) - coalesce(sum(objects.monthly_cost), 0)`,
+  profit: sql`coalesce(sum(coalesce(objects.monthly_zdw, 0) + coalesce(objects.monthly_ofi, 0) + coalesce(objects.monthly_gi, 0) + coalesce(objects.monthly_rental, 0)), 0) - coalesce(sum(objects.monthly_cost), 0)`,
   created: sql`${schema.contractors.createdAt}`,
 } as const;
 
@@ -181,11 +181,11 @@ app.get("/", async (c) => {
   // w WHERE, więc jeden `whereClause` obsługuje listę, licznik `total`, sumy i liczniki
   // zakładek naraz. Przez HAVING trzeba by powtórzyć grupowanie w każdej z tych czterech
   // kwerend i pilnować, żeby się nie rozjechały — a rozjazd widać od razu w paginacji.
-  const portfolioValueSql = sql`(select coalesce(sum(coalesce(o_value.monthly_zdw, 0) + coalesce(o_value.monthly_ofi, 0) + coalesce(o_value.monthly_rental, 0)), 0) from objects o_value where o_value.contractor_id = contractors.id)`;
+  const portfolioValueSql = sql`(select coalesce(sum(coalesce(o_value.monthly_zdw, 0) + coalesce(o_value.monthly_ofi, 0) + coalesce(o_value.monthly_gi, 0) + coalesce(o_value.monthly_rental, 0)), 0) from objects o_value where o_value.contractor_id = contractors.id)`;
   // Kontrahent bez ANI JEDNEJ wpisanej kwoty nie wpada w widełki — brak wartości to nie
   // jest zero, więc „do 500 zł" nie może łapać portfela, któremu nikt nic nie wycenił
   // (ta sama zasada, co na liście obiektów).
-  const hasAnyRevenueSql = sql`exists (select 1 from objects o_value where o_value.contractor_id = contractors.id and (o_value.monthly_zdw is not null or o_value.monthly_ofi is not null or o_value.monthly_rental is not null))`;
+  const hasAnyRevenueSql = sql`exists (select 1 from objects o_value where o_value.contractor_id = contractors.id and (o_value.monthly_zdw is not null or o_value.monthly_ofi is not null or o_value.monthly_gi is not null or o_value.monthly_rental is not null))`;
   const minValueClause =
     minValue !== undefined
       ? sql`${hasAnyRevenueSql} and ${portfolioValueSql} >= ${minValue}`
@@ -233,9 +233,9 @@ app.get("/", async (c) => {
   // Agregat daje im 0 (coalesce), więc „puste" rozpoznajemy osobno: po tym, czy jest choć
   // jeden obiekt z uzupełnioną kwotą. Kontrahent bez obiektów też jest „pusty".
   const NULLS_LAST: Partial<Record<ContractorSortKey, SQL>> = {
-    value: sql`case when sum(case when objects.monthly_zdw is not null or objects.monthly_ofi is not null or objects.monthly_rental is not null then 1 else 0 end) = 0 then 1 else 0 end`,
+    value: sql`case when sum(case when objects.monthly_zdw is not null or objects.monthly_ofi is not null or objects.monthly_gi is not null or objects.monthly_rental is not null then 1 else 0 end) = 0 then 1 else 0 end`,
     cost: sql`case when sum(case when objects.monthly_cost is not null then 1 else 0 end) = 0 then 1 else 0 end`,
-    profit: sql`case when sum(case when objects.monthly_zdw is not null or objects.monthly_ofi is not null or objects.monthly_rental is not null or objects.monthly_cost is not null then 1 else 0 end) = 0 then 1 else 0 end`,
+    profit: sql`case when sum(case when objects.monthly_zdw is not null or objects.monthly_ofi is not null or objects.monthly_gi is not null or objects.monthly_rental is not null or objects.monthly_cost is not null then 1 else 0 end) = 0 then 1 else 0 end`,
   };
   const column = SORT_COLUMNS[sort];
   const direction = dir === "desc" ? desc : asc;
@@ -256,7 +256,7 @@ app.get("/", async (c) => {
       },
       objectsCount: sql<number>`count(${schema.objects.id})`,
       activeObjectsCount: sql<number>`sum(case when ${schema.objects.status} = 'active' then 1 else 0 end)`,
-      objectsMonthlyValue: sql<number>`coalesce(sum(coalesce(objects.monthly_zdw, 0) + coalesce(objects.monthly_ofi, 0) + coalesce(objects.monthly_rental, 0)), 0)`,
+      objectsMonthlyValue: sql<number>`coalesce(sum(coalesce(objects.monthly_zdw, 0) + coalesce(objects.monthly_ofi, 0) + coalesce(objects.monthly_gi, 0) + coalesce(objects.monthly_rental, 0)), 0)`,
       objectsMonthlyCost: sql<number>`coalesce(sum(${schema.objects.monthlyCost}), 0)`,
       objectsSetupCost: sql<number>`coalesce(sum(${schema.objects.setupCost}), 0)`,
     })
@@ -280,7 +280,7 @@ app.get("/", async (c) => {
   const totalsResult = await db
     .select({
       objects: sql<number>`count(${schema.objects.id})`,
-      value: sql<number>`coalesce(sum(coalesce(objects.monthly_zdw, 0) + coalesce(objects.monthly_ofi, 0) + coalesce(objects.monthly_rental, 0)), 0)`,
+      value: sql<number>`coalesce(sum(coalesce(objects.monthly_zdw, 0) + coalesce(objects.monthly_ofi, 0) + coalesce(objects.monthly_gi, 0) + coalesce(objects.monthly_rental, 0)), 0)`,
       monthlyCost: sql<number>`coalesce(sum(${schema.objects.monthlyCost}), 0)`,
       setupCost: sql<number>`coalesce(sum(${schema.objects.setupCost}), 0)`,
     })
@@ -408,7 +408,7 @@ app.get("/:id", async (c) => {
 });
 
 // Get contractor with their objects (with latest history action)
-app.get("/:id/objects", async (c) => {
+app.get("/:id{[0-9]+}/objects", async (c) => {
   const id = parseInt(c.req.param("id"));
 
   const objects = await db
@@ -430,7 +430,7 @@ app.get("/:id/objects", async (c) => {
         ...obj,
         // Wyliczane z rozbicia — @deprecated `monthly_value` nie jest już
         // źródłem prawdy (patrz src/lib/abonament-split.ts).
-        monthlyValue: monthlyValueOf(obj.monthlyZdw, obj.monthlyOfi),
+        monthlyValue: monthlyValueOf(obj.monthlyZdw, obj.monthlyOfi, obj.monthlyGi),
         latestAction: history[0] || null,
       };
     })

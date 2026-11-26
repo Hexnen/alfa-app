@@ -1,6 +1,7 @@
 // Klucze usług obiektu mają jedno źródło prawdy — słownik etykiet w utils.
 // (utils nic z api nie importuje, więc zależność jest jednokierunkowa.)
 import type { ObjectServiceKey } from "./utils";
+import type { InstallationType, LeadKind, ServiceKey } from "./serviceRegistry";
 // Prefill formularza zlecenia z szansy zwraca DOKŁADNIE stan tego formularza —
 // import wyłącznie typu (kasowany przy budowie), więc cyklu w runtime nie ma.
 import type { OrderIntakeFormState } from "./orderIntakeSteps";
@@ -67,10 +68,58 @@ async function request<T>(
     // uprawnień (403) od zwykłego błędu walidacji — bez parsowania komunikatu.
     throw Object.assign(new Error(data.error || `Request failed (${response.status})`), {
       status: response.status,
+      // Klucze pól z błędu walidacji (np. `POST /leads/:id/win` → `missing`) —
+      // formularz podświetla konkretne pola zamiast sklejonego zdania.
+      missing: Array.isArray(data.missing) ? (data.missing as string[]) : undefined,
+      // Faza 2 (R2): bramki etapu i wygranej — `code` (STAGE_GATE, WIN_MISSING,
+      // NO_CHANGES, WON_ONLY_BY_WIN, LOST_NEEDS_REASON, REOPEN_BLOCKED…),
+      // etap docelowy i pełne pozycje braków (etykieta, gdzie uzupełnić, pole).
+      code: typeof data.code === "string" ? (data.code as string) : undefined,
+      targetStage: typeof data.targetStage === "string" ? (data.targetStage as string) : undefined,
+      missingItems: Array.isArray(data.missingItems) ? (data.missingItems as unknown[]) : undefined,
+      // Całe ciało błędu — dla odpowiedzi z dodatkowymi danymi (np. 409 SNAPSHOT_STALE
+      // z `current`/`changes`/`stateToken`, 400 PROJECT_NOT_READY z `missingItems`).
+      body: data as Record<string, unknown>,
     });
   }
 
   return data;
+}
+
+/** Całe ciało odpowiedzi błędu (np. 409 `SNAPSHOT_STALE` niesie `current`, `changes`, `stateToken`). */
+export function apiErrorBody(err: unknown): Record<string, unknown> | null {
+  const b = (err as { body?: unknown } | null)?.body;
+  return b && typeof b === "object" ? (b as Record<string, unknown>) : null;
+}
+
+/** Kod błędu z ciała odpowiedzi (`code`, np. `STAGE_GATE`), jeśli backend go podał. */
+export function apiErrorCode(err: unknown): string | null {
+  const c = (err as { code?: unknown } | null)?.code;
+  return typeof c === "string" ? c : null;
+}
+
+/** Pozycje braków (`missingItems`) z błędu bramki etapu albo wygranej. */
+export function apiErrorMissingItems(err: unknown): ReadinessItem[] {
+  const m = (err as { missingItems?: unknown } | null)?.missingItems;
+  return Array.isArray(m) ? (m as ReadinessItem[]) : [];
+}
+
+/** Etap docelowy z błędu `STAGE_GATE`. */
+export function apiErrorTargetStage(err: unknown): LeadStage | null {
+  const s = (err as { targetStage?: unknown } | null)?.targetStage;
+  return typeof s === "string" ? (s as LeadStage) : null;
+}
+
+/** Klucze brakujących pól z błędu API (`missing` w ciele 400), jeśli backend je podał. */
+export function apiErrorMissing(err: unknown): string[] {
+  const m = (err as { missing?: unknown } | null)?.missing;
+  return Array.isArray(m) ? (m as string[]) : [];
+}
+
+/** Status HTTP z błędu `request` (404 = brak trasy/wiersza, 409 = konflikt). */
+export function apiErrorStatus(err: unknown): number | null {
+  const st = (err as { status?: unknown } | null)?.status;
+  return typeof st === "number" ? st : null;
 }
 
 /**
@@ -227,7 +276,7 @@ export type ObjectSortKey =
  * Te same klucze co `objectServiceLabels` w ./utils (`ObjectServiceKey`), bo jeden
  * słownik obsługuje etykiety, filtr listy i wykresy analityki.
  */
-export type ObjectServiceKind = "kamery" | "sswin" | "wideorecepcja" | "ofi";
+export type ObjectServiceKind = ServiceKey;
 
 /**
  * Jeden okres świadczenia usługi. Ta sama usługa może wystąpić wiele razy (kamery
@@ -297,6 +346,8 @@ export interface ObjectsResponse extends PaginatedResponse<ObjectWithContractor>
   /** Rozbicie tej sumy na linie — starszy backend ich nie odsyła (stąd `?`). */
   totalMonthlyZdw?: number;
   totalMonthlyOfi?: number;
+  /** Faza 2 — abonament GI (backend jeszcze nie odsyła; suma i tak jest w `totalMonthlyValue`). */
+  totalMonthlyGi?: number;
   totalMonthlyRental?: number;
   /** Ile z nich ma niezerowy abonament. */
   withMonthlyValue: number;
@@ -793,7 +844,13 @@ export interface ObjectRecord extends ObjectCmaFields {
   cameraCount: number | null;
   hasSswin: boolean;
   hasVideoreception: boolean;
+  /** Faza 2 — wideoweryfikacja, kontrola dostępu, grupa interwencyjna (cache okresów). */
+  hasVideoverification?: boolean;
+  hasKd?: boolean;
   hasOfi: boolean;
+  hasGi?: boolean;
+  /** Rodzaj obiektu (słownik `OBJECT_KINDS`, wartość wolnotekstowa). */
+  objectKind?: string | null;
   installationType: "new" | "takeover";
   status: "pending" | "in_progress" | "active" | "inactive";
   department: "sales" | "technical" | "accounting";
@@ -807,6 +864,8 @@ export interface ObjectRecord extends ObjectCmaFields {
   monthlyZdw: number | null;
   /** Abonament za ochronę fizyczną. */
   monthlyOfi: number | null;
+  /** Abonament grupy interwencyjnej — osobna linia (wliczona w `monthlyValue`). */
+  monthlyGi?: number | null;
   /**
    * Dzierżawa sprzętu (zł netto/mies.) — trzecia część miesięcznego przychodu
    * obok obu abonamentów. Przychód obiektu to SUMA wszystkich trzech pozycji.
@@ -889,6 +948,11 @@ export interface ObjectInput extends Omit<ObjectCmaFields, "cmaSyncedAt"> {
   hasVideoreception?: boolean;
   /** @deprecated Jak `hasCameras` — wyliczane z `services`, gdy te są w body. */
   hasOfi?: boolean;
+  hasVideoverification?: boolean;
+  hasKd?: boolean;
+  hasGi?: boolean;
+  /** Rodzaj obiektu; null czyści. */
+  objectKind?: string | null;
   /**
    * Przewidywane zakończenie obsługi całego obiektu (YYYY-MM-DD);
    * null / "" czyści wartość („bezterminowo”).
@@ -913,6 +977,8 @@ export interface ObjectInput extends Omit<ObjectCmaFields, "cmaSyncedAt"> {
   monthlyZdw?: number | null;
   /** Abonament za ochronę fizyczną; null czyści wartość. */
   monthlyOfi?: number | null;
+  /** Abonament grupy interwencyjnej (osobna linia); null czyści wartość. */
+  monthlyGi?: number | null;
   /** Dzierżawa sprzętu (zł netto/mies.); null czyści wartość. */
   monthlyRental?: number | null;
   /** Koszt miesięczny; null czyści wartość („nieuzupełniony”). */
@@ -1054,6 +1120,14 @@ export interface Order {
   salespersonName?: string | null;
   /** Tytuł powiązanej szansy — etykieta linku „Szansa" na karcie zlecenia. */
   leadTitle?: string | null;
+  // --- Faza 2 (R2): zlecenie na istniejącym obiekcie ---
+  /** `zmiana` = rozbudowa/dosprzedaż istniejącego obiektu (kartoteka zmienia się dopiero „Wprowadź do kartoteki”). */
+  kind?: "nowy_obiekt" | "zmiana" | null;
+  serviceChanges?: ServiceChanges | null;
+  /** Kiedy zmiany weszły do kartoteki (null = jeszcze nie). */
+  appliedAt?: string | null;
+  appliedBy?: number | null;
+  appliedByLabel?: string | null;
   createdAt: string;
   updatedAt: string;
   // Joined data from backend
@@ -1135,6 +1209,10 @@ export interface OrderInput {
   objectHasVideoreception?: boolean;
   /** @deprecated Jak `objectHasCameras` — używaj `objectServices`. */
   objectHasOfi?: boolean;
+  /** Faza 2 — @deprecated jak wyżej (formularze wysyłają `objectServices`). */
+  objectHasVideoverification?: boolean;
+  objectHasKd?: boolean;
+  objectHasGi?: boolean;
   objectInstallationType?: "new" | "takeover";
 }
 
@@ -1283,6 +1361,45 @@ export async function getOrders(params?: {
 
 export async function getOrder(id: number) {
   return request<ApiResponse<Order>>(`/orders/${id}`);
+}
+
+/** „Wprowadź do kartoteki” — różnica „było → będzie” zlecenia trafia do obiektu (jawnie, raz). */
+/**
+ * [zm. R3] 409 `SNAPSHOT_STALE` — kartoteka obiektu zmieniła się od wygranej:
+ * aktualny stan, NOWA różnica i token stanu; zapis po świadomym potwierdzeniu
+ * (`confirmCurrent: true` + `stateToken`). Odczyt: `apiErrorBody(e)` → `OrderApplyStale`.
+ */
+export interface OrderApplyStale {
+  code: "SNAPSHOT_STALE";
+  error: string;
+  objectId: number;
+  current: ServiceState;
+  changes: ServiceChanges;
+  stateToken: string;
+  reasons: string[];
+}
+
+/**
+ * [zm. R4, D3-9] 409 `REDUCTIONS_NEED_CONFIRM`: różnica obniża warunki (niższa linia abonamentu,
+ * mniej kamer, usunięta usługa, wcześniejszy koniec umowy) — ponowić z `confirmReductions: true`.
+ */
+export interface OrderApplyReductions {
+  code: "REDUCTIONS_NEED_CONFIRM";
+  error: string;
+  objectId: number;
+  reductions: string[];
+  current: ServiceState;
+  changes: ServiceChanges;
+  stateToken: string;
+}
+
+export async function applyOrderToObject(
+  id: number,
+  confirm?: { confirmCurrent?: true; stateToken?: string; confirmReductions?: true }
+) {
+  return request<
+    ApiResponse<{ orderId: number; objectId: number; appliedAt: string; periodIds: number[]; changes?: ServiceChanges }>
+  >(`/orders/${id}/apply-to-object`, { method: "POST", body: JSON.stringify(confirm ?? {}) });
 }
 
 export async function createOrder(data: OrderInput) {
@@ -3243,11 +3360,15 @@ export type OfferStatus = (typeof OFFER_STATUSES)[number];
 export const OFFER_LEASE_MODES = ["none", "y1", "y2", "custom"] as const;
 export type OfferLeaseMode = (typeof OFFER_LEASE_MODES)[number];
 
+/** Lustro `OFFER_SECTION_CATEGORIES` z `src/db/schema.ts` (Faza 2: + wideorecepcja, ofi, gi). */
 export const OFFER_SECTION_CATEGORIES = [
   "cctv",
   "sswin",
   "kd",
   "wideoweryfikacja",
+  "wideorecepcja",
+  "ofi",
+  "gi",
   "abonament",
   "inne",
 ] as const;
@@ -3300,6 +3421,11 @@ export interface Offer {
   leadTitle?: string | null;
   /** Etap tej szansy (tylko szczegóły oferty) — po co podpowiadać „wygrana”, gdy już jest. */
   leadStage?: LeadStage | null;
+  /**
+   * Czemu akceptacja nie założy zlecenia (prospekt bez klienta, szansa z istniejącym
+   * zleceniem) — ten sam komunikat, co 400/409 z `POST /offers/:id/accept`. Tylko szczegóły.
+   */
+  acceptBlocker?: string | null;
   warehouseDocId: number | null;
   notes: string | null;
   /** Token linku dla klienta; null = oferta nieudostępniona. */
@@ -4155,6 +4281,9 @@ export interface MonitoringProject {
   pinAddress: string;
   createdAt: string;
   updatedAt: string;
+  /** Faza 3: projekt szansy (`null` = projekt działu technicznego). */
+  leadId?: number | null;
+  createdBy?: number | null;
 }
 
 export interface MonitoringProjectInput {
@@ -4206,6 +4335,158 @@ export async function updateMonitoringProject(
 export async function deleteMonitoringProject(id: number) {
   return request<ApiResponse<null>>(`/monitoring/${id}`, { method: "DELETE" });
 }
+
+// ---------------------------------------------------------------------------
+// Projekt CCTV z karty szansy (Pipeline leadów, Faza 3 — docs/PIPELINE-FAZA-3-KONTRAKT.md „API P3”)
+// ---------------------------------------------------------------------------
+
+export type LeadProjectCameraType = "bullet" | "dome" | "ptz" | "pano" | "lpr" | "inne";
+
+/** Skrót projektu szansy (lista na karcie, wynik „Nowy projekt”). */
+export interface LeadProjectSummary {
+  id: number;
+  name: string;
+  address: string;
+  objectId: number | null;
+  leadId: number;
+  cameras: number;
+  camerasByType: Partial<Record<LeadProjectCameraType, number>>;
+  /** Słupy/maszty — heurystyka: unikalne pozycje kamer. */
+  poles: number;
+  cableM: number;
+  points: { nvr: number; szlaban: number; budka: number };
+  /** → `<img src="/api/monitoring/:id/thumbnail">` (pierwsze zdjęcie z wizji). */
+  hasThumbnail: boolean;
+  /** "/monitoring/designer.html?id=N" */
+  designerUrl: string;
+  createdAt: string;
+  updatedAt: string;
+  createdBy: { id: number; name: string } | null;
+  offers: { id: number; number: string; status: string }[];
+}
+
+export type LeadProjectRequestStatus = "pending" | "done" | "cancelled";
+
+/** Prośba handlowca o projekt (zadanie w kalendarzu technicznym). */
+export interface LeadProjectRequest {
+  id: number;
+  leadId: number;
+  status: LeadProjectRequestStatus;
+  note: string | null;
+  dueDate: string | null;
+  eventId: number | null;
+  projectId: number | null;
+  requestedBy: { id: number; name: string } | null;
+  createdAt: string;
+  doneAt: string | null;
+}
+
+/** Aktywny pakiet CCTV do „Zrób ofertę z projektu”. */
+export interface LeadProjectPackage {
+  id: number;
+  name: string;
+  category: string;
+  params: { key: string; label: string }[];
+}
+
+/** `GET /leads/:id/projects`. */
+export interface LeadProjectsResponse {
+  projects: LeadProjectSummary[];
+  /** Komplet „wizji” — bez niego projekt jest wyszarzony z listą braków. */
+  readiness: { ready: boolean; missing: string[]; missingItems: ReadinessItem[] };
+  /** Ostatnia prośba o projekt (null = nie było). */
+  request: LeadProjectRequest | null;
+  packages: LeadProjectPackage[];
+  catalogEmpty: boolean;
+}
+
+export interface LeadOfferFromProjectResult {
+  offer: { id: number; number: string };
+  params: Record<string, number>;
+  /** Np. „Brak pakietów CCTV w katalogu — pozycje i ceny uzupełnia dział techniczny”. */
+  warning: string | null;
+}
+
+/** Technik: prośba o projekt z minimum danych szansy (bez kwot). */
+export interface LeadRequestBrief extends LeadProjectRequest {
+  lead: {
+    id: number;
+    title: string;
+    stage: string;
+    kind: string;
+    clientName: string;
+    clientNip: string;
+    objectId: number | null;
+    objectName: string | null;
+    address: string | null;
+    city: string | null;
+    mapsUrl: string | null;
+    lat: number | null;
+    lng: number | null;
+    objectKind: string | null;
+    services: string[];
+    cameraCount: number | null;
+    salespersonName: string | null;
+  };
+  /** Projekty już podpięte pod tę szansę. */
+  projects: { id: number; name: string; cameras: number }[];
+}
+
+/** Adres designera z powrotem na kartę szansy (`?back=` — przycisk „← Szansa” w nagłówku designera). */
+export function leadDesignerHref(projectId: number, leadId: number): string {
+  return `/monitoring/designer.html?id=${projectId}&back=${encodeURIComponent(`/handlowy/leady/${leadId}`)}`;
+}
+
+export const leadProjectsApi = {
+  async list(leadId: number) {
+    return request<ApiResponse<LeadProjectsResponse>>(`/leads/${leadId}/projects`);
+  },
+  /** 400 `PROJECT_NOT_READY` (+ `missingItems`) / `LEAD_CLOSED`. */
+  async create(leadId: number, data: { name?: string; notes?: string } = {}) {
+    return request<ApiResponse<{ project: LeadProjectSummary }>>(`/leads/${leadId}/project`, {
+      method: "POST",
+      body: JSON.stringify(data),
+    });
+  },
+  /** 409 `REQUEST_PENDING` — prośba już czeka. */
+  async request(leadId: number, data: { note?: string; dueDate?: string }) {
+    return request<ApiResponse<{ request: LeadProjectRequest }>>(`/leads/${leadId}/project-request`, {
+      method: "POST",
+      body: JSON.stringify(data),
+    });
+  },
+  async cancelRequest(leadId: number) {
+    return request<ApiResponse<{ request: LeadProjectRequest }>>(`/leads/${leadId}/project-request`, { method: "DELETE" });
+  },
+  /** 400 `CATALOG_INCOMPLETE` (brak ceny w kartotece), 404 — projekt spoza szansy / pakiet. */
+  async offerFromProject(leadId: number, data: { projectId: number; packageId?: number | null }) {
+    return request<ApiResponse<LeadOfferFromProjectResult>>(`/leads/${leadId}/offer-from-project`, {
+      method: "POST",
+      body: JSON.stringify(data),
+    });
+  },
+};
+
+/** Technik (`technical/projekty`): prośby handlowców o projekt. */
+export const leadRequestsApi = {
+  async list(params: { status?: "pending" | "all"; eventId?: number } = {}) {
+    const sp = new URLSearchParams();
+    if (params.status) sp.set("status", params.status);
+    if (params.eventId != null) sp.set("eventId", String(params.eventId));
+    const q = sp.toString();
+    return request<ApiResponse<{ items: LeadRequestBrief[] }>>(`/monitoring/lead-requests${q ? `?${q}` : ""}`);
+  },
+  async get(rid: number) {
+    return request<ApiResponse<LeadRequestBrief>>(`/monitoring/lead-requests/${rid}`);
+  },
+  /** Bez `projectId` — nowy projekt z prefillem szansy; z `projectId` — podpięcie istniejącego. */
+  async createProject(rid: number, data: { projectId?: number; name?: string } = {}) {
+    return request<ApiResponse<{ project: LeadProjectSummary; request: LeadProjectRequest }>>(
+      `/monitoring/lead-requests/${rid}/project`,
+      { method: "POST", body: JSON.stringify(data) }
+    );
+  },
+};
 
 // --- Rejestr obiektów monitorowanych (Techniczny -> Obiekty, CMA -> Obiekty) ---
 
@@ -8984,7 +9265,7 @@ export type AnalyticsScope = "current" | "active" | "all";
  * Koszt pozostały zostaje w całości po obu stronach — kartoteka ma jedną kwotę
  * kosztu na obiekt, bez rozbicia na linie.
  */
-export type AnalyticsService = "zdv" | "ofi" | "all";
+export type AnalyticsService = "zdv" | "ofi" | "gi" | "all";
 
 /**
  * Okno uśredniania KOSZTU OSOBOWEGO: ostatni pełny miesiąc / średnia z 3 / z 12.
@@ -9167,6 +9448,10 @@ export interface AnalyticsObjectRow {
     cameraCount: number | null;
     ofi: boolean;
     videoreception: boolean;
+    /** Faza 2 — `?`, bo starszy backend ich nie odsyła. */
+    videoverification?: boolean;
+    kd?: boolean;
+    gi?: boolean;
   };
   /**
    * OKRESY usług tego obiektu — pełna lista, także zakończone (z nich bierze się
@@ -10136,8 +10421,11 @@ export type LeadStage =
 
 export type LeadSource = "polecenie" | "www" | "formularz" | "telefon" | "targi" | "inne";
 
-/** Usługi, o które szansa zabiega (`ochrona` mapuje się na `ofi` przy zleceniu). */
-export type LeadService = "kamery" | "sswin" | "wideorecepcja" | "ofi" | "ochrona";
+/**
+ * Usługi, o które szansa zabiega — klucze rejestru usług (`./serviceRegistry`).
+ * Od Fazy 2 bez „ochrona” (OFI i grupa interwencyjna to osobne chipy).
+ */
+export type LeadService = ServiceKey;
 
 export type LeadLostReason =
   | "cena"
@@ -10172,7 +10460,7 @@ export interface Lead {
   stage: LeadStage;
   source: LeadSource | null;
   contractorId: number | null;
-  /** Prospekt: klient jeszcze bez kartoteki (kontrahent powstaje przy konwersji). */
+  /** Prospekt: klient jeszcze bez kartoteki (kontrahent powstaje przy wygranej — `POST /leads/:id/win`). */
   prospectName: string | null;
   prospectNip: string | null;
   prospectPhone: string | null;
@@ -10185,6 +10473,24 @@ export interface Lead {
   lat: number | null;
   lng: number | null;
   services: LeadService[];
+  // --- Faza 2 (docs/PIPELINE-FAZA-2-KONTRAKT.md, API S2) ---
+  /** Rodzaj szansy; domyślnie `nowy_obiekt`. */
+  kind: LeadKind;
+  /** Planowana nazwa obiektu (kolumna `object_name`; `objectName` = obiekt z kartoteki). */
+  plannedObjectName: string | null;
+  installationType: InstallationType | null;
+  invoiceEmail: string | null;
+  /** Kontakt na obiekcie — kontakt tej szansy albo jej kontrahenta. */
+  siteContactId: number | null;
+  siteContactName: string | null;
+  /** YYYY-MM-DD */
+  serviceStartDate: string | null;
+  contractMonths: number | null;
+  cameraCount: number | null;
+  /** Adres siedziby prospekta (z wykazu VAT albo ręcznie). */
+  prospectAddress: string | null;
+  prospectPostalCode: string | null;
+  prospectCity: string | null;
   /** MRR netto — abonament miesięczny, główna metryka lejka. */
   estimatedMonthly: number | null;
   /** Jednorazowe wdrożenie (montaż, sprzęt). */
@@ -10194,6 +10500,8 @@ export interface Lead {
   /** YYYY-MM-DD */
   expectedCloseDate: string | null;
   salespersonId: number | null;
+  /** QA W4 (B5): szansa bez handlowca (widzi ją kierownik) — „bez opiekuna”. */
+  noOwner?: boolean;
   objectId: number | null;
   orderId: number | null;
   wonAt: string | null;
@@ -10224,6 +10532,87 @@ export interface Lead {
   overdueCount: number;
   rotting: boolean;
   rotReason: LeadRotReason | null;
+  /**
+   * Gotowość do etapów (R2) — liczy BACKEND; front tylko pokazuje (panel
+   * „Co dalej”, kłódki kanbanu). `?` — starszy backend pola nie odsyła.
+   */
+  readiness?: LeadReadiness | null;
+}
+
+// --- Gotowość i bramki (Faza 2, API R2: docs/PIPELINE-FAZA-2-KONTRAKT.md) ---
+
+/** Gdzie uzupełnia się brak: pole szansy, obiekt z kartoteki, kontakt, oferta, arkusz wygranej. */
+export type ReadinessWhere = "szansa" | "obiekt" | "kontakt" | "oferta" | "wygrana";
+
+export interface ReadinessItem {
+  /** Stały klucz braku (`client`, `contact`, `objectPin`, `invoiceEmail`…). */
+  key: string;
+  /** Po polsku, gotowe do wyświetlenia. */
+  label: string;
+  /** Etap, który tego wymaga. */
+  stage: LeadStage;
+  where: ReadinessWhere;
+  /** Pole do edycji w miejscu (szansa → klucz `LeadInput`, obiekt → pole `PATCH /leads/:id/object`, kontakt → pole kontaktu). */
+  field: string | null;
+  /** where=kontakt: który kontakt uzupełnić; null = dodać nowy. */
+  contactId?: number | null;
+  objectId?: number | null;
+  action?: { kind: "contactFromContractor" | "addContact" | "createOffer" | "pickObject"; label: string } | null;
+  hint?: string | null;
+}
+
+export interface LeadReadiness {
+  stage: LeadStage;
+  /** Następny etap lejka dla rodzaju szansy (odnowienie pomija wizję); negocjacje → „wygrany”. */
+  nextStage: LeadStage | null;
+  /** Braki do `nextStage` (kumulatywnie). */
+  missing: ReadinessItem[];
+  done: number;
+  total: number;
+  /** Najdalszy otwarty etap spełniony bez dopisywania. */
+  maxStage: LeadStage | null;
+  /** Liczba braków per etap docelowy (0 = wolno) — kłódki. */
+  blocked: Partial<Record<LeadStage, number>>;
+  /** Podpowiedzi nieblokujące. */
+  hints: ReadinessItem[];
+}
+
+/** Stan usług obiektu (kartoteka „było” albo stan docelowy „będzie”). */
+export interface ServiceState {
+  services: ServiceKey[];
+  cameraCount: number | null;
+  monthlyZdw: number | null;
+  monthlyOfi: number | null;
+  monthlyGi: number | null;
+  monthlyRental: number | null;
+  expectedEndDate: string | null;
+}
+
+export type ServiceChangeOp =
+  | { op: "add"; service: ServiceKey; cameraCount?: number | null }
+  | { op: "cameras"; delta: number };
+
+/** Różnica „było → będzie” (wygrana na istniejącym obiekcie, zlecenie `kind=zmiana`). */
+export interface ServiceChanges {
+  effectiveDate: string;
+  /** [zm. R3] Obiekt, którego dotyczy różnica. */
+  objectId?: number | null;
+  before: ServiceState;
+  after: ServiceState;
+  ops: ServiceChangeOp[];
+  changeKind: "dosprzedaz" | "rozbudowa" | "zmiana_warunkow" | "brak";
+  labels: string[];
+  empty: boolean;
+}
+
+/** `PATCH /leads/:id/object` — tylko PUSTE pola obiektu z kartoteki (zajęte = 409). */
+export interface LeadObjectPatch {
+  objectKind?: string | null;
+  address?: string | null;
+  city?: string | null;
+  mapsUrl?: string | null;
+  lat?: number | null;
+  lng?: number | null;
 }
 
 /** Karta szansy: `GET /leads/:id`. */
@@ -10238,6 +10627,231 @@ export interface LeadDetail extends Lead {
   };
   /** Oś czasu: `activity_log` szansy + jej wydarzeń kalendarza (desc, limit 500). */
   history: ActivityEntry[];
+  /** Skrót obiektu z kartoteki (Faza 1) — karta nie potrzebuje klucza `objects`. */
+  object?: LeadObjectSummary | null;
+}
+
+/** `GET /leads/:id` → `object`: obiekt z kartoteki, na który idzie szansa. */
+export interface LeadObjectSummary {
+  id: number;
+  name: string;
+  address: string | null;
+  city: string | null;
+  mapsUrl: string | null;
+  lat: number | null;
+  lng: number | null;
+  status: string;
+  services: ServiceKey[];
+  cameraCount: number | null;
+  /** Faza 2: rodzaj obiektu z kartoteki. */
+  objectKind?: string | null;
+  monthlyZdw: number | null;
+  monthlyOfi: number | null;
+  /** Abonament GI — wliczony w `monthlyTotal`. */
+  monthlyGi?: number | null;
+  monthlyRental: number | null;
+  monthlyTotal: number | null;
+  salespersonName: string | null;
+}
+
+/** `GET /leads/object-options` — obiekty klienta do wskazania w szansie (bez kwot). */
+export interface LeadObjectOption {
+  id: number;
+  name: string;
+  address: string | null;
+  city: string | null;
+  status: string;
+  services: ServiceKey[];
+  cameraCount: number | null;
+  salespersonName: string | null;
+  openLeads: { id: number | null; title: string | null; stage: LeadStage; salespersonName: string | null; mine: boolean }[];
+  /** Pinezka obiektu — prośba F1 do B1 (uwagi w raporcie); front kopiuje ją do szansy, gdy jest. */
+  mapsUrl?: string | null;
+  /** Rodzaj obiektu z kartoteki — prośba F4 do backendu (QA D7); front podpowiada go w nowej szansie. */
+  objectKind?: string | null;
+  /** B5: współrzędne obiektu i id opiekuna (obiektu, a bez niego klienta). */
+  lat?: number | null;
+  lng?: number | null;
+  salespersonId?: number | null;
+}
+
+/** `GET /leads/:id/offer-defaults` — to, co `POST /offers {leadId}` sam wpisze. */
+export interface LeadOfferDefaults {
+  leadId: number;
+  leadTitle: string;
+  contractorId: number | null;
+  clientName: string;
+  clientNip: string;
+  objectId: number | null;
+  site: string;
+  address: string;
+  /** B5 (QA D8): zakres oferty, który `POST /offers {leadId}` przyjmie bez `kind`. */
+  kind?: "rozbudowa" | "montaz";
+  salespersonId: number | null;
+  salespersonName: string | null;
+}
+
+/** Skąd przyszła wartość arkusza wygranej (priorytet: oferta > obiekt > szansa > kontrahent). */
+/** Faza 3: `project` — liczba kamer z projektu CCTV szansy (gdy brak oferty). */
+export type WinSource = "offer" | "project" | "object" | "lead" | "contractor" | "default";
+
+export interface LeadWinOfferOption {
+  id: number;
+  number: string;
+  /** Efektywny, z „expired”. */
+  status: OfferStatus;
+  date: string;
+  /** Abonament po rabacie. */
+  monthlyNet: number;
+  leaseMonthlyNet: number;
+  leaseMode: OfferLeaseMode;
+  leaseMonths: number | null;
+  /** Jednorazowo po rabacie (`oneTimePayable`). */
+  oneTimeNet: number;
+  contractMonths: number | null;
+  selectable: boolean;
+  /** Czemu nie da się wybrać (np. „odrzucona”). */
+  reason: string | null;
+}
+
+export type WinObjectService = ServiceKey;
+
+/** Pola arkusza wygranej — te same nazwy co `POST /orders`. */
+export interface LeadWinValues {
+  requesterName: string;
+  requesterPhone: string;
+  requesterEmail: string;
+  payerName: string;
+  payerNip: string;
+  payerInvoiceEmail: string;
+  objectName: string;
+  objectKind: string;
+  objectAddress: string;
+  objectCity: string;
+  objectLocationUrl: string;
+  contactPerson: string;
+  contactPhone: string;
+  contactEmail: string;
+  isCameraInstallation: boolean;
+  cameraCount: number | null;
+  interventionGroup: boolean;
+  videoReception: boolean;
+  monthlyAmount: number | null;
+  contractLengthMonths: number | null;
+  rentalAmount: number | null;
+  rentalLengthMonths: number | null;
+  /** [zm. R3] Część `monthlyAmount` na osobnej linii GI / OFI (null = brak linii). */
+  monthlyGi?: number | null;
+  monthlyOfi?: number | null;
+  invoiceIssuer: string;
+  serviceStartDate: string;
+  installationStartDate: string;
+  notes: string;
+  /** Tylko przy nowym obiekcie. */
+  objectInstallationType: "new" | "takeover";
+  objectServices: { service: WinObjectService; startDate: string; startEstimated?: boolean; cameraCount?: number | null }[];
+  // dane NOWEGO kontrahenta (gdy klient to prospekt)
+  contractorAddress: string;
+  contractorCity: string;
+  contractorPostalCode: string;
+  contractorPhone: string;
+  contractorEmail: string;
+}
+
+export interface LeadWinPrefill {
+  leadId: number;
+  leadTitle: string;
+  leadStage: LeadStage;
+  /** != null → szansa ma już zlecenie, `win` zwróci 409. */
+  leadOrderId: number | null;
+  leadOrderNumber: string | null;
+  /** Szansa „wygrany”, ale bez zlecenia → akcja „Dokończ zlecenie”. */
+  resume: boolean;
+  contractor: { mode: "existing" | "new"; id: number | null; name: string; nip: string };
+  object: { mode: "existing" | "new"; id: number | null; name: string | null };
+  offers: LeadWinOfferOption[];
+  /** `?offerId=` albo najnowsza wysłana, potem najnowszy szkic; null = brak ofert. */
+  selectedOfferId: number | null;
+  values: LeadWinValues;
+  sources: Partial<Record<keyof LeadWinValues, WinSource>>;
+  required: (keyof LeadWinValues)[];
+  missing: (keyof LeadWinValues)[];
+  // --- Faza 2 (R2) ---
+  /** `renewal` = odnowienie: wygrana BEZ zlecenia (zmiana warunków na obiekcie). */
+  mode?: "order" | "renewal";
+  /** „Było → będzie” przy istniejącym obiekcie; null przy nowym. */
+  changes?: ServiceChanges | null;
+  /** Braki z bramki wygranej (łącznie z wcześniejszymi etapami). */
+  missingItems?: ReadinessItem[];
+  // --- [zm. R3] ---
+  /** Odnowienie na obiekcie spoza portfela — zapis zablokowany, pokazać `message`. */
+  writeBlock?: { code: "OBJECT_OWNER_ONLY" | "RENEWAL_NEEDS_OFFICE"; message: string } | null;
+  /** Czy wolno ręcznie poprawiać kolumnę „po zmianie” (admin / `objects: edit`). */
+  canEditChanges?: boolean;
+  /** Najwcześniejsza data zmiany na istniejącym obiekcie dla tego konta; null = bez ograniczenia. */
+  earliestChangeDate?: string | null;
+  /**
+   * [zm. R4, W3-3] Warunki na istniejącym obiekcie (kamery, abonament i linie GI/OFI, dzierżawa,
+   * długość umowy) tylko z prefillu — przy odnowieniu albo wybranej ofercie, konto bez
+   * admin / `objects: edit`. Inne wartości → 403 `CHANGES_NEED_OBJECTS_EDIT`;
+   * odnowienie bez oferty → 403 `RENEWAL_NEEDS_OFFER`.
+   */
+  termsLocked?: boolean;
+}
+
+export type LeadWinInput = Partial<LeadWinValues> & {
+  /** Poprawki stanu DOCELOWEGO z tabelki „było → będzie” (przyrost liczy serwer). */
+  changes?: Partial<ServiceState>;
+} & ({ offerId: number; noOffer?: never } | { noOffer: true; offerId?: never });
+
+export interface LeadWinResult {
+  lead: Lead;
+  /** null w trybie odnowienia (bez zlecenia). */
+  orderId: number | null;
+  orderNumber: string | null;
+  mode?: "order" | "renewal";
+  changes?: ServiceChanges | null;
+  contractorId: number;
+  objectId: number;
+  createdContractor: boolean;
+  createdObject: boolean;
+  acceptedOfferId: number | null;
+  closedOfferIds: number[];
+  warehouseDocId: number | null;
+}
+
+/** `GET /leads/by-object/:id` i `/leads/by-contractor/:id` — historia sprzedaży. */
+export interface SalesHistory {
+  leads: {
+    id: number;
+    title: string;
+    stage: LeadStage;
+    salespersonName: string | null;
+    estimatedMonthly: number | null;
+    wonAt: string | null;
+    lostAt: string | null;
+    orderId: number | null;
+    createdAt: string;
+  }[];
+  offers: {
+    id: number;
+    number: string;
+    status: OfferStatus;
+    date: string;
+    leadId: number | null;
+    monthlyNet: number;
+    oneTimeNet: number;
+    salespersonName: string | null;
+  }[];
+  orders: {
+    id: number;
+    orderNumber: string;
+    status: string;
+    createdAt: string;
+    leadId: number | null;
+    monthlyAmount: number | null;
+    objectName: string;
+  }[];
 }
 
 /** Klucze sortowania listy szans — te same, co `SORT_COLUMNS` w `src/routes/leads.ts`. */
@@ -10257,6 +10871,8 @@ export interface LeadsQuery {
   salespersonId?: number[] | "me" | "none";
   source?: LeadSource;
   service?: LeadService;
+  /** Rodzaj szansy (Faza 2) — filtr po stronie serwera ([zm. R3]). */
+  kind?: LeadKind;
   contractorId?: number;
   objectId?: number;
   /** Tylko szanse „gnijące" (brak następnej aktywności albo cisza > 7 dni). */
@@ -10325,16 +10941,50 @@ export interface LeadInput {
   notes?: string | null;
   /** NIP kontrahenta — dowód przy podpinaniu klienta spoza własnego portfela (nie zapisywany). */
   contractorNip?: string | null;
-  /** Prospekt bez NIP-u (osoba prywatna) — tylko walidacja, nie zapisywane. */
-  privatePerson?: boolean;
+  // --- Faza 2 (wszystkie opcjonalne, null czyści) ---
+  kind?: LeadKind;
+  plannedObjectName?: string | null;
+  installationType?: InstallationType | null;
+  invoiceEmail?: string | null;
+  siteContactId?: number | null;
+  serviceStartDate?: string | null;
+  /** 1–240 */
+  contractMonths?: number | null;
+  /** 0–10000 */
+  cameraCount?: number | null;
+  prospectAddress?: string | null;
+  prospectPostalCode?: string | null;
+  prospectCity?: string | null;
+  /** Tylko `POST /leads` (R2 [zm. 1]): pierwsza osoba kontaktowa w tym samym zapisie. */
+  contact?: { firstName?: string; lastName?: string; phone?: string | null; email?: string | null; role?: string | null };
 }
 
 /** `GET /leads/nip-check/:nip` — minimum o kliencie z tym NIP-em (ponad widocznością). */
 export interface LeadNipCheck {
   nip: string;
-  contractor: { id: number; name: string; city: string | null; active: boolean; mine: boolean } | null;
+  contractor: {
+    id: number;
+    name: string;
+    city: string | null;
+    active: boolean;
+    /** B5 (W4): konto widzące cały dział — „jestem opiekunem”; konto zawężone — klient w portfelu. */
+    mine: boolean;
+    /** B5: klienta można podpiąć bez NIP-u (dawne znaczenie `mine`). */
+    reachable?: boolean;
+    /** Opiekun klienta (`contractors.salesperson_id`); null = klient „niczyj”. */
+    salespersonId?: number | null;
+    salespersonName?: string | null;
+  } | null;
   /** Otwarte szanse z tym klientem; `id`/`title` tylko dla widocznych pytającemu. */
   openLeads: { id: number | null; title: string | null; stage: LeadStage; salespersonName: string | null; mine: boolean }[];
+  /** Wykaz VAT (tylko z `?registry=1`); null przy braku wpisu lub awarii MF. */
+  registry?: {
+    name: string;
+    address: string | null;
+    postalCode: string | null;
+    city: string | null;
+    statusVat: string | null;
+  } | null;
 }
 
 /**
@@ -10345,49 +10995,6 @@ export interface LeadStageInput {
   stage: LeadStage;
   lostReason?: LeadLostReason | null;
   lostNote?: string | null;
-}
-
-/** Dane kontrahenta zakładanego przy konwersji (gdy nie wskazano `contractorId`). */
-export interface LeadConvertContractorInput {
-  name: string;
-  nip?: string | null;
-  address?: string | null;
-  city?: string | null;
-  postalCode?: string | null;
-  phone?: string | null;
-  email?: string | null;
-}
-
-/** Obiekt zakładany przy konwersji szansy (`department='sales'`, `status='pending'`). */
-export interface LeadConvertObjectInput {
-  name: string;
-  address?: string | null;
-  city?: string | null;
-  mapsUrl?: string | null;
-  monthlyZdw?: number | null;
-  monthlyOfi?: number | null;
-  hasCameras?: boolean;
-  hasSswin?: boolean;
-  hasVideoReception?: boolean;
-  hasOfi?: boolean;
-  cameraCount?: number | null;
-  installationType?: string | null;
-}
-
-/** `POST /leads/:id/convert` — jedna transakcja: kontrahent + obiekt + przepięcia. */
-export interface LeadConvertInput {
-  contractorId?: number | null;
-  contractor?: LeadConvertContractorInput;
-  object: LeadConvertObjectInput;
-  /** `true` = od razu etap `wygrany` (domyślne zachowanie DnD na kolumnę Wygrane). */
-  markWon?: boolean;
-}
-
-/** Wynik konwersji — front od razu linkuje do świeżego obiektu. */
-export interface LeadConvertResult {
-  lead: Lead;
-  contractorId: number;
-  objectId: number;
 }
 
 /** `GET /leads/stats/pipeline` — dane pulpitu i wykresu lejka. */
@@ -10418,6 +11025,9 @@ export interface LeadOrderPrefill extends Partial<OrderIntakeFormState> {
   salespersonId: number | null;
   payerContractorId: number | null;
   objectId: number | null;
+  /** Współrzędne obiektu (z kartoteki), a bez nich — pinezka szansy. */
+  objectLat?: number | null;
+  objectLng?: number | null;
 }
 
 const leadsQuery = (p: LeadsQuery = {}): string => {
@@ -10428,6 +11038,7 @@ const leadsQuery = (p: LeadsQuery = {}): string => {
   else if (p.salespersonId?.length) sp.set("salespersonId", p.salespersonId.join(","));
   if (p.source) sp.set("source", p.source);
   if (p.service) sp.set("service", p.service);
+  if (p.kind) sp.set("kind", p.kind);
   if (p.contractorId) sp.set("contractorId", String(p.contractorId));
   if (p.objectId) sp.set("objectId", String(p.objectId));
   if (p.rotting) sp.set("rotting", "1");
@@ -10477,12 +11088,13 @@ export const leadsApi = {
   },
 
   /** Kanban: kolumny etapów z podsumowaniami (200 kart na kolumnę). */
-  async board(params: { salespersonId?: number[] | "me"; q?: string; service?: LeadService } = {}) {
+  async board(params: { salespersonId?: number[] | "me"; q?: string; service?: LeadService; kind?: LeadKind } = {}) {
     const sp = new URLSearchParams();
     if (params.salespersonId === "me") sp.set("salespersonId", "me");
     else if (params.salespersonId?.length) sp.set("salespersonId", params.salespersonId.join(","));
     if (params.q) sp.set("q", params.q);
     if (params.service) sp.set("service", params.service);
+    if (params.kind) sp.set("kind", params.kind);
     const q = sp.toString();
     return request<ApiResponse<{ columns: LeadBoardColumn[] }>>(`/leads/board${q ? `?${q}` : ""}`);
   },
@@ -10514,8 +11126,11 @@ export const leadsApi = {
   },
 
   /** Kto to jest po NIP-ie: kontrahent w kartotece + otwarte szanse (duplikaty). */
-  async nipCheck(nip: string, excludeLeadId?: number) {
-    const q = excludeLeadId ? `?excludeLeadId=${excludeLeadId}` : "";
+  async nipCheck(nip: string, excludeLeadId?: number, opts: { registry?: boolean } = {}) {
+    const p = new URLSearchParams();
+    if (excludeLeadId) p.set("excludeLeadId", String(excludeLeadId));
+    if (opts.registry) p.set("registry", "1");
+    const q = p.toString() ? `?${p}` : "";
     return request<ApiResponse<LeadNipCheck>>(`/leads/nip-check/${nip}${q}`);
   },
 
@@ -10534,17 +11149,74 @@ export const leadsApi = {
     });
   },
 
-  /** Szansa → kontrahent + obiekt (jedna transakcja po stronie backendu). */
-  async convert(id: number, data: LeadConvertInput) {
-    return request<ApiResponse<LeadConvertResult>>(`/leads/${id}/convert`, {
+  /** Stan formularza zlecenia wyliczony z szansy (`/orders/formularz?leadId=`). */
+  async orderPrefill(id: number) {
+    return request<ApiResponse<LeadOrderPrefill>>(`/leads/${id}/order-prefill`);
+  },
+
+  /** Wartości nowej oferty z szansy — front pokazuje je, a `POST /offers` woła dopiero przy zapisie. */
+  async offerDefaults(id: number) {
+    return request<ApiResponse<LeadOfferDefaults>>(`/leads/${id}/offer-defaults`);
+  },
+
+  /** Arkusz „Wygrana — utwórz zlecenie”: wartości z oferty/obiektu/szansy + źródła i braki. */
+  async winPrefill(id: number, offerId?: number | null, noOffer = false) {
+    // [zm. 1] `?noOffer=1` = prefill „bez oferty” (bez wyboru domyślnej oferty).
+    const q = noOffer ? "?noOffer=1" : offerId ? `?offerId=${offerId}` : "";
+    return request<ApiResponse<LeadWinPrefill>>(`/leads/${id}/win-prefill${q}`);
+  },
+
+  /** Jedne drzwi do wygranej: kontrahent, obiekt, zlecenie, oferty — jedna transakcja. */
+  async win(id: number, data: LeadWinInput) {
+    return request<ApiResponse<LeadWinResult>>(`/leads/${id}/win`, {
       method: "POST",
       body: JSON.stringify(data),
     });
   },
 
-  /** Stan formularza zlecenia wyliczony z szansy (`/orders/formularz?leadId=`). */
-  async orderPrefill(id: number) {
-    return request<ApiResponse<LeadOrderPrefill>>(`/leads/${id}/order-prefill`);
+  /**
+   * „Osoba z kartoteki klienta” jako kontakt szansy i klienta — jednym kliknięciem
+   * (bramka „kontakt”). 201 nowy / 200 już był.
+   */
+  async contactFromContractor(id: number) {
+    // [zm. R3] `savedOn: "lead"` — klient spoza portfela: osoba zapisana tylko przy szansie.
+    return request<ApiResponse<{ contact: Contact; lead: Lead; savedOn?: "contractor" | "lead" }>>(`/leads/${id}/contact-from-contractor`, {
+      method: "POST",
+    });
+  },
+
+  /** Uzupełnienie PUSTYCH pól obiektu z kartoteki z karty szansy (zajęte = 409). */
+  async patchObject(id: number, data: LeadObjectPatch) {
+    // [zm. R3] `savedOn: "lead"` — obiekt spoza portfela: kartoteka bez zmian, wartości na szansie.
+    return request<ApiResponse<{ object: LeadObjectSummary; lead: Lead; savedOn?: "object" | "lead" }>>(`/leads/${id}/object`, {
+      method: "PATCH",
+      body: JSON.stringify(data),
+    });
+  },
+
+  /** Obiekty klienta szansy do wskazania (cudzy klient tylko po zgodnym NIP-ie). */
+  async objectOptions(params: { contractorId: number; nip?: string | null; excludeLeadId?: number | null }) {
+    const sp = new URLSearchParams({ contractorId: String(params.contractorId) });
+    if (params.nip) sp.set("nip", params.nip);
+    if (params.excludeLeadId) sp.set("excludeLeadId", String(params.excludeLeadId));
+    return request<ApiResponse<LeadObjectOption[]>>(`/leads/object-options?${sp.toString()}`);
+  },
+
+  /** Opiekun klienta/obiektu (admin albo `handlowy/wszystkie`). */
+  async setOwners(data: { contractorId?: number; objectId?: number; salespersonId: number | null }) {
+    return request<ApiResponse<{ contractorId?: number; objectId?: number; salespersonId: number | null }>>(
+      "/leads/owners",
+      { method: "PATCH", body: JSON.stringify(data) }
+    );
+  },
+
+  /** Szanse, oferty i zlecenia obiektu (handlowiec: tylko swoje). */
+  async byObject(objectId: number) {
+    return request<ApiResponse<SalesHistory>>(`/leads/by-object/${objectId}`);
+  },
+
+  async byContractor(contractorId: number) {
+    return request<ApiResponse<SalesHistory>>(`/leads/by-contractor/${contractorId}`);
   },
 
   /** Soft delete — szansa zostaje w koszu i da się ją przywrócić. */
@@ -10605,7 +11277,7 @@ export interface ContactInput {
   leadId?: number | null;
   objectId?: number | null;
   firstName?: string;
-  /** Wymagane przez backend razem z min. jednym powiązaniem. */
+  /** Backend wymaga imienia ALBO nazwiska (Faza 2) — puste nazwisko = "". */
   lastName: string;
   role?: string | null;
   phone?: string | null;

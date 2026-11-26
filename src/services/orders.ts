@@ -30,6 +30,15 @@ import {
   ValidationError,
 } from "../lib/validate.js";
 import Database from "better-sqlite3";
+import { MAX_CONTRACT_MONTHS, MAX_MONTHLY_NET, termDateError } from "../lib/term-limits.js";
+import { mapsUrlFromCoords, pinCoords, stripTrailingCity } from "../lib/maps-url.js";
+
+/** W3-3 (R4): data warunków w rozsądnym zakresie (te same granice co szansa/wygrana). */
+function termDate(v: string | null | undefined, label: string): string | null | undefined {
+  const e = termDateError(v, label, "start");
+  if (e) throw new ValidationError(e);
+  return v;
+}
 
 // Get raw SQLite instance for transactions
 const sqlite = (db as any).$client as Database.Database;
@@ -63,7 +72,11 @@ export function parseOrderFields(raw: unknown) {
     payerInvoiceEmail: parseEmail(b.payerInvoiceEmail, "E-mail do faktur"),
     objectName: parseString(b.objectName, { label: "Nazwa obiektu", max: STR.NAME }),
     objectKind: parseString(b.objectKind, { label: "Rodzaj obiektu", max: STR.SHORT }),
-    objectAddress: parseString(b.objectAddress, { label: "Adres obiektu", max: STR.ADDRESS }),
+    // QA W3 (B5): adres bez końcowego członu równego miastu („ul. X 7, Płock” + „Płock”).
+    objectAddress: stripTrailingCity(
+      parseString(b.objectAddress, { label: "Adres obiektu", max: STR.ADDRESS }),
+      typeof b.objectCity === "string" ? b.objectCity : null
+    ),
     objectCity: parseString(b.objectCity, { label: "Miejscowość obiektu", max: STR.SHORT }),
     objectLocationUrl: parseHttpUrl(b.objectLocationUrl, "Link do lokalizacji"),
     contactPerson: parseString(b.contactPerson, { label: "Osoba kontaktowa", max: STR.NAME }),
@@ -76,17 +89,18 @@ export function parseOrderFields(raw: unknown) {
     internetIncluded: parseBool(b.internetIncluded, "Internet w cenie"),
     interventionGroup: parseBool(b.interventionGroup, "Grupa interwencyjna"),
     videoReception: parseBool(b.videoReception, "Wideorecepcja"),
-    monthlyAmount: parseNumber(b.monthlyAmount, { label: "Abonament miesięczny", max: 10_000_000 }),
-    contractLengthMonths: parseNumber(b.contractLengthMonths, { label: "Długość umowy (mies.)", integer: true, max: 1200 }),
-    rentalAmount: parseNumber(b.rentalAmount, { label: "Dzierżawa", max: 10_000_000 }),
-    rentalLengthMonths: parseNumber(b.rentalLengthMonths, { label: "Długość dzierżawy (mies.)", integer: true, max: 1200 }),
+    // W3-3 (R4): wspólne granice warunków (src/lib/term-limits.ts) — wcześniej 1200 mies. i 10 mln.
+    monthlyAmount: parseNumber(b.monthlyAmount, { label: "Abonament miesięczny", max: MAX_MONTHLY_NET }),
+    contractLengthMonths: parseNumber(b.contractLengthMonths, { label: "Długość umowy (mies.)", integer: true, max: MAX_CONTRACT_MONTHS }),
+    rentalAmount: parseNumber(b.rentalAmount, { label: "Dzierżawa", max: MAX_MONTHLY_NET }),
+    rentalLengthMonths: parseNumber(b.rentalLengthMonths, { label: "Długość dzierżawy (mies.)", integer: true, max: MAX_CONTRACT_MONTHS }),
     invoiceIssuer: parseString(b.invoiceIssuer, { label: "Wystawca faktury", max: STR.NAME }),
     status: parseEnum(b.status, ORDER_STATUSES, "Status"),
     // Okresy usług zakładanego obiektu — zapisywane NA ZLECENIU (kolumna
     // `orders.object_services`), a nie tylko zużywane przy konwersji.
     objectServices: parseObjectServices(b.objectServices, "Usługi obiektu"),
-    serviceStartDate: parseDate(b.serviceStartDate, "Data rozpoczęcia usługi"),
-    installationStartDate: parseDate(b.installationStartDate, "Data rozpoczęcia montażu"),
+    serviceStartDate: termDate(parseDate(b.serviceStartDate, "Data rozpoczęcia usługi"), "Data rozpoczęcia usługi"),
+    installationStartDate: termDate(parseDate(b.installationStartDate, "Data rozpoczęcia montażu"), "Data rozpoczęcia montażu"),
     notes: parseString(b.notes, { label: "Uwagi", max: STR.NOTES, keepWhitespace: true }),
   };
 }
@@ -135,6 +149,8 @@ export function parseOrderInput(raw: unknown): OrderInput {
     interventionGroup: f.interventionGroup,
     videoReception: f.videoReception,
     monthlyAmount: f.monthlyAmount ?? undefined,
+    monthlyGi: parseNumber(b.monthlyGi, { label: "Abonament GI", max: MAX_MONTHLY_NET }) ?? undefined,
+    monthlyOfi: parseNumber(b.monthlyOfi, { label: "Abonament OFI", max: MAX_MONTHLY_NET }) ?? undefined,
     contractLengthMonths: f.contractLengthMonths ?? undefined,
     rentalAmount: f.rentalAmount ?? undefined,
     rentalLengthMonths: f.rentalLengthMonths ?? undefined,
@@ -163,6 +179,9 @@ export function parseOrderInput(raw: unknown): OrderInput {
     objectHasSswin: parseBool(b.objectHasSswin, "SSWiN"),
     objectHasVideoreception: parseBool(b.objectHasVideoreception, "Wideorecepcja obiektu"),
     objectHasOfi: parseBool(b.objectHasOfi, "OFI"),
+    objectHasVideoverification: parseBool(b.objectHasVideoverification, "Wideoweryfikacja obiektu"),
+    objectHasKd: parseBool(b.objectHasKd, "Kontrola dostępu obiektu"),
+    objectHasGi: parseBool(b.objectHasGi, "Grupa interwencyjna obiektu"),
     objectInstallationType: parseEnum(b.objectInstallationType, INSTALLATION_TYPES, "Typ instalacji"),
   };
 }
@@ -237,7 +256,13 @@ export function orderObjectServices(body: OrderInput): ObjectServiceInput[] {
   }
   if (body.objectHasSswin) out.push({ service: "sswin", startDate, endDate: null });
   if (body.objectHasVideoreception) out.push({ service: "wideorecepcja", startDate, endDate: null });
+  if (body.objectHasVideoverification) out.push({ service: "wideoweryfikacja", startDate, endDate: null });
+  if (body.objectHasKd) out.push({ service: "kd", startDate, endDate: null });
   if (body.objectHasOfi) out.push({ service: "ofi", startDate, endDate: null });
+  // Grupa interwencyjna jako usługa obiektu WYŁĄCZNIE z jawnej flagi — samo
+  // „Grupa interwencyjna? Tak” z formularza publicznego jej nie zakłada
+  // (zgadywanie usługi gorsze niż jej brak, src/routes/public.ts; pyt. 8 D2).
+  if (body.objectHasGi) out.push({ service: "gi", startDate, endDate: null });
   return out;
 }
 
@@ -284,20 +309,30 @@ export type CreateOrderResult =
     }
   | { ok: false; status: number; error: string };
 
+export type CreateOrderCoreResult =
+  | {
+      ok: true;
+      orderId: number;
+      orderNumber: string;
+      contractorId: number;
+      objectId: number;
+      createdContractor: boolean;
+      createdObject: boolean;
+    }
+  | { ok: false; status: number; error: string };
+
 /**
- * Core order-creation logic shared by the authenticated CRM route and the
- * public order-intake endpoint. Performs the same atomic transaction:
- *   1. create or reuse a contractor (by NIP),
- *   2. create or reuse an object (+ object_history row when created),
- *   3. insert the order with a generated ZL-YYYY-XXXXX number.
- *
- * Returns a discriminated result so callers can translate it into their own
- * response shape without leaking transaction details.
+ * Rdzeń zakładania zlecenia BEZ własnej transakcji — wołający MUSI ją otworzyć
+ * (`createOrderFromInput` niżej albo `db.transaction` w `POST /leads/:id/win`, które
+ * w tej samej transakcji zmienia też szansę i oferty). Ten sam better-sqlite3 pod
+ * spodem (`(db as any).$client`), więc surowe `sqlite.prepare` i drizzle widzą jedno
+ * połączenie. Porażka walidacji wraca jako `{ ok: false }` — rollback należy do
+ * wołającego. Wyjątki lecą wyżej.
  */
-export async function createOrderFromInput(
+export function createOrderInTransactionSync(
   body: OrderInput,
   options: { source?: "internal" | "public"; user?: ActivityUser } = {}
-): Promise<CreateOrderResult> {
+): CreateOrderCoreResult {
   const source = options.source ?? "internal";
 
   /*
@@ -353,410 +388,486 @@ export async function createOrderFromInput(
   const orderPeriods = orderObjectServices(body);
   const orderServicesJson = orderPeriods.length > 0 ? JSON.stringify(orderPeriods) : null;
 
-  // Use SQLite transaction for atomicity
-  // better-sqlite3 uses synchronous API
   let contractorId: number;
   let objectId: number;
   let createdContractor = false;
   let createdObject = false;
   let orderId: number;
+  /** Pinezka szansy (QA W3, B5) — współrzędne dla zakładanego obiektu, gdy link ich nie niesie. */
+  let leadPin: { mapsUrl: string | null; lat: number | null; lng: number | null } | null = null;
 
-  // Begin transaction
-  sqlite.exec("BEGIN TRANSACTION");
+  /*
+   * Step 0: SZANSA SPRZEDAŻY. Sprawdzamy ją W TRANSAKCJI, bo reguła „jedna
+   * szansa = jedno zlecenie” jest wyścigiem: dwa równoległe kliknięcia
+   * „Utwórz zlecenie” z tej samej karty przeszłyby kontrolę poza transakcją.
+   */
+  if (leadId !== undefined) {
+    const lead = sqlite
+      .prepare("SELECT id, title, order_id, salesperson_id, deleted_at, maps_url, lat, lng FROM leads WHERE id = ? LIMIT 1")
+      .get(leadId) as
+      | {
+          id: number;
+          title: string;
+          order_id: number | null;
+          salesperson_id: number | null;
+          deleted_at: string | null;
+          maps_url: string | null;
+          lat: number | null;
+          lng: number | null;
+        }
+      | undefined;
 
-  try {
-    /*
-     * Step 0: SZANSA SPRZEDAŻY. Sprawdzamy ją W TRANSAKCJI, bo reguła „jedna
-     * szansa = jedno zlecenie” jest wyścigiem: dwa równoległe kliknięcia
-     * „Utwórz zlecenie” z tej samej karty przeszłyby kontrolę poza transakcją.
-     */
-    if (leadId !== undefined) {
-      const lead = sqlite
-        .prepare("SELECT id, title, order_id, salesperson_id, deleted_at FROM leads WHERE id = ? LIMIT 1")
-        .get(leadId) as
-        | { id: number; title: string; order_id: number | null; salesperson_id: number | null; deleted_at: string | null }
-        | undefined;
+    if (!lead || lead.deleted_at) {
+      return { ok: false, status: 400, error: "Szansa sprzedaży nie istnieje" };
+    }
+    if (lead.order_id !== null) {
+      return {
+        ok: false,
+        status: 409,
+        error: `Szansa „${lead.title}” ma już zlecenie — otwórz istniejące zamiast zakładać drugie`,
+      };
+    }
+    // Handlowiec ze zlecenia ma pierwszeństwo; bez niego dziedziczy się
+    // właściciel szansy (to on ten lejek prowadzi).
+    if (salespersonId === undefined && lead.salesperson_id !== null) {
+      salespersonId = lead.salesperson_id;
+    }
+    leadPin = { mapsUrl: lead.maps_url, lat: lead.lat, lng: lead.lng };
+  }
 
-      if (!lead || lead.deleted_at) {
-        sqlite.exec("ROLLBACK");
-        return { ok: false, status: 400, error: "Szansa sprzedaży nie istnieje" };
-      }
-      if (lead.order_id !== null) {
-        sqlite.exec("ROLLBACK");
-        return {
-          ok: false,
-          status: 409,
-          error: `Szansa „${lead.title}” ma już zlecenie — otwórz istniejące zamiast zakładać drugie`,
-        };
-      }
-      // Handlowiec ze zlecenia ma pierwszeństwo; bez niego dziedziczy się
-      // właściciel szansy (to on ten lejek prowadzi).
-      if (salespersonId === undefined && lead.salesperson_id !== null) {
-        salespersonId = lead.salesperson_id;
-      }
+  // Step 1: Handle contractor (create new or use existing)
+  if (body.createContractor) {
+    // Check if NIP already exists (inside transaction for consistency)
+    const checkNipStmt = sqlite.prepare(
+      "SELECT id FROM contractors WHERE nip = ? LIMIT 1"
+    );
+    const existingContractor = checkNipStmt.get(normalizedNip);
+
+    if (existingContractor) {
+      return {
+        ok: false,
+        status: 409,
+        error:
+          "Contractor with this NIP already exists. Use the existing contractor instead.",
+      };
     }
 
-    // Step 1: Handle contractor (create new or use existing)
-    if (body.createContractor) {
-      // Check if NIP already exists (inside transaction for consistency)
-      const checkNipStmt = sqlite.prepare(
-        "SELECT id FROM contractors WHERE nip = ? LIMIT 1"
-      );
-      const existingContractor = checkNipStmt.get(normalizedNip);
-
-      if (existingContractor) {
-        sqlite.exec("ROLLBACK");
-        return {
-          ok: false,
-          status: 409,
-          error:
-            "Contractor with this NIP already exists. Use the existing contractor instead.",
-        };
-      }
-
-      // Create new contractor using raw SQL for transaction support
-      const insertContractorStmt = sqlite.prepare(`
-        INSERT INTO contractors (name, nip, address, city, postal_code, phone, email, contact_person, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
-      `);
-
-      const contractorInsert = insertContractorStmt.run(
-        body.payerName,
-        normalizedNip,
-        body.contractorAddress || null,
-        body.contractorCity || null,
-        body.contractorPostalCode || null,
-        body.contractorPhone || null,
-        body.contractorEmail || null,
-        body.contractorContactPerson || null
-      );
-
-      contractorId = Number(contractorInsert.lastInsertRowid);
-      createdContractor = true;
-    } else {
-      // Use existing contractor
-      if (!body.payerContractorId) {
-        sqlite.exec("ROLLBACK");
-        return {
-          ok: false,
-          status: 400,
-          error: "Contractor ID is required when not creating a new contractor",
-        };
-      }
-
-      // Verify contractor exists
-      const checkContractorStmt = sqlite.prepare(
-        "SELECT id, nip, name FROM contractors WHERE id = ? LIMIT 1"
-      );
-      const contractor = checkContractorStmt.get(body.payerContractorId) as
-        | { id: number; nip: string; name: string }
-        | undefined;
-
-      if (!contractor) {
-        sqlite.exec("ROLLBACK");
-        return {
-          ok: false,
-          status: 400,
-          error: "Selected contractor not found",
-        };
-      }
-
-      contractorId = body.payerContractorId;
-      // Migawka płatnika na zleceniu = dane WYBRANEGO kontrahenta, nie to, co
-      // przyszło w body — inaczej zlecenie nosiło NIP innej firmy niż jego FK.
-      normalizedNip = contractor.nip;
-      if (!body.payerName) body.payerName = contractor.name;
-    }
-
-    // Step 2: Handle object (create new or use existing)
-    if (body.createObject) {
-      // Create new object
-      // Usługi obiektu przepisujemy ze zlecenia JAKO OKRESY (`object_services`),
-      // a flagi `has_*` i `type` są z nich WYLICZANE — dokładnie tak, jak przy
-      // zapisie z kartoteki. Jawny `objectType` ze starszych klientów API ma
-      // pierwszeństwo tylko dla @deprecated kolumny `type`.
-      const periods = orderPeriods;
-      const objectServices = flagsFromServices(periods);
-      const objectCameraCount = objectServices.cameraCount;
-
-      const insertObjectStmt = sqlite.prepare(`
-        INSERT INTO objects (contractor_id, name, address, city, maps_url, expected_end_date, type, has_cameras, camera_count, has_sswin, has_videoreception, has_ofi, installation_type, status, department, monthly_zdw, monthly_ofi, monthly_rental, notes, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
-      `);
-
-      /*
-       * ROZBICIE ABONAMENTU ZE ZLECENIA. Zlecenie niesie JEDNĄ kwotę
-       * (`monthlyAmount`), a obiekt trzyma abonament rozbity na ZDW i OFI, więc
-       * kwotę trzeba przypisać do linii — tą samą regułą, co migracja 0082
-       * (src/lib/abonament-split.ts): decydują usługi zaznaczone na zleceniu.
-       *
-       * TODO: formularz zlecenia nie rozróżnia, ile z kwoty idzie za dozór, a ile
-       * za ochronę fizyczną. Zlecenie mieszane (OFI + kamery) trafia więc w
-       * całości na ZDW — do rozstrzygnięcia przez handlowca w kartotece. Docelowo
-       * formularz powinien przyjmować dwie kwoty; wtedy to miejsce znika.
-       */
-      const abonament = splitAbonament({
-        monthlyValue: body.monthlyAmount || null,
-        hasOfi: objectServices.hasOfi,
-        hasCameras: objectServices.hasCameras,
-        hasSswin: objectServices.hasSswin,
-        hasVideoreception: objectServices.hasVideoreception,
-      });
-
-      /*
-       * PRZEWIDYWANE ZAKOŃCZENIE OBIEKTU = start usługi + długość umowy. Liczymy
-       * je tylko wtedy, gdy zlecenie niesie OBA składniki — data wzięta z samej
-       * długości umowy (od „dziś”) byłaby zmyślona, a puste pole jest uczciwe.
-       */
-      const expectedEndDate =
-        body.serviceStartDate && body.contractLengthMonths
-          ? addMonths(body.serviceStartDate, body.contractLengthMonths)
-          : null;
-
-      const objectInsert = insertObjectStmt.run(
-        contractorId,
-        body.objectName,
-        body.objectAddress || null,
-        body.objectCity || null,
-        // Pinezka ze zlecenia trafia do kartoteki — dotąd link zostawał na
-        // zleceniu, a obiekt nie miał jak pokazać „Otwórz w Google Maps”.
-        body.objectLocationUrl || null,
-        expectedEndDate,
-        body.objectType ?? legacyObjectType(objectServices),
-        objectServices.hasCameras ? 1 : 0,
-        objectCameraCount,
-        objectServices.hasSswin ? 1 : 0,
-        objectServices.hasVideoreception ? 1 : 0,
-        objectServices.hasOfi ? 1 : 0,
-        body.objectInstallationType,
-        "pending",
-        "technical",
-        abonament.monthlyZdw,
-        abonament.monthlyOfi,
-        // Dzierżawa to trzecia część miesięcznego przychodu obiektu. Bez tej
-        // linii kwota ze zlecenia zostawała wyłącznie na zleceniu, a Analityka
-        // pokazywała zaniżony przychód obiektów ze sprzętem w najmie.
-        body.rentalAmount || null,
-        body.notes || null
-      );
-
-      objectId = Number(objectInsert.lastInsertRowid);
-      createdObject = true;
-
-      /*
-       * OKRESY USŁUG w tej samej transakcji, co obiekt. Blok chodzi na surowym
-       * better-sqlite3 (`sqlite.exec("BEGIN")` wyżej), ale drizzle dzieli z nim
-       * TO SAMO połączenie (`(db as any).$client`), więc sync flag niżej też
-       * jest objęty tą transakcją — obiekt bez okresów nie zdąży się pokazać.
-       */
-      const insertServiceStmt = sqlite.prepare(`
-        INSERT INTO object_services (object_id, service, start_date, end_date, camera_count, notes, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
-      `);
-      for (const p of periods) {
-        insertServiceStmt.run(
-          objectId,
-          p.service,
-          p.startDate,
-          p.endDate ?? null,
-          p.service === "kamery" ? p.cameraCount ?? null : null,
-          p.notes ?? null
-        );
-      }
-      // Flagi policzyliśmy już przy INSERT-cie; sync jest jedynym miejscem, które
-      // zna regułę cache'u, więc przechodzimy przez nie także tutaj.
-      if (periods.length > 0) syncObjectServiceFlags(db, objectId);
-
-      // Add history entry for the new object
-      const objectData = JSON.stringify({
-        id: objectId,
-        contractorId,
-        name: body.objectName,
-        hasCameras: objectServices.hasCameras,
-        hasSswin: objectServices.hasSswin,
-        hasVideoreception: objectServices.hasVideoreception,
-        hasOfi: objectServices.hasOfi,
-        cameraCount: objectCameraCount,
-        expectedEndDate,
-        services: periods.map((p) => ({
-          service: p.service,
-          startDate: p.startDate,
-          endDate: p.endDate ?? null,
-          cameraCount: p.service === "kamery" ? p.cameraCount ?? null : null,
-        })),
-        status: "pending",
-        department: "technical",
-      });
-
-      const insertHistoryStmt = sqlite.prepare(`
-        INSERT INTO object_history (object_id, action, description, new_value, created_at)
-        VALUES (?, ?, ?, ?, datetime('now'))
-      `);
-
-      // Opis zdradza pochodzenie: obiekt z anonimowego formularza ZDW czeka na
-      // weryfikację (status `pending`, dział techniczny) i handlowiec ma to widzieć.
-      insertHistoryStmt.run(
-        objectId,
-        "created",
-        source === "public"
-          ? "Utworzono z publicznego formularza ZDW (do weryfikacji)"
-          : "Utworzono z zlecenia montażu",
-        objectData
-      );
-    } else {
-      // Use existing object
-      if (!body.objectId) {
-        sqlite.exec("ROLLBACK");
-        return {
-          ok: false,
-          status: 400,
-          error: "Object ID is required when not creating a new object",
-        };
-      }
-
-      // Verify object exists
-      const checkObjectStmt = sqlite.prepare(
-        "SELECT id FROM objects WHERE id = ? LIMIT 1"
-      );
-      const object = checkObjectStmt.get(body.objectId);
-
-      if (!object) {
-        sqlite.exec("ROLLBACK");
-        return {
-          ok: false,
-          status: 400,
-          error: "Selected object not found",
-        };
-      }
-
-      objectId = body.objectId;
-    }
-
-    // Step 3: Create the order
-    const insertOrderStmt = sqlite.prepare(`
-      INSERT INTO orders (
-        order_number, requester_name, requester_phone, requester_email,
-        payer_name, payer_nip, payer_invoice_email, payer_contractor_id,
-        object_name, object_kind, object_address, object_city, object_location_url, object_id,
-        contact_person, contact_phone, contact_email,
-        is_camera_installation, camera_count, megaphone_count, vtools_offer_number,
-        internet_included, intervention_group, video_reception,
-        monthly_amount, contract_length_months, rental_amount, rental_length_months, invoice_issuer,
-        object_services,
-        lead_id, salesperson_id,
-        status, service_start_date, installation_start_date, notes, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+    // Create new contractor using raw SQL for transaction support
+    const insertContractorStmt = sqlite.prepare(`
+      INSERT INTO contractors (name, nip, address, city, postal_code, phone, email, contact_person, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
     `);
 
-    // generateOrderNumber() draws a random suffix, so two concurrent creates in
-    // the same year can collide on the orders.order_number UNIQUE constraint.
-    // Regenerate and retry a bounded number of times before giving up, so a
-    // birthday-paradox collision no longer surfaces as a 500 / rolled-back order.
-    let orderInsert: Database.RunResult | undefined;
-    // Numer, który faktycznie wszedł do bazy — potrzebny do wpisu w dzienniku
-    // szansy („Utworzono zlecenie ZL-… z szansy”).
-    let insertedNumber = "";
-    for (let attempt = 0; attempt < 10; attempt++) {
-      const orderNumber = generateOrderNumber();
-      try {
-        orderInsert = insertOrderStmt.run(
-          orderNumber,
-          body.requesterName,
-          body.requesterPhone,
-          body.requesterEmail,
-          body.payerName,
-          normalizedNip,
-          body.payerInvoiceEmail || null,
-          contractorId,
-          body.objectName,
-          body.objectKind ?? null,
-          body.objectAddress || null,
-          body.objectCity || null,
-          body.objectLocationUrl || null,
-          objectId,
-          body.contactPerson,
-          body.contactPhone,
-          body.contactEmail || null,
-          body.isCameraInstallation ? 1 : 0,
-          body.cameraCount || null,
-          body.megaphoneCount || null,
-          body.vtoolsOfferNumber || null,
-          body.internetIncluded ? 1 : 0,
-          body.interventionGroup ? 1 : 0,
-          body.videoReception ? 1 : 0,
-          body.monthlyAmount || null,
-          body.contractLengthMonths || null,
-          body.rentalAmount || null,
-          body.rentalLengthMonths || null,
-          body.invoiceIssuer || null,
-          // Zakres usług ZOSTAJE NA ZLECENIU (JSON) — niezależnie od tego, czy
-          // powstał z niego obiekt. Bez tego edycja zlecenia, jego szczegóły
-          // i mail nie mają skąd wziąć „Kamery 8 szt., od 2026-10-01”.
-          orderServicesJson,
-          leadId ?? null,
-          salespersonId ?? null,
-          body.status || "new",
-          body.serviceStartDate || null,
-          body.installationStartDate || null,
-          body.notes || null
-        );
-        insertedNumber = orderNumber;
-        break;
-      } catch (err) {
-        // A constraint violation aborts only this statement, not the
-        // surrounding transaction, so retrying with a fresh number is safe.
-        const code = (err as { code?: string }).code;
-        if (attempt < 9 && code === "SQLITE_CONSTRAINT_UNIQUE") {
-          continue;
-        }
-        throw err;
-      }
+    const contractorInsert = insertContractorStmt.run(
+      body.payerName,
+      normalizedNip,
+      body.contractorAddress || null,
+      body.contractorCity || null,
+      body.contractorPostalCode || null,
+      body.contractorPhone || null,
+      body.contractorEmail || null,
+      body.contractorContactPerson || null
+    );
+
+    contractorId = Number(contractorInsert.lastInsertRowid);
+    createdContractor = true;
+  } else {
+    // Use existing contractor
+    if (!body.payerContractorId) {
+      return {
+        ok: false,
+        status: 400,
+        error: "Contractor ID is required when not creating a new contractor",
+      };
     }
 
-    if (!orderInsert) {
-      throw new Error("Could not generate a unique order number");
+    // Verify contractor exists
+    const checkContractorStmt = sqlite.prepare(
+      "SELECT id, nip, name FROM contractors WHERE id = ? LIMIT 1"
+    );
+    const contractor = checkContractorStmt.get(body.payerContractorId) as
+      | { id: number; nip: string; name: string }
+      | undefined;
+
+    if (!contractor) {
+      return {
+        ok: false,
+        status: 400,
+        error: "Selected contractor not found",
+      };
     }
 
-    orderId = Number(orderInsert.lastInsertRowid);
+    contractorId = body.payerContractorId;
+    // Migawka płatnika na zleceniu = dane WYBRANEGO kontrahenta, nie to, co
+    // przyszło w body — inaczej zlecenie nosiło NIP innej firmy niż jego FK.
+    normalizedNip = contractor.nip;
+    // Nazwa też z kartoteki (przegląd Faz 0–1, D1): inna nazwa przy FK klienta A
+    // dawała zlecenie „Zupełnie Inna Firma SA” z NIP-em i FK klienta A.
+    body.payerName = contractor.name;
+  }
+
+  // Step 2: Handle object (create new or use existing)
+  if (body.createObject) {
+    // Create new object
+    // Usługi obiektu przepisujemy ze zlecenia JAKO OKRESY (`object_services`),
+    // a flagi `has_*` i `type` są z nich WYLICZANE — dokładnie tak, jak przy
+    // zapisie z kartoteki. Jawny `objectType` ze starszych klientów API ma
+    // pierwszeństwo tylko dla @deprecated kolumny `type`.
+    const periods = orderPeriods;
+    const objectServices = flagsFromServices(periods);
+    const objectCameraCount = objectServices.cameraCount;
 
     /*
-     * Step 4: LINK W DRUGĄ STRONĘ. Szansa dostaje numer zlecenia, a przy okazji
-     * kontrahenta i obiekt, jeśli ich jeszcze nie miała (`COALESCE` — zlecenie
-     * nie przepina szansy, która wskazuje już inną kartotekę). `last_activity_at`
-     * przesuwamy, bo założenie zlecenia to najmocniejsza aktywność, jaka się
-     * szansie może przydarzyć — inaczej lejek zaraz po wygranej zaczyna „gnić”.
+     * WSPÓŁRZĘDNE (QA W3, B5): obiekt z wygranej/zlecenia dostaje `latitude/longitude`
+     * — z linku pinezki (`@lat,lng`, `?q=lat,lng`), a gdy link ich nie niesie (krótki
+     * `maps.app.goo.gl`) albo pinezka szansy to same współrzędne — z szansy. Pinezkę
+     * szansy bierzemy tylko wtedy, gdy zlecenie nie wskazało innej lokalizacji.
      */
-    if (leadId !== undefined) {
-      sqlite
-        .prepare(
-          `UPDATE leads
-              SET order_id = ?,
-                  object_id = COALESCE(object_id, ?),
-                  contractor_id = COALESCE(contractor_id, ?),
-                  last_activity_at = datetime('now'),
-                  updated_at = datetime('now')
-            WHERE id = ?`
-        )
-        .run(orderId, objectId, contractorId, leadId);
+    let coords = pinCoords(body.objectLocationUrl, null, null);
+    if (!coords && leadPin && (!body.objectLocationUrl || body.objectLocationUrl === leadPin.mapsUrl)) {
+      coords = pinCoords(leadPin.mapsUrl, leadPin.lat, leadPin.lng);
+    }
+    const objectMapsUrl = body.objectLocationUrl || mapsUrlFromCoords(coords?.lat, coords?.lng);
 
-      /*
-       * Oś czasu szansy. `logActivity` chodzi po drizzle, ale drizzle dzieli
-       * z tym blokiem TO SAMO połączenie better-sqlite3 (`(db as any).$client`),
-       * więc wpis jest objęty tą samą transakcją, co zlecenie.
-       */
-      logActivity(db, {
-        entityType: "lead",
-        entityId: leadId,
-        objectId,
-        user: options.user ?? null,
-        action: "linked",
-        field: "order_id",
-        newValue: String(orderId),
-        summary: `Utworzono zlecenie ${insertedNumber} z szansy`,
-      });
+    const insertObjectStmt = sqlite.prepare(`
+      INSERT INTO objects (contractor_id, name, address, city, maps_url, latitude, longitude, expected_end_date, type, has_cameras, camera_count, has_sswin, has_videoreception, has_ofi, has_videoverification, has_kd, has_gi, object_kind, installation_type, status, department, monthly_zdw, monthly_ofi, monthly_gi, monthly_rental, notes, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+    `);
+
+    /*
+     * ROZBICIE ABONAMENTU ZE ZLECENIA. Zlecenie niesie JEDNĄ kwotę
+     * (`monthlyAmount`), a obiekt trzyma abonament rozbity na ZDW i OFI, więc
+     * kwotę trzeba przypisać do linii — tą samą regułą, co migracja 0082
+     * (src/lib/abonament-split.ts): decydują usługi zaznaczone na zleceniu.
+     *
+     * TODO: formularz zlecenia nie rozróżnia, ile z kwoty idzie za dozór, a ile
+     * za ochronę fizyczną. Zlecenie mieszane (OFI + kamery) trafia więc w
+     * całości na ZDW — do rozstrzygnięcia przez handlowca w kartotece. Docelowo
+     * formularz powinien przyjmować dwie kwoty; wtedy to miejsce znika.
+     */
+    let abonament = splitAbonament({
+      monthlyValue: body.monthlyAmount || null,
+      hasOfi: objectServices.hasOfi,
+      hasCameras: objectServices.hasCameras,
+      hasSswin: objectServices.hasSswin,
+      hasVideoreception: objectServices.hasVideoreception,
+      hasVideoverification: objectServices.hasVideoverification,
+      hasKd: objectServices.hasKd,
+      hasGi: objectServices.hasGi,
+    });
+    // W2-4 (R3): linie GI/OFI podane wprost (wygrana z oferty z sekcjami „gi”/„ofi”,
+    // formularz z osobną kwotą) — GI liczona niezależnie, ZDW = reszta łącznej kwoty.
+    if (body.monthlyGi != null || body.monthlyOfi != null) {
+      const gi = body.monthlyGi != null && body.monthlyGi > 0 ? body.monthlyGi : null;
+      const ofi = body.monthlyOfi != null && body.monthlyOfi > 0 ? body.monthlyOfi : null;
+      const rest = Math.round(((body.monthlyAmount ?? 0) - (gi ?? 0) - (ofi ?? 0)) * 100) / 100;
+      if (rest < 0) {
+        return { ok: false, status: 400, error: "Abonament łączny jest mniejszy niż suma linii GI i OFI" };
+      }
+      abonament = { ...abonament, monthlyZdw: rest > 0 ? rest : null, monthlyOfi: ofi, monthlyGi: gi };
     }
 
-    // Commit transaction
+    /*
+     * PRZEWIDYWANE ZAKOŃCZENIE OBIEKTU = start usługi + długość umowy. Liczymy
+     * je tylko wtedy, gdy zlecenie niesie OBA składniki — data wzięta z samej
+     * długości umowy (od „dziś”) byłaby zmyślona, a puste pole jest uczciwe.
+     */
+    const expectedEndDate =
+      body.serviceStartDate && body.contractLengthMonths
+        ? addMonths(body.serviceStartDate, body.contractLengthMonths)
+        : null;
+
+    const objectInsert = insertObjectStmt.run(
+      contractorId,
+      body.objectName,
+      body.objectAddress || null,
+      body.objectCity || null,
+      // Pinezka ze zlecenia trafia do kartoteki — dotąd link zostawał na
+      // zleceniu, a obiekt nie miał jak pokazać „Otwórz w Google Maps”.
+      objectMapsUrl || null,
+      coords?.lat ?? null,
+      coords?.lng ?? null,
+      expectedEndDate,
+      body.objectType ?? legacyObjectType(objectServices),
+      objectServices.hasCameras ? 1 : 0,
+      objectCameraCount,
+      objectServices.hasSswin ? 1 : 0,
+      objectServices.hasVideoreception ? 1 : 0,
+      objectServices.hasOfi ? 1 : 0,
+      objectServices.hasVideoverification ? 1 : 0,
+      objectServices.hasKd ? 1 : 0,
+      objectServices.hasGi ? 1 : 0,
+      // Rodzaj obiektu ze zlecenia (ten sam słownik, co szansa) trafia do kartoteki (Faza 2).
+      body.objectKind || null,
+      body.objectInstallationType,
+      "pending",
+      "technical",
+      abonament.monthlyZdw,
+      abonament.monthlyOfi,
+      abonament.monthlyGi ?? null,
+      // Dzierżawa to trzecia część miesięcznego przychodu obiektu. Bez tej
+      // linii kwota ze zlecenia zostawała wyłącznie na zleceniu, a Analityka
+      // pokazywała zaniżony przychód obiektów ze sprzętem w najmie.
+      body.rentalAmount || null,
+      body.notes || null
+    );
+
+    objectId = Number(objectInsert.lastInsertRowid);
+    createdObject = true;
+
+    /*
+     * OKRESY USŁUG w tej samej transakcji, co obiekt. Blok chodzi na surowym
+     * better-sqlite3 (`sqlite.exec("BEGIN")` wyżej), ale drizzle dzieli z nim
+     * TO SAMO połączenie (`(db as any).$client`), więc sync flag niżej też
+     * jest objęty tą transakcją — obiekt bez okresów nie zdąży się pokazać.
+     */
+    const insertServiceStmt = sqlite.prepare(`
+      INSERT INTO object_services (object_id, service, start_date, start_estimated, end_date, camera_count, notes, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+    `);
+    for (const p of periods) {
+      insertServiceStmt.run(
+        objectId,
+        p.service,
+        p.startDate,
+        // „Dziś (szacunkowo)” z szansy zostaje szacunkiem — analityka liczy takie
+        // starty osobno (Faza 0, pkt 9; wcześniej flaga ginęła i default 0 udawał datę realną).
+        p.startEstimated ? 1 : 0,
+        p.endDate ?? null,
+        p.service === "kamery" ? p.cameraCount ?? null : null,
+        p.notes ?? null
+      );
+    }
+    // Flagi policzyliśmy już przy INSERT-cie; sync jest jedynym miejscem, które
+    // zna regułę cache'u, więc przechodzimy przez nie także tutaj.
+    if (periods.length > 0) syncObjectServiceFlags(db, objectId);
+
+    // Add history entry for the new object
+    const objectData = JSON.stringify({
+      id: objectId,
+      contractorId,
+      name: body.objectName,
+      hasCameras: objectServices.hasCameras,
+      hasSswin: objectServices.hasSswin,
+      hasVideoreception: objectServices.hasVideoreception,
+      hasOfi: objectServices.hasOfi,
+      hasVideoverification: objectServices.hasVideoverification,
+      hasKd: objectServices.hasKd,
+      hasGi: objectServices.hasGi,
+      objectKind: body.objectKind || null,
+      cameraCount: objectCameraCount,
+      expectedEndDate,
+      services: periods.map((p) => ({
+        service: p.service,
+        startDate: p.startDate,
+        endDate: p.endDate ?? null,
+        cameraCount: p.service === "kamery" ? p.cameraCount ?? null : null,
+      })),
+      status: "pending",
+      department: "technical",
+    });
+
+    const insertHistoryStmt = sqlite.prepare(`
+      INSERT INTO object_history (object_id, action, description, new_value, created_at)
+      VALUES (?, ?, ?, ?, datetime('now'))
+    `);
+
+    // Opis zdradza pochodzenie: obiekt z anonimowego formularza ZDW czeka na
+    // weryfikację (status `pending`, dział techniczny) i handlowiec ma to widzieć.
+    insertHistoryStmt.run(
+      objectId,
+      "created",
+      source === "public"
+        ? "Utworzono z publicznego formularza ZDW (do weryfikacji)"
+        : "Utworzono z zlecenia montażu",
+      objectData
+    );
+  } else {
+    // Use existing object
+    if (!body.objectId) {
+      return {
+        ok: false,
+        status: 400,
+        error: "Object ID is required when not creating a new object",
+      };
+    }
+
+    // Verify object exists
+    const checkObjectStmt = sqlite.prepare(
+      "SELECT id FROM objects WHERE id = ? LIMIT 1"
+    );
+    const object = checkObjectStmt.get(body.objectId);
+
+    if (!object) {
+      return {
+        ok: false,
+        status: 400,
+        error: "Selected object not found",
+      };
+    }
+
+    objectId = body.objectId;
+  }
+
+  // Step 3: Create the order
+  const insertOrderStmt = sqlite.prepare(`
+    INSERT INTO orders (
+      order_number, requester_name, requester_phone, requester_email,
+      payer_name, payer_nip, payer_invoice_email, payer_contractor_id,
+      object_name, object_kind, object_address, object_city, object_location_url, object_id,
+      contact_person, contact_phone, contact_email,
+      is_camera_installation, camera_count, megaphone_count, vtools_offer_number,
+      internet_included, intervention_group, video_reception,
+      monthly_amount, contract_length_months, rental_amount, rental_length_months, invoice_issuer,
+      object_services,
+      lead_id, salesperson_id,
+      status, service_start_date, installation_start_date, notes, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+  `);
+
+  // generateOrderNumber() draws a random suffix, so two concurrent creates in
+  // the same year can collide on the orders.order_number UNIQUE constraint.
+  // Regenerate and retry a bounded number of times before giving up, so a
+  // birthday-paradox collision no longer surfaces as a 500 / rolled-back order.
+  let orderInsert: Database.RunResult | undefined;
+  // Numer, który faktycznie wszedł do bazy — potrzebny do wpisu w dzienniku
+  // szansy („Utworzono zlecenie ZL-… z szansy”).
+  let insertedNumber = "";
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const orderNumber = generateOrderNumber();
+    try {
+      orderInsert = insertOrderStmt.run(
+        orderNumber,
+        body.requesterName,
+        body.requesterPhone,
+        body.requesterEmail,
+        body.payerName,
+        normalizedNip,
+        body.payerInvoiceEmail || null,
+        contractorId,
+        body.objectName,
+        body.objectKind ?? null,
+        body.objectAddress || null,
+        body.objectCity || null,
+        body.objectLocationUrl || null,
+        objectId,
+        body.contactPerson,
+        body.contactPhone,
+        body.contactEmail || null,
+        body.isCameraInstallation ? 1 : 0,
+        body.cameraCount || null,
+        body.megaphoneCount || null,
+        body.vtoolsOfferNumber || null,
+        body.internetIncluded ? 1 : 0,
+        // Flagi zlecenia są też POCHODNĄ okresów (Faza 2, D2 M5): okres `gi`
+        // / `wideorecepcja` w zakresie usług zapala je, nawet gdy formularz ich nie wysłał.
+        body.interventionGroup || orderPeriods.some((p) => p.service === "gi") ? 1 : 0,
+        body.videoReception || orderPeriods.some((p) => p.service === "wideorecepcja") ? 1 : 0,
+        body.monthlyAmount || null,
+        body.contractLengthMonths || null,
+        body.rentalAmount || null,
+        body.rentalLengthMonths || null,
+        body.invoiceIssuer || null,
+        // Zakres usług ZOSTAJE NA ZLECENIU (JSON) — niezależnie od tego, czy
+        // powstał z niego obiekt. Bez tego edycja zlecenia, jego szczegóły
+        // i mail nie mają skąd wziąć „Kamery 8 szt., od 2026-10-01”.
+        orderServicesJson,
+        leadId ?? null,
+        salespersonId ?? null,
+        body.status || "new",
+        body.serviceStartDate || null,
+        body.installationStartDate || null,
+        body.notes || null
+      );
+      insertedNumber = orderNumber;
+      break;
+    } catch (err) {
+      // A constraint violation aborts only this statement, not the
+      // surrounding transaction, so retrying with a fresh number is safe.
+      const code = (err as { code?: string }).code;
+      if (attempt < 9 && code === "SQLITE_CONSTRAINT_UNIQUE") {
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  if (!orderInsert) {
+    throw new Error("Could not generate a unique order number");
+  }
+
+  orderId = Number(orderInsert.lastInsertRowid);
+
+  /*
+   * Step 4: LINK W DRUGĄ STRONĘ. Szansa dostaje numer zlecenia, a przy okazji
+   * kontrahenta i obiekt, jeśli ich jeszcze nie miała (`COALESCE` — zlecenie
+   * nie przepina szansy, która wskazuje już inną kartotekę). `last_activity_at`
+   * przesuwamy, bo założenie zlecenia to najmocniejsza aktywność, jaka się
+   * szansie może przydarzyć — inaczej lejek zaraz po wygranej zaczyna „gnić”.
+   */
+  if (leadId !== undefined) {
+    /*
+     * Obiekt dopinamy tylko wtedy, gdy szansa nie ma jeszcze klienta albo ma TEGO
+     * SAMEGO, co zlecenie (Faza 0, pkt 8). Szansa klienta B nie może dostać obiektu
+     * założonego pod kontrahentem A — 1 szansa = 1 obiekt jej własnego klienta.
+     */
+    sqlite
+      .prepare(
+        `UPDATE leads
+            SET order_id = ?,
+                object_id = CASE
+                  WHEN object_id IS NULL AND (contractor_id IS NULL OR contractor_id = ?) THEN ?
+                  ELSE object_id
+                END,
+                contractor_id = COALESCE(contractor_id, ?),
+                last_activity_at = datetime('now'),
+                updated_at = datetime('now')
+          WHERE id = ?`
+      )
+      .run(orderId, contractorId, objectId, contractorId, leadId);
+
+    /*
+     * Oś czasu szansy. `logActivity` chodzi po drizzle, ale drizzle dzieli
+     * z tym blokiem TO SAMO połączenie better-sqlite3 (`(db as any).$client`),
+     * więc wpis jest objęty tą samą transakcją, co zlecenie.
+     */
+    logActivity(db, {
+      entityType: "lead",
+      entityId: leadId,
+      objectId,
+      user: options.user ?? null,
+      action: "linked",
+      field: "order_id",
+      newValue: String(orderId),
+      summary: `Utworzono zlecenie ${insertedNumber} z szansy`,
+    });
+  }
+
+  return { ok: true, orderId, orderNumber: insertedNumber, contractorId, objectId, createdContractor, createdObject };
+}
+
+/**
+ * Core order-creation logic shared by the authenticated CRM route and the
+ * public order-intake endpoint. Performs the same atomic transaction:
+ *   1. create or reuse a contractor (by NIP),
+ *   2. create or reuse an object (+ object_history row when created),
+ *   3. insert the order with a generated ZL-YYYY-XXXXX number.
+ *
+ * Returns a discriminated result so callers can translate it into their own
+ * response shape without leaking transaction details.
+ */
+export async function createOrderFromInput(
+  body: OrderInput,
+  options: { source?: "internal" | "public"; user?: ActivityUser } = {}
+): Promise<CreateOrderResult> {
+  let core: CreateOrderCoreResult;
+  sqlite.exec("BEGIN TRANSACTION");
+  try {
+    core = createOrderInTransactionSync(body, options);
+    if (!core.ok) {
+      sqlite.exec("ROLLBACK");
+      return core;
+    }
     sqlite.exec("COMMIT");
   } catch (error) {
     // Rollback on any error
@@ -765,13 +876,13 @@ export async function createOrderFromInput(
   }
 
   // Fetch the created order using Drizzle for consistency (outside transaction)
-  const order = await fetchOrder(orderId);
+  const order = await fetchOrder(core.orderId);
 
   return {
     ok: true,
     order,
     orderNumber: order.orderNumber,
-    createdContractor,
-    createdObject,
+    createdContractor: core.createdContractor,
+    createdObject: core.createdObject,
   };
 }

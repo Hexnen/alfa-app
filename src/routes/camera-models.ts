@@ -89,7 +89,7 @@ app.post("/", async (c) => {
 });
 
 // Edycja szablonu
-app.put("/:id", async (c) => {
+app.put("/:id{[0-9]+}", async (c) => {
   const id = parseInt(c.req.param("id"));
   const existing = await db
     .select()
@@ -124,7 +124,7 @@ app.put("/:id", async (c) => {
 });
 
 // Usunięcie szablonu
-app.delete("/:id", async (c) => {
+app.delete("/:id{[0-9]+}", async (c) => {
   const id = parseInt(c.req.param("id"));
   const existing = await db
     .select()

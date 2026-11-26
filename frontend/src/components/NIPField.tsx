@@ -303,6 +303,9 @@ export function NIPField({
               onChangeRef.current(normalized, null);
             }}
             placeholder="123-456-78-90"
+            // Telefon: klawiatura cyfrowa (QA D12); kreski dokłada `autoFormatNIP`.
+            inputMode="numeric"
+            autoComplete="off"
             maxLength={13}
             disabled={disabled}
             className={`pr-10 ${

@@ -216,7 +216,10 @@ export interface ReverseGeocodeHit {
   street: string;
   /** Miasto osobno, bo CRM trzyma je w oddzielnej kolumnie. */
   city: string;
-  /** Pełna linia „ulica, miasto, województwo” — podgląd i mapa w zleceniu. */
+  /**
+   * Czysta linia „ulica nr, miasto” — BEZ województwa i kraju (Faza 2: to trafia
+   * do pola adresu szansy/zlecenia, a województwo tylko zaśmiecało adres).
+   */
   display: string;
 }
 
@@ -241,16 +244,13 @@ export async function reverseGeocode(
     const house = a.house_number || "";
     const city =
       a.city || a.town || a.village || a.municipality || a.hamlet || a.county || "";
-    // Nominatim zwraca „województwo mazowieckie" — zostawiamy samo „mazowieckie".
-    const voivodeship = (a.state || "").replace(/^województwo\s+/i, "");
-
     const street =
       polishStreet(road, house) ||
       (typeof data?.display_name === "string"
         ? data.display_name.split(",")[0].trim()
         : "");
 
-    return { street, city, display: [street, city, voivodeship].filter(Boolean).join(", ") };
+    return { street, city, display: [street, city].filter(Boolean).join(", ") };
   } catch {
     return null;
   }

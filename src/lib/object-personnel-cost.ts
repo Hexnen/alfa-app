@@ -70,6 +70,7 @@
  * │ (`hr_hours.department_id`); działy spoza puli są kosztem ogólnym.            │
  * └────────────────────────────────────────────────────────────────────────────┘
  */
+import { SERVICE_REGISTRY } from "./service-registry.js";
 import { db, schema } from "../db/index.js";
 import { sql } from "drizzle-orm";
 import type { HrContract, HrHours, HrPayroll } from "../db/schema.js";
@@ -148,6 +149,9 @@ export interface ObjectServices {
   hasCameras: boolean;
   cameraCount: number | null;
   hasVideoreception: boolean;
+  /** Faza 2: usługi CMA z rejestru (opcjonalne — starsi wołający ich nie znają). */
+  hasVideoverification?: boolean;
+  hasKd?: boolean;
 }
 
 /**
@@ -170,11 +174,16 @@ export const CMA_DENOMINATOR_STATUSES = ["active", "in_progress"] as const;
  * raportowany w `cma.objectsMissingCameraCount`, żeby zaniżony koszt był WIDOCZNY.
  */
 export function serviceUnits(o: ObjectServices): number {
-  return (
-    (o.hasSswin ? 1 : 0) +
-    (o.hasVideoreception ? 1 : 0) +
-    (o.hasCameras ? (o.cameraCount ?? 0) : 0)
-  );
+  // Wagi z rejestru usług (src/lib/service-registry.ts): usługi CMA po 1,
+  // kamery po sztuce. Wideoweryfikacja i KD (Faza 2) obsługuje CMA — liczą się jak SSWiN.
+  let units = 0;
+  const flags = o as unknown as Record<string, boolean | undefined>;
+  for (const d of SERVICE_REGISTRY) {
+    if (!flags[d.flag]) continue;
+    if (d.cmaWeight === "perCamera") units += o.cameraCount ?? 0;
+    else units += d.cmaWeight;
+  }
+  return units;
 }
 
 /**
@@ -483,6 +492,8 @@ function computeWindow(window: CostWindow, now = new Date()): WindowComputation 
       hasCameras: schema.objects.hasCameras,
       cameraCount: schema.objects.cameraCount,
       hasVideoreception: schema.objects.hasVideoreception,
+      hasVideoverification: schema.objects.hasVideoverification,
+      hasKd: schema.objects.hasKd,
     })
     .from(schema.objects)
     .all();
@@ -542,6 +553,8 @@ function computeWindow(window: CostWindow, now = new Date()): WindowComputation 
             hasCameras: o.hasCameras,
             cameraCount: o.cameraCount,
             hasVideoreception: o.hasVideoreception,
+            hasVideoverification: o.hasVideoverification,
+            hasKd: o.hasKd,
           };
       const u = serviceUnits(s);
       if (s.hasCameras && s.cameraCount == null) missingCameraCount++;
@@ -997,7 +1010,7 @@ const FINGERPRINT_SQL = sql`select
   (select count(*) from hr_departments) as d_cnt,
   (select coalesce(max(updated_at), '') from objects) as ob_max,
   (select count(*) from objects) as ob_cnt,
-  (select coalesce(sum(has_sswin + 2 * has_cameras + 4 * has_videoreception), 0) from objects) as ob_svc,
+  (select coalesce(sum(has_sswin + 2 * has_cameras + 4 * has_videoreception + 8 * has_videoverification + 16 * has_kd), 0) from objects) as ob_svc,
   (select coalesce(sum(coalesce(camera_count, 0)), 0) from objects) as ob_cam,
   (select count(camera_count) from objects) as ob_cam_known,
   (select count(*) from objects where status in ('active', 'in_progress')) as ob_scope,

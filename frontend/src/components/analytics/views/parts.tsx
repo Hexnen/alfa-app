@@ -110,7 +110,7 @@ export function PersonnelFootnote({
   const mapped = personnel.mappedObjects > 0;
   // W przekroju „OFI" udział w puli CMA w kosztach NIE SIEDZI, więc przypis o
   // podziale puli byłby opisem liczby, której na ekranie nie ma.
-  const cma = service === "ofi" ? null : cmaNote(personnel);
+  const cma = service === "ofi" || service === "gi" ? null : cmaNote(personnel);
   const missingCameras = personnel.cma.objectsMissingCameraCount;
 
   return (
@@ -120,14 +120,18 @@ export function PersonnelFootnote({
           Widok zawężony do linii <strong>{SERVICE_LABELS[service]}</strong>
           {service === "ofi"
             ? " (obiekty z ochroną fizyczną). Koszt osobowy to wyłącznie wypłaty za godziny przepracowane na obiekcie — udział w puli centrum monitorowania należy do ZDV."
-            : " (obiekty z kamerami, SSWiN-em albo wideorecepcją). Koszt osobowy to wyłącznie udział w puli centrum monitorowania — wypłaty wartowników należą do OFI."}{" "}
+            : service === "gi"
+              ? " (obiekty z grupą interwencyjną). Koszt osobowy po naszej stronie nie występuje — podjazdy realizuje podwykonawca."
+              : " (obiekty z usługą centrum monitorowania: kamery, SSWiN, wideorecepcja, wideoweryfikacja, kontrola dostępu). Koszt osobowy to wyłącznie udział w puli centrum monitorowania — wypłaty wartowników należą do OFI."}{" "}
           {service === "ofi"
             ? "Przychód to abonament OFI."
-            : "Przychód to abonament ZDW plus dzierżawa sprzętu (dzierżawiony sprzęt to sprzęt monitoringu)."}{" "}
-          Koszt pozostały zostaje w całości po obu stronach: kartoteka trzyma
-          jedną kwotę kosztu na obiekt. Obiekt z obiema usługami liczy się w
-          OBU przekrojach, ale swoją częścią abonamentu — dlatego przychód
-          „ZDV” + „OFI” równa się całości firmy, a liczba obiektów nie.
+            : service === "gi"
+              ? "Przychód to abonament GI (osobna linia)."
+              : "Przychód to abonament ZDW plus dzierżawa sprzętu (dzierżawiony sprzęt to sprzęt monitoringu)."}{" "}
+          Koszt pozostały zostaje w całości w każdym przekroju: kartoteka trzyma
+          jedną kwotę kosztu na obiekt. Obiekt z kilkoma liniami liczy się w
+          każdym ich przekroju, ale swoją częścią abonamentu — dlatego przychód
+          „ZDV” + „OFI” + „GI” równa się całości firmy, a liczba obiektów nie.
         </p>
       )}
       {mapped ? (

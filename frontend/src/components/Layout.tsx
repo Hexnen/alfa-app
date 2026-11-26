@@ -32,7 +32,7 @@ import { cn } from "@/lib/utils";
 import { Button } from "./ui/button";
 import { tip } from "./ui/tooltip";
 import { useAuth } from "@/auth/AuthProvider";
-import { usePerms, TABS } from "@/auth/permissions";
+import { usePerms, TABS, homePathFor } from "@/auth/permissions";
 import { initials } from "@/lib/calendar-labels";
 import { APP_VERSION } from "@/lib/version";
 
@@ -531,7 +531,9 @@ export function Layout({ children }: LayoutProps) {
   };
   // Dashboard ("/") oraz ścieżki nieobjęte katalogiem są zawsze widoczne.
   const canSee = (href: string): boolean => {
-    if (href === "/") return true;
+    // Konto bez kartoteki (handlowiec) i tak trafia z „/” na swój pulpit (QA W8) —
+    // pozycja „Dashboard” byłaby dla niego tylko okrężną drogą.
+    if (href === "/") return homePathFor(perms.user) === "/";
     const key = keyFor(href);
     return key ? perms.canView(key) : true;
   };

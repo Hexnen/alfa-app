@@ -12,21 +12,32 @@
  *    podpowiada nazwę, a `GET /leads/nip-check/:nip` mówi, czy klient jest już
  *    w kartotece (wtedy szansa idzie do niego, zamiast dublować prospekta) i czy
  *    ktoś nie prowadzi już z nim otwartej szansy (duplikaty, P2-1). Ten endpoint
- *    działa PONAD widocznością „tylko swoje” i oddaje minimum (id, nazwa, miasto).
- *  - Osoba prywatna (np. dom prywatny) — bez NIP-u, tylko nazwa i telefon.
+ *    działa PONAD widocznością „tylko swoje” i oddaje minimum (id, nazwa, miasto,
+ *    opiekun klienta).
+ *  - Klient TYLKO po NIP-ie (decyzja 2026-11-26) — „Osoba prywatna” zniknęła.
+ *
+ * Obiekt (Faza 1): klient z kartoteki → wybór „Nowy obiekt / Istniejący obiekt”
+ * (lista z `GET /leads/object-options`, z ostrzeżeniem o otwartej szansie na
+ * ten sam obiekt). Szansa na istniejący obiekt przy wygranej nie zakłada nowego.
  *
  * Opiekun nowej szansy = handlowiec zalogowanego konta; wskazać innego może tylko
  * kierownik/admin (`handlowy/wszystkie`). Backend wymusza to samo.
  *
  * „Szansa (%)” zniknęło — ważony MRR liczy się z wagi etapu (`LEAD_STAGE_WEIGHT`).
+ *
+ * Faza 2 (docs/PIPELINE-FAZA-2-KONTRAKT.md): usługi z rejestru (`@/lib/serviceRegistry`),
+ * rodzaj szansy wynika z wyboru obiektu (nowy → „nowy obiekt”, istniejący →
+ * „rozbudowa”/„odnowienie”), liczba kamer tylko przy kamerach, siedziba prospekta
+ * z wykazu VAT (`nip-check?registry=1`), a ustalenia pod zlecenie (typ instalacji,
+ * start, umowa, kontakt na obiekcie, e-mail do faktur) w zwiniętej sekcji „Do zlecenia”.
+ * Żadne z tych pól nie jest tu wymagane — braki pokaże panel „Co dalej” (bramki R2).
  */
-import { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, Building2, Handshake, Loader2, MapPin, SlidersHorizontal, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { AlertTriangle, Building2, Camera, ClipboardList, Handshake, Loader2, MapPin, Pencil, Plus, SlidersHorizontal, UserRound, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
-import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -51,14 +62,19 @@ import {
   leadsApi,
   salespersonName,
   type CompanyData,
+  type Contact,
   type Lead,
   type LeadInput,
+  type LeadLostReason,
   type LeadNipCheck,
+  type LeadObjectOption,
   type LeadService,
   type LeadSource,
   type LeadStage,
   type SalespersonCatalogEntry,
+  type ReadinessItem,
 } from "@/lib/api";
+import { stageGateOf } from "@/lib/leadReadiness";
 import { parseCoords } from "@/lib/maps-url";
 import { normalizeNIP, validateNIP } from "@/lib/nip";
 import { OBJECT_KINDS } from "@/lib/orderIntakeSteps";
@@ -69,9 +85,18 @@ import {
   LEAD_SOURCE_LABELS,
   LEAD_STAGES,
   LEAD_STAGE_META,
+  LOST_REASONS,
+  LOST_REASON_LABELS,
 } from "@/lib/sales-labels";
 import { pillClass } from "@/lib/calendar-labels";
-import { cn } from "@/lib/utils";
+import { cn, joinAddress } from "@/lib/utils";
+import {
+  LEAD_KIND_LABELS,
+  SERVICE_BY_KEY,
+  serviceLabel,
+  type InstallationType,
+  type LeadKind,
+} from "@/lib/serviceRegistry";
 
 export type LeadDialogMode = "create" | "edit";
 
@@ -84,6 +109,22 @@ const numOrNull = (v: string): number | null => {
 
 const Req = () => <span className="text-red-500">*</span>;
 
+const intOrNull = (v: string): number | null => {
+  const t = v.trim();
+  if (!t) return null;
+  const n = Number(t);
+  return Number.isInteger(n) ? n : NaN;
+};
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/** Dane z góry dla „Nowa szansa” z karty obiektu/kontrahenta. */
+export interface LeadDialogPrefill {
+  contractor?: { id: number; name: string; nip?: string | null; city?: string | null };
+  objectId?: number | null;
+  title?: string;
+}
+
 export function LeadDialog({
   open,
   mode,
@@ -91,6 +132,7 @@ export function LeadDialog({
   defaultStage,
   stageOverride,
   defaultSalespersonId,
+  prefill,
   onClose,
   onSaved,
 }: {
@@ -107,28 +149,55 @@ export function LeadDialog({
   stageOverride?: LeadStage;
   /** Handlowiec zalogowanego konta — nowa szansa trafia do niego. */
   defaultSalespersonId?: number | null;
+  /** Klient (i obiekt) wypełnione z góry — wejście z karty obiektu albo kontrahenta. */
+  prefill?: LeadDialogPrefill;
   onClose: () => void;
   onSaved: (lead: Lead) => void;
 }) {
   const { seesAll, salespersonId: mySalespersonId } = useSalesScope();
   const ownSid = mySalespersonId ?? defaultSalespersonId ?? null;
 
-  const [title, setTitle] = useState(lead?.title ?? "");
-  const [stage, setStage] = useState<LeadStage>(stageOverride ?? lead?.stage ?? defaultStage ?? "nowy");
+  const [title, setTitle] = useState(lead?.title ?? prefill?.title ?? "");
+  const [stage, setStage] = useState<LeadStage>(() => {
+    const initial = stageOverride ?? lead?.stage ?? defaultStage ?? "nowy";
+    // „Wygrany” tylko przez arkusz wygranej — dialog nigdy na nim nie startuje dla szansy otwartej.
+    return initial === "wygrany" && lead?.stage !== "wygrany" ? "nowy" : initial;
+  });
   const [source, setSource] = useState<LeadSource | "none">(lead?.source ?? "none");
+  /*
+   * Etapy w selekcie: „Wygrany” ustawia wyłącznie przycisk „Wygrana” (arkusz wygranej
+   * zakłada/podpina obiekt), więc w edycji go nie ma — chyba że szansa już na nim
+   * jest (zapis bez zmiany etapu). „Przegrany” wymaga powodu, jak w PATCH /stage.
+   */
+  const stageOptions = LEAD_STAGES.filter((s) => s !== "wygrany" || lead?.stage === "wygrany");
+  const [lostReason, setLostReason] = useState<LeadLostReason | "">("");
+  const [lostNote, setLostNote] = useState("");
+  const needsLostReason = stage === "przegrany" && lead?.stage !== "przegrany";
 
   // --- klient -----------------------------------------------------------------
   /** Kontrahent z kartoteki, pod który idzie szansa (z edycji albo z NIP-u). */
   const [contractor, setContractor] = useState<{ id: number; name: string; city: string | null } | null>(
-    lead?.contractorId ? { id: lead.contractorId, name: lead.contractorName ?? lead.clientLabel, city: null } : null
+    lead?.contractorId
+      ? { id: lead.contractorId, name: lead.contractorName ?? lead.clientLabel, city: null }
+      : prefill?.contractor
+        ? { id: prefill.contractor.id, name: prefill.contractor.name, city: prefill.contractor.city ?? null }
+        : null
   );
-  const [nip, setNip] = useState(lead?.prospectNip ?? "");
-  const [privatePerson, setPrivatePerson] = useState(false);
+  const [nip, setNip] = useState(lead?.prospectNip ?? prefill?.contractor?.nip ?? "");
   const [prospectName, setProspectName] = useState(lead?.prospectName ?? "");
   const [prospectPhone, setProspectPhone] = useState(lead?.prospectPhone ?? "");
   const [prospectEmail, setProspectEmail] = useState(lead?.prospectEmail ?? "");
+  /** Nowa szansa: „z kim rozmawiasz” — od razu osoba kontaktowa (R2 [zm. 1], UX W4). */
+  const [contactName, setContactName] = useState("");
   const [nipCheck, setNipCheck] = useState<LeadNipCheck | null>(null);
   const [nipChecking, setNipChecking] = useState(false);
+
+  // --- obiekt z kartoteki (Faza 1) ---------------------------------------------
+  const initialObjectId = lead?.objectId ?? prefill?.objectId ?? null;
+  const [objectMode, setObjectMode] = useState<"new" | "existing">(initialObjectId ? "existing" : "new");
+  const [objectId, setObjectId] = useState<number | null>(initialObjectId);
+  const [objectOptions, setObjectOptions] = useState<LeadObjectOption[] | null>(null);
+  const [objectOptionsError, setObjectOptionsError] = useState<string | null>(null);
 
   // --- obiekt i wartość ---------------------------------------------------------
   const [objectKind, setObjectKind] = useState(lead?.objectKind ?? "");
@@ -144,6 +213,30 @@ export function LeadDialog({
   );
   const [notes, setNotes] = useState(lead?.notes ?? "");
 
+  // --- Faza 2: rodzaj szansy i ustalenia pod zlecenie ----------------------------
+  /** Rodzaj przy istniejącym obiekcie; przy nowym zawsze „nowy_obiekt”. */
+  const [existingKind, setExistingKind] = useState<Exclude<LeadKind, "nowy_obiekt">>(
+    lead?.kind === "odnowienie" ? "odnowienie" : "rozbudowa"
+  );
+  const [plannedObjectName, setPlannedObjectName] = useState(lead?.plannedObjectName ?? "");
+  const [cameraCount, setCameraCount] = useState(lead?.cameraCount != null ? String(lead.cameraCount) : "");
+  const [installationType, setInstallationType] = useState<InstallationType | "">(lead?.installationType ?? "");
+  const [serviceStartDate, setServiceStartDate] = useState(lead?.serviceStartDate ?? "");
+  const [contractMonths, setContractMonths] = useState(lead?.contractMonths != null ? String(lead.contractMonths) : "");
+  const [invoiceEmail, setInvoiceEmail] = useState(lead?.invoiceEmail ?? "");
+  const [siteContactId, setSiteContactId] = useState<number | null>(lead?.siteContactId ?? null);
+  const [orderOpen, setOrderOpen] = useState(false);
+  /** Kontakty szansy i jej klienta — są tylko w edycji z karty (`LeadDetail.contacts`). */
+  const leadContacts: Contact[] | null =
+    lead && "contacts" in lead && Array.isArray((lead as { contacts?: unknown }).contacts)
+      ? ((lead as { contacts: Contact[] }).contacts ?? []).filter((c) => c.active !== false)
+      : null;
+  // Siedziba prospekta (wykaz VAT albo ręcznie) — backend i tak dociągnie ją sam, gdy pusta.
+  const [prospectAddress, setProspectAddress] = useState(lead?.prospectAddress ?? "");
+  const [prospectPostalCode, setProspectPostalCode] = useState(lead?.prospectPostalCode ?? "");
+  const [prospectCity, setProspectCity] = useState(lead?.prospectCity ?? "");
+  const [hqEdit, setHqEdit] = useState(false);
+
   const locationRequired = LEAD_LOCATION_REQUIRED_STAGES.includes(stage);
   const [mapOpen, setMapOpen] = useState(locationRequired && !lead?.mapsUrl);
   const [moreOpen, setMoreOpen] = useState(false);
@@ -151,6 +244,8 @@ export function LeadDialog({
   const [salespeople, setSalespeople] = useState<SalespersonCatalogEntry[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** Braki z odmowy bramki (400 STAGE_GATE) — lista pól zamiast jednego zdania. */
+  const [gateItems, setGateItems] = useState<ReadinessItem[] | null>(null);
 
   // Wybór opiekuna: kierownik/admin zawsze, zwykły handlowiec tylko w edycji
   // (przekazanie szansy koledze) — nowa szansa zawsze idzie na niego.
@@ -171,7 +266,7 @@ export function LeadDialog({
   const normalizedNip = normalizeNIP(nip);
   const nipValid = validateNIP(normalizedNip);
   useEffect(() => {
-    if (!open || privatePerson || !nipValid) {
+    if (!open || !nipValid) {
       setNipCheck(null);
       setNipChecking(false);
       return;
@@ -180,7 +275,7 @@ export function LeadDialog({
     setNipChecking(true);
     const t = setTimeout(() => {
       leadsApi
-        .nipCheck(normalizedNip, lead?.id)
+        .nipCheck(normalizedNip, lead?.id, { registry: true })
         .then((res) => {
           if (cancelled) return;
           const data = res.data ?? null;
@@ -188,6 +283,13 @@ export function LeadDialog({
           // Klient jest w kartotece → szansa idzie do niego (bez dublowania prospekta).
           if (data?.contractor) {
             setContractor({ id: data.contractor.id, name: data.contractor.name, city: data.contractor.city });
+          } else if (data?.registry) {
+            // Prospekt: nazwa i siedziba z wykazu VAT — tylko w puste pola (nie nadpisujemy ręcznych).
+            const reg = data.registry;
+            setProspectName((n) => (n.trim() ? n : reg.name));
+            setProspectAddress((a) => (a.trim() ? a : reg.address ?? ""));
+            setProspectPostalCode((pc) => (pc.trim() ? pc : reg.postalCode ?? ""));
+            setProspectCity((c) => (c.trim() ? c : reg.city ?? ""));
           }
         })
         .catch(() => !cancelled && setNipCheck(null))
@@ -197,7 +299,37 @@ export function LeadDialog({
       cancelled = true;
       clearTimeout(t);
     };
-  }, [open, privatePerson, nipValid, normalizedNip, lead?.id]);
+  }, [open, nipValid, normalizedNip, lead?.id]);
+
+  // Klient z kartoteki → jego obiekty do wyboru (cudzy klient tylko po zgodnym NIP-ie).
+  const contractorId = contractor?.id ?? null;
+  useEffect(() => {
+    if (!open || contractorId == null) {
+      setObjectOptions(null);
+      setObjectOptionsError(null);
+      return;
+    }
+    let cancelled = false;
+    leadsApi
+      .objectOptions({ contractorId, nip: nipValid ? normalizedNip : null, excludeLeadId: lead?.id ?? null })
+      .then((res) => {
+        if (cancelled) return;
+        setObjectOptions(res.data ?? []);
+        setObjectOptionsError(null);
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        setObjectOptions(null);
+        setObjectOptionsError(
+          e instanceof Error && (e as { status?: number }).status !== 404
+            ? e.message
+            : "Nie udało się pobrać obiektów klienta."
+        );
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, contractorId, nipValid, normalizedNip, lead?.id]);
 
   const toggleService = (s: LeadService) =>
     setServices((list) => (list.includes(s) ? list.filter((x) => x !== s) : [...list, s]));
@@ -212,57 +344,138 @@ export function LeadDialog({
     setContractor(null);
     setNip("");
     setNipCheck(null);
+    setObjectMode("new");
+    setObjectId(null);
   };
+
+  const selectedObject = objectOptions?.find((o) => o.id === objectId) ?? null;
+  const existingObject = contractor != null && objectMode === "existing";
+  const pickObject = (o: LeadObjectOption) => {
+    setObjectId(o.id);
+    // Adres z kartoteki obiektu — handlowiec nie przepisuje tego, co już jest.
+    if (!address.trim() && o.address) setAddress(o.address);
+    if (!city.trim() && o.city) setCity(o.city);
+    // Pinezka z kartoteki (gdy backend ją podaje) — bez ponownego klikania w mapę.
+    if (!mapsUrl.trim() && o.mapsUrl) setMapsUrl(o.mapsUrl);
+    if (!title.trim() && mode === "create") setTitle(o.name);
+    if (mode === "create") {
+      // Rozbudowa/odnowienie zaczyna od tego, co obiekt już ma (QA D7): usługi
+      // z kartoteki, kamery „łącznie” = stan dzisiejszy, rodzaj obiektu.
+      if (services.length === 0 && o.services.length) setServices(o.services as LeadService[]);
+      if (!cameraCount.trim() && o.cameraCount != null) setCameraCount(String(o.cameraCount));
+      if (!objectKind && o.objectKind) setObjectKind(o.objectKind);
+    }
+  };
+  /*
+   * Biuro (bez własnego rekordu handlowca) zakłada szansę na obiekcie z opiekunem —
+   * domyślnie idzie na opiekuna obiektu/klienta, nie „bez handlowca” (QA W4).
+   * Lista handlowców przychodzi asynchronicznie, więc dopasowanie w efekcie.
+   */
+  useEffect(() => {
+    if (mode !== "create" || !canPickSalesperson || salespersonId != null || !selectedObject?.salespersonName) return;
+    const want = selectedObject.salespersonName.trim().toLocaleLowerCase("pl");
+    const hit = salespeople.find((sp) => `${sp.firstName} ${sp.lastName}`.trim().toLocaleLowerCase("pl") === want);
+    if (hit) setSalespersonId(hit.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mode, canPickSalesperson, selectedObject?.id, salespeople]);
+  /*
+   * „Nowa szansa” z karty obiektu przychodzi z gotowym `objectId` — wybór nie
+   * przechodził przez `pickObject`, więc chipy usług, rodzaj i pinezka zostawały
+   * puste (QA D7). Raz, gdy dojdzie lista obiektów klienta.
+   */
+  const prefillApplied = useRef(false);
+  useEffect(() => {
+    if (prefillApplied.current || mode !== "create" || !prefill?.objectId || !objectOptions) return;
+    const o = objectOptions.find((x) => x.id === prefill.objectId);
+    if (!o) return;
+    prefillApplied.current = true;
+    pickObject(o);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [objectOptions, mode, prefill?.objectId]);
+  const ownerName = nipCheck?.contractor?.salespersonName ?? null;
 
   const fillFromRegistry = (company: CompanyData) => {
     setProspectName(company.name);
+    setProspectAddress(company.address ?? "");
+    setProspectPostalCode(company.postalCode ?? "");
+    setProspectCity(company.city ?? "");
   };
+
+  const kind: LeadKind = existingObject ? existingKind : "nowy_obiekt";
+  const hasCameras = services.includes("kamery");
+  const hasSubscription = services.some((s) => SERVICE_BY_KEY[s]?.subscription);
+  const hqLine = [prospectAddress.trim(), [prospectPostalCode.trim(), prospectCity.trim()].filter(Boolean).join(" ")]
+    .filter(Boolean)
+    .join(", ");
+  const siteContactLabel = (c: Contact) =>
+    c.fullName || [c.firstName, c.lastName].filter(Boolean).join(" ") || `Kontakt #${c.id}`;
+  const orderSummary =
+    [
+      !existingObject && installationType ? (installationType === "new" ? "nowa instalacja" : "przejęcie") : null,
+      serviceStartDate ? `start ${serviceStartDate}` : null,
+      hasSubscription && contractMonths.trim() ? `umowa ${contractMonths.trim()} mies.` : null,
+      siteContactId != null ? "kontakt na obiekcie" : null,
+      invoiceEmail.trim() ? "e-mail do faktur" : null,
+    ]
+      .filter(Boolean)
+      .join(", ") || "typ instalacji, start usługi, umowa, kontakt na obiekcie, e-mail do faktur";
 
   /** Front blokuje to samo, co backend — z komunikatem, który mówi, czego brakuje. */
   const validate = (): string | null => {
+    if (needsLostReason && !lostReason) return "Etap „Przegrany” wymaga powodu — wybierz go poniżej etapu.";
     if (!contractor) {
-      if (!privatePerson) {
-        if (!normalizedNip && mode === "create") return "Podaj NIP klienta — po nim sprawdzimy kartotekę i wykaz VAT. Bez NIP-u zaznacz „Osoba prywatna”.";
-        if (normalizedNip && !nipValid) return "NIP ma błędną sumę kontrolną.";
-      }
-      if (!prospectName.trim()) return privatePerson ? "Podaj imię i nazwisko klienta." : "Podaj nazwę klienta (albo wstaw ją z wykazu VAT).";
+      if (!normalizedNip) return "Podaj NIP klienta — szanse prowadzimy tylko dla firm z NIP-em (po nim sprawdzimy kartotekę i wykaz VAT).";
+      if (!nipValid) return "NIP ma błędną sumę kontrolną.";
+      if (!prospectName.trim()) return "Podaj nazwę klienta (albo wstaw ją z wykazu VAT).";
     }
-    if (locationRequired) {
-      const missing: string[] = [];
-      if (!objectKind) missing.push("rodzaju obiektu");
-      if (!hasPin) missing.push("pinezki na mapie");
-      if (missing.length) {
-        return `Etap „${LEAD_STAGE_META[stage].label}” wymaga ${missing.join(" i ")}. Uzupełnij albo zostaw szansę na etapie „Nowy”/„Kontakt”.`;
-      }
+    if (existingObject && objectId == null) return "Wybierz obiekt z listy albo zaznacz „Nowy obiekt”.";
+    if (hasCameras) {
+      const n = intOrNull(cameraCount);
+      if (n != null && (Number.isNaN(n) || n < 0 || n > 10000)) return "Liczba kamer to liczba całkowita 0–10000.";
     }
+    if (hasSubscription) {
+      const m = intOrNull(contractMonths);
+      if (m != null && (Number.isNaN(m) || m < 1 || m > 240)) return "Długość umowy to liczba miesięcy 1–240.";
+    }
+    if (invoiceEmail.trim() && !EMAIL_RE.test(invoiceEmail.trim())) return "E-mail do faktur ma zły format.";
+    // Wymagania etapów liczy backend (bramka R2) i TYLKO przy zmianie etapu —
+    // zwykły zapis (ten sam etap) nigdy nie jest blokowany. Odmowę pokazujemy
+    // niżej z listą braków i wyjściem „zapisz bez zmiany etapu”.
     return null;
   };
 
-  const submit = async () => {
+  const submit = async (forceStage?: LeadStage) => {
     const problem = validate();
     if (problem) {
       setError(problem);
-      if (locationRequired && !hasPin) setMapOpen(true);
       return;
     }
+    setGateItems(null);
     // Tytuł jest opcjonalny w UI — domyślnie „klient — rodzaj obiektu”.
     const finalTitle =
-      title.trim() || [clientName, objectKind].filter(Boolean).join(" — ") || "Nowa szansa";
+      title.trim() ||
+      (existingObject && selectedObject ? selectedObject.name : "") ||
+      [clientName, objectKind].filter(Boolean).join(" — ") ||
+      "Nowa szansa";
     setBusy(true);
     setError(null);
-    const payload: LeadInput = {
+    // Powód przegranej nie jest częścią `LeadInput` — backend czyta go z body
+    // tylko przy zmianie etapu na „przegrany”.
+    const payload: LeadInput & { lostReason?: LeadLostReason; lostNote?: string | null } = {
       title: finalTitle,
-      stage,
+      stage: forceStage ?? stage,
       source: source === "none" ? null : source,
       // Prospekt i kontrahent wykluczają się wzajemnie — zapis czyści drugą stronę,
       // żeby karta nie pokazywała dwóch różnych klientów naraz.
       contractorId: contractor ? contractor.id : null,
       contractorNip: contractor && nipValid ? normalizedNip : null,
       prospectName: contractor ? null : prospectName.trim() || null,
-      prospectNip: contractor || privatePerson ? null : normalizedNip || null,
-      prospectPhone: contractor ? null : prospectPhone.trim() || null,
-      prospectEmail: contractor ? null : prospectEmail.trim() || null,
-      privatePerson: !contractor && privatePerson,
+      prospectNip: contractor ? null : normalizedNip || null,
+      // Telefon i e-mail do klienta zostają także przy kliencie z kartoteki —
+      // to numer z rozmowy, nie dane kartoteki (nie zerujemy go przy podpięciu).
+      prospectPhone: prospectPhone.trim() || null,
+      prospectEmail: prospectEmail.trim() || null,
+      objectId: existingObject ? objectId : null,
       objectKind: objectKind || null,
       address: address.trim() || null,
       city: city.trim() || null,
@@ -274,9 +487,35 @@ export function LeadDialog({
       estimatedSetup: numOrNull(setup),
       expectedCloseDate: closeDate || null,
       notes: notes.trim() || null,
+      // Faza 2
+      kind,
+      plannedObjectName: existingObject ? null : plannedObjectName.trim() || null,
+      installationType: existingObject ? null : installationType || null,
+      cameraCount: hasCameras ? intOrNull(cameraCount) : null,
+      contractMonths: hasSubscription ? intOrNull(contractMonths) : null,
+      serviceStartDate: serviceStartDate || null,
+      invoiceEmail: invoiceEmail.trim() || null,
+      prospectAddress: contractor ? null : prospectAddress.trim() || null,
+      prospectPostalCode: contractor ? null : prospectPostalCode.trim() || null,
+      prospectCity: contractor ? null : prospectCity.trim() || null,
     };
+    if (mode === "create" && contactName.trim()) {
+      const parts = contactName.trim().split(/\s+/);
+      payload.contact = {
+        firstName: parts.length > 1 ? parts.slice(0, -1).join(" ") : parts[0],
+        lastName: parts.length > 1 ? parts[parts.length - 1] : "",
+        phone: prospectPhone.trim() || null,
+        email: prospectEmail.trim() || null,
+      };
+    }
+    // Kontakt na obiekcie wybieramy tylko z listy kontaktów karty — bez niej nie ruszamy pola.
+    if (leadContacts) payload.siteContactId = siteContactId;
     // Opiekuna wysyła tylko ten, kto może go wybrać — inaczej decyduje backend (= ja).
     if (canPickSalesperson) payload.salespersonId = salespersonId;
+    if (needsLostReason && lostReason) {
+      payload.lostReason = lostReason;
+      payload.lostNote = lostNote.trim() || null;
+    }
     try {
       const res =
         mode === "create" || !lead ? await leadsApi.create(payload) : await leadsApi.update(lead.id, payload);
@@ -284,11 +523,20 @@ export function LeadDialog({
       onSaved(res.data);
       onClose();
     } catch (e) {
-      setError(e instanceof Error ? e.message : "Nie udało się zapisać szansy.");
+      const gate = stageGateOf(e);
+      if (gate) {
+        setGateItems(gate.items);
+        setError(gate.message);
+        if (gate.items.some((i) => i.key === "objectPin")) setMapOpen(true);
+      } else {
+        setError(e instanceof Error ? e.message : "Nie udało się zapisać szansy.");
+      }
     } finally {
       setBusy(false);
     }
   };
+  /** Etap, na którym zapis przejdzie bez bramki: obecny (edycja) albo „Nowy” (nowa szansa). */
+  const safeStage: LeadStage = mode === "edit" && lead ? lead.stage : "nowy";
 
   return (
     <Dialog open={open} onOpenChange={(o) => !o && !busy && onClose()}>
@@ -319,6 +567,19 @@ export function LeadDialog({
                     Klient z kartoteki{contractor.city ? ` · ${contractor.city}` : ""}
                     {normalizedNip ? ` · NIP ${normalizedNip}` : ""}
                   </p>
+                  {nipCheck?.contractor && (
+                    <p className="mt-1 flex items-center gap-1 text-xs text-muted-foreground" data-testid="lead-form-owner">
+                      <UserRound className="h-3 w-3 shrink-0" aria-hidden />
+                      {/* „Twój klient” tylko dla opiekuna — biuro (widzi wszystko, `mine`)
+                          dostaje nazwisko opiekuna albo „bez opiekuna” (QA W4). */}
+                      {(nipCheck.contractor.salespersonId != null && nipCheck.contractor.salespersonId === ownSid) ||
+                      (nipCheck.contractor.mine && !seesAll && !ownerName)
+                        ? "Twój klient"
+                        : ownerName
+                          ? `Opiekun klienta: ${ownerName}`
+                          : "Klient bez opiekuna — szansę może prowadzić każdy handlowiec"}
+                    </p>
+                  )}
                   {nipCheck?.contractor && !nipCheck.contractor.mine && (
                     <p className="mt-1 text-xs text-muted-foreground">
                       Klient jest już w kartotece firmy — szansa zostanie podpięta pod niego.
@@ -329,6 +590,7 @@ export function LeadDialog({
                   type="button"
                   size="sm"
                   variant="ghost"
+                  className="h-10 sm:h-9"
                   onClick={clearContractor}
                   data-testid="lead-form-contractor-clear"
                   title="Zmień klienta"
@@ -339,43 +601,96 @@ export function LeadDialog({
               </div>
             ) : (
               <>
-                {!privatePerson && (
-                  <NIPField
-                    id="lead-nip"
-                    label="NIP klienta"
-                    value={nip}
-                    onChange={(v) => setNip(v)}
-                    onCompanyFound={fillFromRegistry}
-                    checkExisting={false}
-                    required={mode === "create"}
-                  />
-                )}
+                <NIPField
+                  id="lead-nip"
+                  label="NIP klienta"
+                  value={nip}
+                  onChange={(v) => setNip(v)}
+                  onCompanyFound={fillFromRegistry}
+                  checkExisting={false}
+                  required
+                />
                 {nipChecking && (
                   <p className="flex items-center gap-2 text-xs text-muted-foreground">
                     <Loader2 className="h-3 w-3 animate-spin" aria-hidden /> Sprawdzam kartotekę…
                   </p>
                 )}
-                <label className="flex items-center gap-2 text-sm">
-                  <Checkbox
-                    checked={privatePerson}
-                    onCheckedChange={(v) => setPrivatePerson(v === true)}
-                    data-testid="lead-form-private"
-                  />
-                  Osoba prywatna (bez NIP-u)
-                </label>
-                {(privatePerson || nipValid || mode === "edit") && (
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <div className="space-y-1.5 sm:col-span-2">
-                      <Label htmlFor="lead-prospect-name">
-                        {privatePerson ? "Imię i nazwisko" : "Nazwa klienta"} <Req />
-                      </Label>
-                      <Input
-                        id="lead-prospect-name"
-                        data-testid="lead-form-prospect-name"
-                        value={prospectName}
-                        onChange={(e) => setProspectName(e.target.value)}
-                      />
+                {(nipValid || mode === "edit") && (
+                  <div className="space-y-1.5">
+                    <Label htmlFor="lead-prospect-name">
+                      Nazwa klienta <Req />
+                    </Label>
+                    <Input
+                      id="lead-prospect-name"
+                      data-testid="lead-form-prospect-name"
+                      value={prospectName}
+                      onChange={(e) => setProspectName(e.target.value)}
+                    />
+                  </div>
+                )}
+                {(nipValid || mode === "edit") &&
+                  (hqEdit ? (
+                    <div className="grid gap-2 sm:grid-cols-[1fr_7rem_1fr]" data-testid="lead-form-hq">
+                      <div className="space-y-1">
+                        <Label htmlFor="lead-hq-address" className="text-xs">Siedziba — ulica i numer</Label>
+                        <Input id="lead-hq-address" value={prospectAddress} onChange={(e) => setProspectAddress(e.target.value)} />
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor="lead-hq-postal" className="text-xs">Kod</Label>
+                        <Input
+                          id="lead-hq-postal"
+                          inputMode="numeric"
+                          value={prospectPostalCode}
+                          onChange={(e) => setProspectPostalCode(e.target.value)}
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <Label htmlFor="lead-hq-city" className="text-xs">Miejscowość</Label>
+                        <Input id="lead-hq-city" value={prospectCity} onChange={(e) => setProspectCity(e.target.value)} />
+                      </div>
                     </div>
+                  ) : (
+                    <div className="flex items-center gap-2 text-xs text-muted-foreground" data-testid="lead-form-hq">
+                      <Building2 className="h-3.5 w-3.5 shrink-0" aria-hidden />
+                      <span className="min-w-0 flex-1 break-words">
+                        {hqLine ? `Siedziba: ${hqLine}` : "Siedziba — uzupełni się z wykazu VAT"}
+                      </span>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        className="h-9 shrink-0 px-2 text-xs"
+                        onClick={() => setHqEdit(true)}
+                        data-testid="lead-form-hq-edit"
+                      >
+                        <Pencil className="mr-1 h-3 w-3" aria-hidden />
+                        {hqLine ? "Zmień" : "Wpisz"}
+                      </Button>
+                    </div>
+                  ))}
+              </>
+            )}
+
+            {/* Telefon i e-mail z rozmowy — widoczne zawsze, także przy kliencie
+                z kartoteki (nie chowamy i nie zerujemy tego, co handlowiec wpisał). */}
+            {(contractor || nipValid || mode === "edit") && (
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    {mode === "create" && (
+                      <div className="space-y-1.5 sm:col-span-2">
+                        <Label htmlFor="lead-contact-name">Z kim rozmawiasz</Label>
+                        <Input
+                          id="lead-contact-name"
+                          autoComplete="name"
+                          placeholder="np. Anna Nowak albo „Pan Marek”"
+                          value={contactName}
+                          onChange={(e) => setContactName(e.target.value)}
+                          data-testid="lead-form-contact-name"
+                        />
+                        <p className="text-[11px] text-muted-foreground">
+                          Zapiszemy jako osobę kontaktową razem z telefonem i e-mailem poniżej — bez drugiego formularza.
+                        </p>
+                      </div>
+                    )}
                     <div className="space-y-1.5">
                       <Label htmlFor="lead-prospect-phone">Telefon</Label>
                       <Input
@@ -398,8 +713,132 @@ export function LeadDialog({
                       />
                     </div>
                   </div>
+            )}
+
+            {/* ---- Obiekt klienta z kartoteki: nowy albo istniejący ---- */}
+            {contractor && (
+              <div className="space-y-2" data-testid="lead-form-object-mode">
+                <Label>Obiekt</Label>
+                <div className="grid grid-cols-2 gap-2">
+                  {(["new", "existing"] as const).map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      aria-pressed={objectMode === m}
+                      onClick={() => setObjectMode(m)}
+                      data-testid={`lead-form-object-${m}`}
+                      className={cn(
+                        "inline-flex h-11 items-center justify-center gap-1.5 rounded-md border px-2 text-sm sm:h-9",
+                        objectMode === m ? "border-primary bg-primary/10 font-medium text-primary" : "hover:bg-muted"
+                      )}
+                    >
+                      {m === "new" ? <Plus className="h-4 w-4" aria-hidden /> : <Building2 className="h-4 w-4" aria-hidden />}
+                      {m === "new" ? "Nowy obiekt" : `Istniejący${objectOptions ? ` (${objectOptions.length})` : ""}`}
+                    </button>
+                  ))}
+                </div>
+                {objectMode === "existing" && (
+                  <div className="space-y-1" data-testid="lead-form-kind">
+                    <div className="grid grid-cols-2 gap-2">
+                      {(["rozbudowa", "odnowienie"] as const).map((k) => (
+                        <button
+                          key={k}
+                          type="button"
+                          aria-pressed={existingKind === k}
+                          onClick={() => setExistingKind(k)}
+                          data-testid={`lead-form-kind-${k}`}
+                          className={cn(
+                            "inline-flex h-11 items-center justify-center rounded-md border px-2 text-sm sm:h-9",
+                            existingKind === k ? "border-primary bg-primary/10 font-medium text-primary" : "hover:bg-muted"
+                          )}
+                        >
+                          {k === "rozbudowa" ? "Rozbudowa" : "Odnowienie"}
+                        </button>
+                      ))}
+                    </div>
+                    <p className="text-[11px] text-muted-foreground">
+                      {existingKind === "rozbudowa"
+                        ? "Dokładamy usługi lub sprzęt — kwoty i liczbę kamer podaj łącznie, po rozbudowie."
+                        : `${LEAD_KIND_LABELS.odnowienie}: nowe warunki na obiekcie, bez nowego zlecenia.`}
+                    </p>
+                  </div>
                 )}
-              </>
+                {objectMode === "existing" && (
+                  <div className="space-y-1.5" data-testid="lead-form-object-list">
+                    {objectOptionsError && <p className="text-xs text-destructive">{objectOptionsError}</p>}
+                    {objectOptions == null && !objectOptionsError && (
+                      <p className="flex items-center gap-2 text-xs text-muted-foreground">
+                        <Loader2 className="h-3 w-3 animate-spin" aria-hidden /> Wczytuję obiekty klienta…
+                      </p>
+                    )}
+                    {objectOptions?.length === 0 && (
+                      <p className="text-xs text-muted-foreground">
+                        Klient nie ma jeszcze obiektów w kartotece — zostaw „Nowy obiekt”.
+                      </p>
+                    )}
+                    <div className="max-h-56 space-y-1.5 overflow-y-auto">
+                      {objectOptions?.map((o) => {
+                        const on = objectId === o.id;
+                        return (
+                          <button
+                            key={o.id}
+                            type="button"
+                            onClick={() => pickObject(o)}
+                            aria-pressed={on}
+                            data-testid={`lead-form-object-option-${o.id}`}
+                            className={cn(
+                              "flex min-h-[44px] w-full flex-col items-start rounded-md border px-3 py-2 text-left text-sm",
+                              on ? "border-primary bg-primary/5" : "hover:bg-muted"
+                            )}
+                          >
+                            <span className="flex w-full items-center justify-between gap-2">
+                              <span className="truncate font-medium">{o.name}</span>
+                              {o.openLeads.length > 0 && (
+                                <span className={pillClass("amber", { compact: true })}>
+                                  <AlertTriangle className="h-2.5 w-2.5" aria-hidden /> otwarta szansa
+                                </span>
+                              )}
+                            </span>
+                            <span className="text-xs text-muted-foreground">
+                              {joinAddress(o.address, o.city) || "bez adresu"}
+                            </span>
+                            <span className="flex flex-wrap items-center gap-x-2 text-[11px] text-muted-foreground">
+                              {o.services.length > 0 && <span>{o.services.map((x) => serviceLabel(x)).join(", ")}</span>}
+                              {o.cameraCount != null && o.cameraCount > 0 && (
+                                <span className="inline-flex items-center gap-0.5">
+                                  <Camera className="h-3 w-3" aria-hidden /> {o.cameraCount}
+                                </span>
+                              )}
+                              {o.salespersonName && <span>opiekun: {o.salespersonName}</span>}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {selectedObject && selectedObject.openLeads.length > 0 && (
+                      <div
+                        className="flex items-start gap-2 rounded-md border border-amber-200 bg-amber-50 p-2.5 text-sm text-amber-900 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200"
+                        role="status"
+                        data-testid="lead-form-object-open-leads"
+                      >
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
+                        <div>
+                          <p className="font-medium">Na ten obiekt jest już otwarta szansa:</p>
+                          <ul className="mt-0.5 space-y-0.5">
+                            {selectedObject.openLeads.map((d, i) => (
+                              <li key={d.id ?? `o${i}`}>
+                                {d.title ? `„${d.title}” — ` : ""}
+                                {d.mine ? "prowadzisz Ty" : d.salespersonName ? `prowadzi ${d.salespersonName}` : "bez opiekuna"}, etap{" "}
+                                {LEAD_STAGE_META[d.stage]?.label ?? d.stage}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             )}
 
             {otherOpenLeads.length > 0 && (
@@ -439,13 +878,42 @@ export function LeadDialog({
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {LEAD_STAGES.map((s) => (
+                  {stageOptions.map((s) => (
                     <SelectItem key={s} value={s}>
                       {LEAD_STAGE_META[s].label}
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
+              {needsLostReason && (
+                <div className="space-y-1.5 pt-1" data-testid="lead-form-lost">
+                  <Label htmlFor="lead-lost-reason-inline">
+                    Powód przegranej <Req />
+                  </Label>
+                  <Select value={lostReason} onValueChange={(v) => setLostReason(v as LeadLostReason)}>
+                    <SelectTrigger
+                      id="lead-lost-reason-inline"
+                      data-testid="lead-form-lost-reason"
+                      className={cn(!lostReason && "border-red-400")}
+                    >
+                      <SelectValue placeholder="Wybierz powód…" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {LOST_REASONS.map((r) => (
+                        <SelectItem key={r} value={r}>
+                          {LOST_REASON_LABELS[r]}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <Input
+                    data-testid="lead-form-lost-note"
+                    placeholder="Notatka (opcjonalnie)"
+                    value={lostNote}
+                    onChange={(e) => setLostNote(e.target.value)}
+                  />
+                </div>
+              )}
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="lead-monthly">Abonament (zł/mies.)</Label>
@@ -486,9 +954,38 @@ export function LeadDialog({
                 );
               })}
             </div>
+            {hasCameras && (
+              <div className="flex items-center gap-2" data-testid="lead-form-camera-row">
+                <Label htmlFor="lead-camera-count" className="shrink-0 text-sm font-normal">
+                  <Camera className="mr-1 inline h-3.5 w-3.5" aria-hidden />
+                  Liczba kamer{kind === "rozbudowa" ? " (łącznie)" : ""}
+                </Label>
+                <Input
+                  id="lead-camera-count"
+                  data-testid="lead-form-camera-count"
+                  inputMode="numeric"
+                  className="h-10 w-24 tabular-nums"
+                  value={cameraCount}
+                  onChange={(e) => setCameraCount(e.target.value.replace(/[^\d]/g, ""))}
+                />
+              </div>
+            )}
           </div>
 
           {/* ---------------- Obiekt + pinezka ---------------- */}
+          <div className={cn("grid gap-3", !existingObject && "sm:grid-cols-2")}>
+          {!existingObject && (
+            <div className="space-y-1.5">
+              <Label htmlFor="lead-planned-object-name">Nazwa obiektu</Label>
+              <Input
+                id="lead-planned-object-name"
+                data-testid="lead-form-planned-object-name"
+                value={plannedObjectName}
+                onChange={(e) => setPlannedObjectName(e.target.value)}
+                placeholder="np. Salon Toyota Rzeszów"
+              />
+            </div>
+          )}
           <div className="space-y-1.5">
             <Label htmlFor="lead-object-kind">
               Rodzaj obiektu {locationRequired && <Req />}
@@ -507,16 +1004,24 @@ export function LeadDialog({
               </SelectContent>
             </Select>
           </div>
+          </div>
 
           {/* Mapa montuje się dopiero po rozwinięciu — Leaflet w zamkniętej sekcji
-              kosztowałby tyle samo, a nikt by go nie oglądał. */}
+              kosztowałby tyle samo, a nikt by go nie oglądał. Przy obiekcie
+              z kartoteki z pinezką nie pytamy drugi raz. */}
+          {existingObject && hasPin ? (
+            <p className="flex items-start gap-1.5 text-xs text-muted-foreground" data-testid="lead-form-object-pin-note">
+              <MapPin className="mt-0.5 h-3 w-3 shrink-0" aria-hidden />
+              Adres i pinezka z kartoteki obiektu{selectedObject ? ` „${selectedObject.name}”` : ""}.
+            </p>
+          ) : (
           <Section
             icon={MapPin}
             title={locationRequired ? "Pinezka *" : "Pinezka"}
             id="lead-form-map"
             open={mapOpen}
             onToggle={() => setMapOpen((o) => !o)}
-            summary={hasPin ? [address, city].filter(Boolean).join(", ") || "ustawiona" : locationRequired ? "wymagana od wizji" : "brak"}
+            summary={hasPin ? joinAddress(address, city) || "ustawiona" : locationRequired ? "wymagana od wizji" : "brak"}
           >
             <LocationPicker
               value={mapsUrl}
@@ -527,6 +1032,101 @@ export function LeadDialog({
                 if (cityName) setCity(cityName);
               }}
             />
+          </Section>
+          )}
+
+          {/* ---------------- Do zlecenia: zwinięte (Faza 2) ---------------- */}
+          <Section
+            icon={ClipboardList}
+            title="Do zlecenia"
+            id="lead-form-order"
+            open={orderOpen}
+            onToggle={() => setOrderOpen((o) => !o)}
+            summary={orderSummary}
+          >
+            <div className="grid gap-3 sm:grid-cols-2" data-testid="lead-form-order-fields">
+              {!existingObject && (
+                <div className="space-y-1.5">
+                  <Label htmlFor="lead-installation-type">Typ instalacji</Label>
+                  <Select
+                    value={installationType || "none"}
+                    onValueChange={(v) => setInstallationType(v === "none" ? "" : (v as InstallationType))}
+                  >
+                    <SelectTrigger id="lead-installation-type" data-testid="lead-form-installation-type">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">Nieustalony</SelectItem>
+                      <SelectItem value="new">Nowa instalacja</SelectItem>
+                      <SelectItem value="takeover">Przejęcie</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
+              <div className="space-y-1.5">
+                <Label htmlFor="lead-service-start">Start usługi</Label>
+                <Input
+                  id="lead-service-start"
+                  data-testid="lead-form-service-start"
+                  type="date"
+                  value={serviceStartDate}
+                  onChange={(e) => setServiceStartDate(e.target.value)}
+                />
+              </div>
+              {hasSubscription && (
+                <div className="space-y-1.5">
+                  <Label htmlFor="lead-contract-months">Długość umowy (mies.)</Label>
+                  <Input
+                    id="lead-contract-months"
+                    data-testid="lead-form-contract-months"
+                    inputMode="numeric"
+                    className="tabular-nums"
+                    value={contractMonths}
+                    onChange={(e) => setContractMonths(e.target.value.replace(/[^\d]/g, ""))}
+                    placeholder="np. 36"
+                  />
+                </div>
+              )}
+              <div className="space-y-1.5">
+                <Label htmlFor="lead-invoice-email">E-mail do faktur</Label>
+                <Input
+                  id="lead-invoice-email"
+                  data-testid="lead-form-invoice-email"
+                  type="email"
+                  inputMode="email"
+                  value={invoiceEmail}
+                  onChange={(e) => setInvoiceEmail(e.target.value)}
+                />
+              </div>
+              <div className="space-y-1.5 sm:col-span-2">
+                <Label htmlFor="lead-site-contact">Kontakt na obiekcie</Label>
+                {leadContacts && leadContacts.length > 0 ? (
+                  <Select
+                    value={siteContactId == null ? "none" : String(siteContactId)}
+                    onValueChange={(v) => setSiteContactId(v === "none" ? null : Number(v))}
+                  >
+                    <SelectTrigger id="lead-site-contact" data-testid="lead-form-site-contact">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="none">Nie wskazano</SelectItem>
+                      {leadContacts.map((c) => (
+                        <SelectItem key={c.id} value={String(c.id)}>
+                          {siteContactLabel(c)}
+                          {c.role ? ` · ${c.role}` : ""}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                ) : (
+                  <p className="text-xs text-muted-foreground" data-testid="lead-form-site-contact-hint">
+                    {lead?.siteContactName
+                      ? `${lead.siteContactName} — zmienisz na karcie szansy.`
+                      : "Wybierzesz z osób kontaktowych na karcie szansy — dodaj je tam."}
+                  </p>
+                )}
+              </div>
+            </div>
           </Section>
 
           {/* ---------------- Reszta: zwinięta ---------------- */}
@@ -638,18 +1238,54 @@ export function LeadDialog({
             </div>
           </Section>
 
-          {error && (
+          {error && !gateItems && (
             <p className="text-sm text-destructive" role="alert" data-testid="lead-form-error">
               {error}
             </p>
           )}
+          {gateItems && (
+            <div
+              className="space-y-2 rounded-md border border-destructive/40 bg-destructive/5 p-3 text-sm"
+              role="alert"
+              data-testid="lead-form-gate"
+            >
+              <p className="font-medium text-destructive">
+                Do etapu „{LEAD_STAGE_META[stage]?.label ?? stage}” brakuje:
+              </p>
+              <ul className="space-y-0.5 text-destructive">
+                {gateItems.map((i) => (
+                  <li key={`${i.key}-${i.contactId ?? ""}`} className="flex items-start gap-1.5">
+                    <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-destructive" aria-hidden />
+                    {i.label}
+                  </li>
+                ))}
+              </ul>
+              {stage !== safeStage && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  className="h-11 sm:h-9"
+                  disabled={busy}
+                  onClick={() => {
+                    setStage(safeStage);
+                    void submit(safeStage);
+                  }}
+                  data-testid="lead-form-save-safe"
+                >
+                  {mode === "edit" ? `Zapisz bez zmiany etapu (zostaje „${LEAD_STAGE_META[safeStage].label}”)` : "Zapisz na etapie „Nowy” — braki uzupełnisz na karcie"}
+                </Button>
+              )}
+            </div>
+          )}
         </div>
 
-        <DialogFooter>
-          <Button variant="outline" onClick={onClose} disabled={busy}>
+        {/* Stopka przyklejona do dołu przewijanego dialogu — „Zapisz” nie chowa
+            się pod mapą i „Więcej szczegółów” (telefon, ADWERSARZ-3-UX §1b). */}
+        <DialogFooter className="sticky -bottom-6 z-10 -mx-6 -mb-6 gap-2 border-t bg-background px-6 py-3">
+          <Button variant="outline" className="h-11 sm:h-10" onClick={onClose} disabled={busy}>
             Anuluj
           </Button>
-          <Button onClick={submit} disabled={busy} data-testid="lead-form-submit">
+          <Button className="h-11 sm:h-10" onClick={() => void submit()} disabled={busy} data-testid="lead-form-submit">
             {busy && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
             Zapisz
           </Button>

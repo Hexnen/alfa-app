@@ -25,6 +25,8 @@ interface AddPackageDialogProps {
   onClose: () => void;
   category: OfferSectionCategory;
   packages: OfferPackage[];
+  /** Konto może zapisywać pakiety (klucz Ofert). Bez niego nie radzimy „zapisz jako pakiet”. */
+  libraryEditable?: boolean;
   onAdd: (packageId: number | null, params: Record<string, number>) => Promise<void>;
 }
 
@@ -43,6 +45,7 @@ export function AddPackageDialog({
   onClose,
   category,
   packages,
+  libraryEditable = true,
   onAdd,
 }: AddPackageDialogProps) {
   const [selectedId, setSelectedId] = useState<number | null>(null);
@@ -128,8 +131,9 @@ export function AddPackageDialog({
             <Section id="add-pkg-list" icon={Package} title="Pakiet">
               {available.length === 0 ? (
                 <p className="rounded-md border border-dashed px-3 py-6 text-center text-sm text-muted-foreground">
-                  Nie ma jeszcze pakietów w tej kategorii. Dodaj pustą sekcję i złóż ją ręcznie,
-                  a potem zapisz jako pakiet.
+                  {libraryEditable
+                    ? "Nie ma jeszcze pakietów w tej kategorii. Dodaj pustą sekcję i złóż ją ręcznie, a potem zapisz jako pakiet."
+                    : "Nie ma jeszcze pakietów w tej kategorii (uzupełnia je dział techniczny). Dodaj pustą sekcję i wpisz pozycje — z katalogu albo własne, np. abonament miesięczny."}
                 </p>
               ) : (
                 <div className="space-y-2">
@@ -235,10 +239,12 @@ export function AddPackageDialog({
           <div className="flex items-center justify-between gap-2">
             <Button
               type="button"
-              variant="ghost"
+              // Pusty katalog: pusta sekcja to jedyna droga dalej — główny przycisk.
+              variant={available.length === 0 ? "default" : "ghost"}
               size="sm"
               disabled={busy}
               onClick={() => submit(null)}
+              data-testid="add-package-empty-section"
             >
               <Boxes className="mr-1 h-4 w-4" /> Pusta sekcja
             </Button>

@@ -266,12 +266,10 @@ function parseContact(b: Record<string, unknown>, partial: boolean): ContactPatc
   const out: ContactPatch = {};
   const has = (k: string) => Object.prototype.hasOwnProperty.call(b, k);
 
-  if (!partial || has("lastName")) {
-    const lastName = optText(b.lastName, "lastName", 120);
-    if (!lastName) throw new ApiError(400, "Nazwisko jest wymagane");
-    out.lastName = lastName;
-  }
+  // Imię ALBO nazwisko (Faza 2, pkt 8; UX W4): „Pan Marek z recepcji” to też kontakt.
+  if (!partial || has("lastName")) out.lastName = optText(b.lastName, "lastName", 120) ?? "";
   if (!partial || has("firstName")) out.firstName = optText(b.firstName, "firstName", 120) ?? "";
+  if (!partial && !out.lastName && !out.firstName) throw new ApiError(400, "Podaj imię albo nazwisko osoby kontaktowej");
   if (has("contractorId")) out.contractorId = optInt(b.contractorId, "contractorId");
   if (has("leadId")) out.leadId = optInt(b.leadId, "leadId");
   if (has("objectId")) out.objectId = optInt(b.objectId, "objectId");
@@ -393,6 +391,9 @@ app.put("/:id{[0-9]+}", async (c) => {
       throw new ApiError(400, "Kontakt musi być powiązany z kontrahentem, szansą albo obiektem");
     }
     const isPrimary = patch.isPrimary !== undefined ? patch.isPrimary : before.isPrimary;
+    const nextFirst = patch.firstName !== undefined ? patch.firstName : before.firstName;
+    const nextLast = patch.lastName !== undefined ? patch.lastName : before.lastName;
+    if (!nextFirst?.trim() && !nextLast?.trim()) throw new ApiError(400, "Podaj imię albo nazwisko osoby kontaktowej");
 
     db.transaction((tx) => {
       // Kolejność ma znaczenie: najpierw gasimy flagę pozostałym, potem zapalamy

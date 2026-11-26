@@ -6,7 +6,7 @@ import type { ApiResponse } from "../types/index.js";
 import { normalizeNIP, validateNIP } from "../utils/nip.js";
 import { isMfError, lookupCompanyByNip } from "../lib/mf-whitelist.js";
 import { getUser } from "../middleware/auth.js";
-import { canView } from "../lib/auth/permissions.js";
+import { canView, isAdmin, parsePermissions } from "../lib/auth/permissions.js";
 
 const app = new Hono();
 
@@ -161,7 +161,7 @@ app.get("/", async (c) => {
         select count(*) from objects where objects.company_id = companies.id
       )`,
       objectsMonthlyValue: sql<number>`(
-        select coalesce(sum(coalesce(monthly_zdw, 0) + coalesce(monthly_ofi, 0) + coalesce(monthly_rental, 0)), 0) from objects where objects.company_id = companies.id
+        select coalesce(sum(coalesce(monthly_zdw, 0) + coalesce(monthly_ofi, 0) + coalesce(monthly_gi, 0) + coalesce(monthly_rental, 0)), 0) from objects where objects.company_id = companies.id
       )`,
       contractsCount: sql<number>`(
         select count(*) from hr_contracts where hr_contracts.company = companies.name
@@ -175,6 +175,35 @@ app.get("/", async (c) => {
   // tych, którzy i tak widzą kwoty obiektów (Spółki, Obiekty).
   const user = getUser(c);
   const seesValues = canView(user, "spolki") || canView(user, "objects");
+  /*
+   * D9 przeglądu Faz 0–1 (R3): konto, które czyta słownik WYŁĄCZNIE przez moduł
+   * handlowy (`handlowy/leady` — edytor oferty na karcie szansy), dostaje krótki rekord:
+   * nazwa, dane rejestrowe i adres do stopki wydruku. Bez narzutów składek pracodawcy,
+   * danych do umów, notatek i liczników (umowy kadrowe, obiekty per spółka).
+   */
+  const fullKeys = ["spolki", "objects", "contractors", "technical/oferty"];
+  const full =
+    !user ||
+    isAdmin(user) ||
+    fullKeys.some((k) => canView(user, k)) ||
+    Object.keys(parsePermissions(user.permissions)).some((k) => k.startsWith("kadry/") && canView(user, k));
+  if (!full) {
+    const brief = rows
+      .filter((r) => !onlyActive || r.company.active)
+      .map(({ company: co }) => ({
+        id: co.id,
+        name: co.name,
+        fullName: co.fullName,
+        nip: co.nip,
+        regon: co.regon,
+        krs: co.krs,
+        address: co.address,
+        postalCode: co.postalCode,
+        city: co.city,
+        active: co.active,
+      }));
+    return c.json({ success: true, data: brief });
+  }
   const data = rows
     .filter((r) => !onlyActive || r.company.active)
     .map((r) => ({

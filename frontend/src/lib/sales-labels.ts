@@ -9,17 +9,12 @@
  */
 import {
   Ban,
-  Cctv,
   CircleDot,
   Eye,
   FileText,
   Handshake,
-  MonitorPlay,
   PhoneCall,
-  Shield,
-  ShieldAlert,
   Trophy,
-  Users,
   XCircle,
   type LucideIcon,
 } from "lucide-react";
@@ -31,6 +26,7 @@ import type {
   LeadStage,
 } from "@/lib/api";
 import { fmtRelative, parseLocal, pillClass, type PillTone } from "@/lib/calendar-labels";
+import { SERVICE_KEYS, SERVICE_REGISTRY, serviceLabel, type LeadKind } from "@/lib/serviceRegistry";
 
 /** Etapy lejka w kolejności — lustro `LEAD_STAGES` z `src/db/schema.ts`. */
 export const LEAD_STAGES: LeadStage[] = [
@@ -144,29 +140,18 @@ export interface LeadServiceMeta {
 }
 
 /**
- * Usługi, o które szansa zabiega. Cztery pierwsze mają odpowiednik 1:1 w
- * usługach obiektu (`objectServiceLabels`); `ochrona` (fizyczna) przy tworzeniu
- * zlecenia mapuje się na `ofi`.
+ * Usługi, o które szansa zabiega — z rejestru usług (`./serviceRegistry`, lustro
+ * backendu). Te same klucze, etykiety, ikony i kolejność co w kartotece obiektu;
+ * od Fazy 2 bez „ochrony” (OFI i grupa interwencyjna to dwa osobne chipy).
  */
-export const LEAD_SERVICE_META: Record<LeadService, LeadServiceMeta> = {
-  kamery: { label: "Kamery", icon: Cctv, tone: "sky" },
-  sswin: { label: "SSWiN", icon: ShieldAlert, tone: "rose" },
-  wideorecepcja: { label: "Wideorecepcja", icon: MonitorPlay, tone: "indigo" },
-  ofi: { label: "OFI", icon: Users, tone: "teal" },
-  ochrona: { label: "Ochrona fizyczna", icon: Shield, tone: "emerald" },
-};
+export const LEAD_SERVICE_META: Record<LeadService, LeadServiceMeta> = Object.fromEntries(
+  SERVICE_REGISTRY.map((d) => [d.key, { label: d.label, icon: d.icon, tone: d.tone }])
+) as Record<LeadService, LeadServiceMeta>;
 
-/** Kolejność wyświetlania usług — jak w kartotece obiektu. */
-export const LEAD_SERVICES: LeadService[] = [
-  "kamery",
-  "sswin",
-  "wideorecepcja",
-  "ofi",
-  "ochrona",
-];
+/** Kolejność wyświetlania usług — kolejność rejestru. */
+export const LEAD_SERVICES: LeadService[] = [...SERVICE_KEYS];
 
-export const leadServiceLabel = (s: LeadService | string): string =>
-  (LEAD_SERVICE_META as Record<string, LeadServiceMeta>)[s]?.label ?? s;
+export const leadServiceLabel = (s: LeadService | string): string => serviceLabel(s);
 
 export const LOST_REASON_LABELS: Record<LeadLostReason, string> = {
   cena: "Cena",
@@ -238,6 +223,24 @@ export function leadMissingLocation(
   if (!LEAD_LOCATION_REQUIRED_STAGES.includes(stage)) return false;
   const pin = !!lead.mapsUrl?.trim() || (lead.lat != null && lead.lng != null);
   return !lead.objectKind?.trim() || !pin;
+}
+
+/**
+ * Rodzaj szansy (Faza 2) — ta sama etykieta i kolor na karcie, kanbanie i liście.
+ * „Nowy obiekt” jest domyślny i nie dostaje pigułki (nie zaśmieca kart).
+ */
+export const LEAD_KIND_META: Record<LeadKind, { short: string; tone: PillTone; hint: string }> = {
+  nowy_obiekt: { short: "Nowy obiekt", tone: "muted", hint: "Nowy obiekt — powstanie przy wygranej" },
+  rozbudowa: { short: "Rozbudowa", tone: "indigo", hint: "Rozbudowa istniejącego obiektu — wygrana tworzy zlecenie z różnicą „było → będzie”" },
+  odnowienie: { short: "Odnowienie", tone: "teal", hint: "Odnowienie / zmiana warunków — wygrana zmienia warunki na obiekcie, bez zlecenia" },
+};
+
+/** Pigułka rodzaju szansy albo null dla domyślnego „nowy obiekt”. */
+export function leadKindPill(kind: LeadKind | null | undefined): { label: string; className: string; hint: string } | null {
+  if (!kind || kind === "nowy_obiekt") return null;
+  const m = LEAD_KIND_META[kind];
+  if (!m) return null;
+  return { label: m.short, className: pillClass(m.tone, { compact: true }), hint: m.hint };
 }
 
 /** Wartość ważona: abonament miesięczny przemnożony przez wagę etapu. */

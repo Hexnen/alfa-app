@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
-import { Link } from "react-router-dom";
+import { Link, Navigate } from "react-router-dom";
+import { useAuth } from "@/auth/AuthProvider";
+import { canView, homePathFor } from "@/auth/permissions";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import {
@@ -22,7 +24,23 @@ interface Stats {
   monthlyRevenue: number;
 }
 
+/**
+ * Dashboard („/”) pokazuje kartotekę (kontrahenci, obiekty, umowy). Konto,
+ * które żadnej z nich nie widzi (handlowiec), dostawało zera i linki
+ * odbijające z powrotem na „/” (QA W8) — takie konto ląduje na swojej
+ * stronie startowej (pulpit handlowy). Reszta kont widzi tylko te linki,
+ * do których ma dostęp.
+ */
 export function Dashboard() {
+  const { user } = useAuth();
+  const home = homePathFor(user);
+  if (home && home !== "/") return <Navigate to={home} replace />;
+  return <DashboardView />;
+}
+
+function DashboardView() {
+  const { user } = useAuth();
+  const see = (k: string) => user?.role === "admin" || canView(user, k);
   const [stats, setStats] = useState<Stats | null>(null);
   const [recentHistory, setRecentHistory] = useState<HistoryWithDetails[]>([]);
   const [loading, setLoading] = useState(true);
@@ -63,12 +81,14 @@ export function Dashboard() {
               <Users className="h-4 w-4 text-muted-foreground" />
             </div>
             <div className="text-2xl font-bold">{stats?.contractors || 0}</div>
-            <Link
-              to="/contractors"
-              className="text-xs text-muted-foreground hover:underline"
-            >
-              Zobacz wszystkich
-            </Link>
+            {see("contractors") && (
+              <Link
+                to="/contractors"
+                className="text-xs text-muted-foreground hover:underline"
+              >
+                Zobacz wszystkich
+              </Link>
+            )}
           </CardContent>
         </Card>
 
@@ -79,12 +99,14 @@ export function Dashboard() {
               <Building2 className="h-4 w-4 text-muted-foreground" />
             </div>
             <div className="text-2xl font-bold">{stats?.objects || 0}</div>
-            <Link
-              to="/objects"
-              className="text-xs text-muted-foreground hover:underline"
-            >
-              Zobacz wszystkie
-            </Link>
+            {see("objects") && (
+              <Link
+                to="/objects"
+                className="text-xs text-muted-foreground hover:underline"
+              >
+                Zobacz wszystkie
+              </Link>
+            )}
           </CardContent>
         </Card>
 
@@ -95,12 +117,14 @@ export function Dashboard() {
               <FileText className="h-4 w-4 text-muted-foreground" />
             </div>
             <div className="text-2xl font-bold">{stats?.contracts || 0}</div>
-            <Link
-              to="/contracts"
-              className="text-xs text-muted-foreground hover:underline"
-            >
-              Zobacz wszystkie
-            </Link>
+            {see("contracts") && (
+              <Link
+                to="/contracts"
+                className="text-xs text-muted-foreground hover:underline"
+              >
+                Zobacz wszystkie
+              </Link>
+            )}
           </CardContent>
         </Card>
 

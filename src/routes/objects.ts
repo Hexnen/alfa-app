@@ -21,10 +21,12 @@ import {
   readObjectServices,
   syncObjectServiceFlags,
   todayIso,
+  upsertServiceRowsFromFlags,
   type ComputedObjectFlags,
 } from "../lib/object-services.js";
 import { parseObjectServices } from "../lib/object-services-validate.js";
-import { parseMapsUrlInput } from "../lib/maps-url.js";
+import { parseMapsUrlInput, stripTrailingCity } from "../lib/maps-url.js";
+import { isServiceKey, SERVICE_REGISTRY, type ServiceFlagField, type ServiceFlags, type ServiceKey } from "../lib/service-registry.js";
 import { isValidationError, parseDate, parseString, ValidationError } from "../lib/validate.js";
 import {
   HAS_ANY_REVENUE_SQL,
@@ -70,18 +72,10 @@ const contractorSalesperson = alias(schema.salespeople, "contractor_salesperson"
  * a nie „obiekty tego typu”. Klucze są te same, co etykiety na froncie
  * (frontend/src/lib/utils.ts → objectServiceLabels).
  */
-const SERVICE_COLUMNS = {
-  kamery: schema.objects.hasCameras,
-  sswin: schema.objects.hasSswin,
-  wideorecepcja: schema.objects.hasVideoreception,
-  ofi: schema.objects.hasOfi,
-} as const;
-
-type ServiceKey = keyof typeof SERVICE_COLUMNS;
-
-function isServiceKey(v: string): v is ServiceKey {
-  return Object.prototype.hasOwnProperty.call(SERVICE_COLUMNS, v);
-}
+// Klucze i kolumny z rejestru usług (src/lib/service-registry.ts).
+const SERVICE_COLUMNS = Object.fromEntries(
+  SERVICE_REGISTRY.map((d) => [d.key, schema.objects[d.flag]])
+) as Record<ServiceKey, (typeof schema.objects)[ServiceFlagField]>;
 
 /**
  * Sortowanie listy obiektów. Klucze `status` i `department` układamy CASE-em,
@@ -211,17 +205,43 @@ class CmaIdError extends Error {
  */
 function abonamentPatch(
   body: Partial<ObjectInput>,
-  services: { hasOfi: boolean; hasCameras: boolean; hasSswin: boolean; hasVideoreception: boolean }
-): { monthlyZdw?: number | null; monthlyOfi?: number | null } {
+  services: { hasOfi: boolean; hasCameras: boolean; hasSswin: boolean; hasVideoreception: boolean } & ServiceFlags
+): { monthlyZdw?: number | null; monthlyOfi?: number | null; monthlyGi?: number | null } {
+  // Linia GI (Faza 2) jest zawsze osobną kwotą — nie bierze udziału w rozbiciu
+  // jednej kwoty `monthlyValue` poza regułą „sama GI”.
+  const gi = body.monthlyGi !== undefined ? { monthlyGi: parseMoneyOrNull(body.monthlyGi, "Abonament GI") } : {};
   if (body.monthlyZdw !== undefined || body.monthlyOfi !== undefined) {
     return {
       ...(body.monthlyZdw !== undefined ? { monthlyZdw: body.monthlyZdw ?? null } : {}),
       ...(body.monthlyOfi !== undefined ? { monthlyOfi: body.monthlyOfi ?? null } : {}),
+      ...gi,
     };
   }
-  if (body.monthlyValue === undefined) return {};
+  if (body.monthlyValue === undefined) return gi;
   const split = splitAbonament({ monthlyValue: body.monthlyValue ?? null, ...services });
-  return { monthlyZdw: split.monthlyZdw, monthlyOfi: split.monthlyOfi };
+  return {
+    monthlyZdw: split.monthlyZdw,
+    monthlyOfi: split.monthlyOfi,
+    ...(split.monthlyGi != null ? { monthlyGi: split.monthlyGi } : gi),
+  };
+}
+
+/** Kwota netto albo null (pusty string = null); inna wartość → 400. */
+function parseMoneyOrNull(v: unknown, label: string): number | null {
+  if (v === null || v === "") return null;
+  const n = typeof v === "number" ? v : Number(v);
+  if (!Number.isFinite(n) || n < 0) throw new ValidationError(`${label}: nieprawidłowa kwota`);
+  return Math.round(n * 100) / 100;
+}
+
+/** Rodzaj obiektu z body: undefined = bez zmian, null/pusty = wyczyść, tekst ≤ 100 znaków. */
+function parseObjectKind(v: unknown): string | null | undefined {
+  if (v === undefined) return undefined;
+  if (v === null) return null;
+  if (typeof v !== "string") throw new ValidationError("Rodzaj obiektu musi być tekstem");
+  const t = v.trim();
+  if (t.length > 100) throw new ValidationError("Rodzaj obiektu: maks. 100 znaków");
+  return t || null;
 }
 
 /**
@@ -478,6 +498,7 @@ app.get("/", async (c) => {
       // ile z przychodu bierze się z dozoru, a ile z ochrony fizycznej.
       sumZdw: sql<number | null>`sum(coalesce(objects.monthly_zdw, 0))`,
       sumOfi: sql<number | null>`sum(coalesce(objects.monthly_ofi, 0))`,
+      sumGi: sql<number | null>`sum(coalesce(objects.monthly_gi, 0))`,
       sumRental: sql<number | null>`sum(coalesce(objects.monthly_rental, 0))`,
       withValue: sql<number>`sum(case when ${MONTHLY_REVENUE_SQL} > 0 then 1 else 0 end)`,
       sumCost: sql<number | null>`sum(${schema.objects.monthlyCost})`,
@@ -544,7 +565,7 @@ app.get("/", async (c) => {
       // `monthlyValue` jest WYLICZANE z rozbicia (kolumna `monthly_value` jest
       // @deprecated i nie jest już źródłem prawdy) — czytający po staremu wciąż
       // dostają jedną kwotę abonamentu, tylko prawdziwą.
-      monthlyValue: monthlyValueOf(o.object.monthlyZdw, o.object.monthlyOfi),
+      monthlyValue: monthlyValueOf(o.object.monthlyZdw, o.object.monthlyOfi, o.object.monthlyGi),
       contractor: o.contractor,
       company: o.company?.id ? o.company : null,
       // `inherited` mówi UI, że handlowiec jest odziedziczony po kontrahencie,
@@ -564,6 +585,8 @@ app.get("/", async (c) => {
     totalMonthlyValue: summary.sum ?? 0,
     totalMonthlyZdw: summary.sumZdw ?? 0,
     totalMonthlyOfi: summary.sumOfi ?? 0,
+    // [zm. R3, D-9 2. rundy] linia GI w rozbiciu sumy (suma ogółem zawierała ją już wcześniej).
+    totalMonthlyGi: summary.sumGi ?? 0,
     totalMonthlyRental: summary.sumRental ?? 0,
     withMonthlyValue: summary.withValue ?? 0,
     totalMonthlyCost: summary.sumCost ?? 0,
@@ -746,7 +769,7 @@ app.get("/:id", async (c) => {
         canEdit: !!user && canEdit(user, CMA_SECURE_PERMISSION),
       },
       // Wyliczane z rozbicia — patrz komentarz na liście obiektów.
-      monthlyValue: monthlyValueOf(result[0].object.monthlyZdw, result[0].object.monthlyOfi),
+      monthlyValue: monthlyValueOf(result[0].object.monthlyZdw, result[0].object.monthlyOfi, result[0].object.monthlyGi),
       // Pełna historia usług, także okresy zakończone: karta obiektu pokazuje je
       // wyszarzone, bo „kiedyś mieliśmy tu kamery” jest informacją, a nie szumem.
       services: readObjectServices(db, id),
@@ -773,16 +796,26 @@ function parseServiceFields(body: Partial<ObjectInput>) {
     services: parseObjectServices(body.services),
     expectedEndDate: parseDate(body.expectedEndDate, "Przewidywane zakończenie"),
     mapsUrl: parseMapsUrlInput(body.mapsUrl),
+    objectKind: parseObjectKind(body.objectKind),
+    // Walidacja kwoty GI przed transakcją (sam zapis — w `abonamentPatch`).
+    monthlyGi: body.monthlyGi !== undefined ? parseMoneyOrNull(body.monthlyGi, "Abonament GI") : undefined,
   };
 }
 
 /** Flagi do wyliczenia abonamentu i @deprecated `type`: z okresów, gdy są w body. */
 function flagsFor(
   services: ObjectServiceInput[] | undefined,
-  fallback: { hasCameras: boolean; hasSswin: boolean; hasVideoreception: boolean; hasOfi: boolean; cameraCount?: number | null }
+  fallback: ServiceFlags & { cameraCount?: number | null }
 ): ComputedObjectFlags {
   if (services) return flagsFromServices(services);
-  return { ...fallback, cameraCount: fallback.cameraCount ?? null };
+  const out = { cameraCount: fallback.cameraCount ?? null } as ComputedObjectFlags;
+  for (const d of SERVICE_REGISTRY) out[d.flag] = !!fallback[d.flag];
+  return out;
+}
+
+/** Same flagi usług (bez `cameraCount`) do `insert/set`. */
+function flagColumns(f: ComputedObjectFlags): Record<ServiceFlagField, boolean> {
+  return Object.fromEntries(SERVICE_REGISTRY.map((d) => [d.flag, f[d.flag]])) as Record<ServiceFlagField, boolean>;
 }
 
 /** Okresy w postaci, w jakiej lądują we wpisie historii (bez znaczników czasu). */
@@ -808,7 +841,18 @@ app.post("/", async (c) => {
     }
     throw err;
   }
-  const { services, expectedEndDate, mapsUrl } = parsed;
+  const { services, expectedEndDate, mapsUrl, objectKind } = parsed;
+
+  // QA D13 (B5): pola NOT NULL bez wartości → 400 po polsku, a nie 500 z SQLite.
+  if (typeof body.name !== "string" || !body.name.trim()) {
+    return c.json<ApiResponse<null>>({ success: false, error: "Podaj nazwę obiektu" }, 400);
+  }
+  if (body.installationType !== "new" && body.installationType !== "takeover") {
+    return c.json<ApiResponse<null>>({ success: false, error: "Podaj typ instalacji (nowa albo przejęcie)" }, 400);
+  }
+  if (!Number.isInteger(body.contractorId) || body.contractorId <= 0) {
+    return c.json<ApiResponse<null>>({ success: false, error: "Podaj kontrahenta obiektu" }, 400);
+  }
 
   let cmaFields: ReturnType<typeof parseCmaPublicFields>;
   try {
@@ -823,10 +867,7 @@ app.post("/", async (c) => {
   // Gdy w body są okresy, flagi i liczba kamer są POLAMI WYLICZANYMI (jak
   // `monthlyValue` z rozbicia abonamentu) — przysłane `hasX` jest ignorowane.
   const flags = flagsFor(services, {
-    hasCameras: body.hasCameras ?? false,
-    hasSswin: body.hasSswin ?? false,
-    hasVideoreception: body.hasVideoreception ?? false,
-    hasOfi: body.hasOfi ?? false,
+    ...Object.fromEntries(SERVICE_REGISTRY.map((d) => [d.flag, body[d.flag] ?? false])),
     cameraCount: body.hasCameras ? body.cameraCount ?? null : null,
   });
 
@@ -852,18 +893,17 @@ app.post("/", async (c) => {
       .values({
         contractorId: body.contractorId,
         name: body.name,
-        address: body.address,
+        // QA W3 (B5): adres bez końcowego członu równego miastu.
+        address: stripTrailingCity(body.address, body.city),
         city: body.city,
         // Kolumna `type` jest @deprecated i wciąż NOT NULL, więc wyliczamy ją
         // z usług; jawnie podana wartość (starsi klienci API) ma pierwszeństwo.
         type: body.type ?? legacyObjectType(flags),
-        hasCameras: flags.hasCameras,
+        ...flagColumns(flags),
         // `?? null` zamiast `|| null`: 0 kamer to świadomy wpis, a null znaczy
         // „usługa jest, ale nikt ich nie policzył” i tak ma zostać zapisane.
         cameraCount: flags.cameraCount,
-        hasSswin: flags.hasSswin,
-        hasVideoreception: flags.hasVideoreception,
-        hasOfi: flags.hasOfi,
+        objectKind: objectKind ?? null,
         installationType: body.installationType,
         status: body.status || "pending",
         department: body.department || "sales",
@@ -962,7 +1002,7 @@ app.put("/:id", async (c) => {
     }
     throw err;
   }
-  const { services, expectedEndDate, mapsUrl } = parsed;
+  const { services, expectedEndDate, mapsUrl, objectKind } = parsed;
 
   let cmaFields: ReturnType<typeof parseCmaPublicFields>;
   try {
@@ -998,17 +1038,11 @@ app.put("/:id", async (c) => {
       // Gdy edycja rusza usługi, przeliczamy razem z nimi @deprecated `type` —
       // dopóki kolumna istnieje i ktoś ją czyta (analityka), nie może zostać
       // z wartością sprzed zmiany usług.
-      const touchesFlags =
-        body.hasCameras !== undefined ||
-        body.hasSswin !== undefined ||
-        body.hasVideoreception !== undefined ||
-        body.hasOfi !== undefined;
-      const flags = flagsFor(services, {
-        hasCameras: body.hasCameras ?? existing.hasCameras,
-        hasSswin: body.hasSswin ?? existing.hasSswin,
-        hasVideoreception: body.hasVideoreception ?? existing.hasVideoreception,
-        hasOfi: body.hasOfi ?? existing.hasOfi,
-      });
+      const touchesFlags = SERVICE_REGISTRY.some((d) => body[d.flag] !== undefined);
+      const flags = flagsFor(
+        services,
+        Object.fromEntries(SERVICE_REGISTRY.map((d) => [d.flag, body[d.flag] ?? existing[d.flag]]))
+      );
 
       /*
        * DESTRUKTURYZACJA PRZED SPREADEM (D8). `.set({ ...body })` mapuje KAŻDY
@@ -1026,6 +1060,11 @@ app.put("/:id", async (c) => {
         hasSswin: _hasSswin,
         hasVideoreception: _hasVideoreception,
         hasOfi: _hasOfi,
+        hasVideoverification: _hasVideoverification,
+        hasKd: _hasKd,
+        hasGi: _hasGi,
+        objectKind: _objectKind,
+        monthlyGi: _monthlyGi,
         cameraCount: _cameraCount,
         // Pola CMA: tekstowe i ID idą zwalidowane (`cmaFields`), techniczne —
         // wyłącznie z importu (upsertObjectCmaData), nigdy z formularza.
@@ -1038,6 +1077,10 @@ app.put("/:id", async (c) => {
         Object.entries(restRaw).filter(([k]) => k !== "cmaExternalId" && !(CMA_PUBLIC_TEXT_FIELDS as readonly string[]).includes(k))
       ) as Partial<ObjectInput>;
 
+      // QA W3 (B5): adres bez końcowego członu równego miastu (miasto z body albo z kartoteki).
+      if (typeof rest.address === "string") {
+        rest.address = stripTrailingCity(rest.address, typeof body.city === "string" ? body.city : existing.city);
+      }
       tx.update(schema.objects)
         .set({
           ...rest,
@@ -1048,10 +1091,7 @@ app.put("/:id", async (c) => {
           ...(services
             ? {}
             : {
-                hasCameras: flags.hasCameras,
-                hasSswin: flags.hasSswin,
-                hasVideoreception: flags.hasVideoreception,
-                hasOfi: flags.hasOfi,
+                ...flagColumns(flags),
                 // Wyłączona usługa nie zostawia po sobie liczby kamer.
                 ...(body.hasCameras === false
                   ? { cameraCount: null }
@@ -1062,6 +1102,7 @@ app.put("/:id", async (c) => {
               }),
           ...(expectedEndDate !== undefined ? { expectedEndDate } : {}),
           ...(mapsUrl !== undefined ? { mapsUrl } : {}),
+          ...(objectKind !== undefined ? { objectKind } : {}),
           updatedAt: new Date().toISOString(),
         })
         .where(eq(schema.objects.id, id))
@@ -1073,6 +1114,23 @@ app.put("/:id", async (c) => {
         servicesChanged = applyServiceRows(tx, id, services);
         syncObjectServiceFlags(tx, id);
         periods = readObjectServices(tx, id);
+      } else if (SERVICE_REGISTRY.some((d) => body[d.flag] === true && !existing[d.flag])) {
+        // D-8 2. rundy (R3): ścieżka flagowa z NOWO włączoną usługą zakłada okres
+        // (od dziś, szacunkowo) — inaczej flaga bez okresu znikała przy najbliższym syncu.
+        // Okresy dostają wszystkie włączone flagi bez wiersza (stare dane bez okresów też),
+        // potem sync jak w ścieżce okresów.
+        const inserted = upsertServiceRowsFromFlags(
+          tx,
+          id,
+          { ...flags, cameraCount: body.cameraCount !== undefined ? body.cameraCount ?? null : existing.cameraCount },
+          todayIso(),
+          { startEstimated: true }
+        );
+        if (inserted > 0) {
+          servicesChanged = true;
+          syncObjectServiceFlags(tx, id);
+          periods = readObjectServices(tx, id);
+        }
       }
 
       const saved = tx.select().from(schema.objects).where(eq(schema.objects.id, id)).get()!;

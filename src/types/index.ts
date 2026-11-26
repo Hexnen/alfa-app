@@ -1,3 +1,4 @@
+import type { ServiceKey } from "../lib/service-registry.js";
 // Enum types for the application
 
 export const ObjectType = {
@@ -83,7 +84,7 @@ export interface ContractorInput {
  * bo jeden słownik obsługuje filtr listy, analitykę i formularze — rozjazd nazw
  * oznaczałby mapowanie w trzech miejscach naraz.
  */
-export type ObjectServiceKind = "kamery" | "sswin" | "wideorecepcja" | "ofi";
+export type ObjectServiceKind = ServiceKey;
 
 /**
  * Jeden okres świadczenia usługi. Ta sama usługa może wystąpić na obiekcie wiele
@@ -183,6 +184,14 @@ export interface ObjectInput {
   hasVideoreception?: boolean;
   /** @deprecated Jak `hasCameras` — wyliczane z `services`, gdy te są w body. */
   hasOfi?: boolean;
+  /** @deprecated Jak `hasCameras` — wyliczane z `services`, gdy te są w body. */
+  hasVideoverification?: boolean;
+  /** @deprecated Jak `hasCameras` — wyliczane z `services`, gdy te są w body. */
+  hasKd?: boolean;
+  /** @deprecated Jak `hasCameras` — wyliczane z `services`, gdy te są w body. */
+  hasGi?: boolean;
+  /** Rodzaj obiektu (słownik `OBJECT_KINDS`, tekst max 100). null czyści. */
+  objectKind?: string | null;
   /**
    * Przewidywane zakończenie obsługi CAŁEGO obiektu (YYYY-MM-DD). Niezależne od
    * końców pojedynczych okresów usług — to plan biznesowy, nie fakt.
@@ -203,6 +212,8 @@ export interface ObjectInput {
   monthlyZdw?: number | null;
   /** Abonament za ochronę fizyczną (zł netto/mies.). null = nieuzupełniony. */
   monthlyOfi?: number | null;
+  /** Abonament za grupę interwencyjną (zł netto/mies., osobna linia). null = nieuzupełniony. */
+  monthlyGi?: number | null;
   /** Dzierżawa sprzętu (zł netto/mies.) — trzecia część przychodu obok abonamentów. */
   monthlyRental?: number | null;
   /** Miesięczny koszt obsługi obiektu (null = nieuzupełniony, to NIE jest zero). */
@@ -263,6 +274,14 @@ export interface OrderInput {
   interventionGroup?: boolean;
   videoReception?: boolean;
   monthlyAmount?: number;
+  /**
+   * [R3, W2-4] Część `monthlyAmount` na osobnych liniach abonamentu nowego obiektu
+   * (grupa interwencyjna / ochrona fizyczna). Podane = `monthly_gi`/`monthly_ofi` wprost,
+   * ZDW = reszta. Brak = dotychczasowa reguła `splitAbonament`. Na zleceniu nie są
+   * przechowywane (zlecenie trzyma łączną kwotę).
+   */
+  monthlyGi?: number;
+  monthlyOfi?: number;
   contractLengthMonths?: number;
   rentalAmount?: number;
   rentalLengthMonths?: number;
@@ -316,6 +335,12 @@ export interface OrderInput {
   objectHasVideoreception?: boolean;
   /** @deprecated Jak `objectHasCameras` — używaj `objectServices`. */
   objectHasOfi?: boolean;
+  /** @deprecated Jak `objectHasCameras` — używaj `objectServices`. */
+  objectHasVideoverification?: boolean;
+  /** @deprecated Jak `objectHasCameras` — używaj `objectServices`. */
+  objectHasKd?: boolean;
+  /** @deprecated Jak `objectHasCameras` — używaj `objectServices`. */
+  objectHasGi?: boolean;
   objectInstallationType?: InstallationType;
 }
 

@@ -67,6 +67,8 @@ export function LocationPicker({
   const [searching, setSearching] = useState(false);
   const [activeIdx, setActiveIdx] = useState(-1);
   const searchSeq = useRef(0);
+  /** Enter wciśnięty, zanim przyszły podpowiedzi — wybierz pierwszą, gdy dojdą (QA D2). */
+  const pickFirstRef = useRef(false);
   const debounceRef = useRef<number | null>(null);
 
   // Direct-input (coords / Google Maps link) state — shares the same field as
@@ -93,10 +95,12 @@ export function LocationPicker({
       if (my !== reverseSeq.current) return;
       setAddrLoading(false);
       if (!res) return;
-      // `display` = „ulica, miasto, województwo” — dokładnie ta linia, którą
-      // komponent oddawał dotąd jako `address`.
+      // Podpis pod mapą: „ulica nr, miasto”. W GÓRĘ idzie sama ulica z numerem —
+      // każdy formularz trzyma miasto w osobnym polu (jak kartoteka obiektów),
+      // a „ulica, miasto” + miasto dawało „…, Płock, Płock” (QA W3).
+      // Bez ulicy (pole, osada) — pierwszy człon z geokodera, nie samo miasto.
       setResolvedAddr({ address: res.display, city: res.city });
-      onAddressRef.current?.(res.display, res.city);
+      onAddressRef.current?.(res.street || res.display, res.city);
     });
   };
 
@@ -249,9 +253,16 @@ export function LocationPicker({
       .then((r) => r.json())
       .then((data) => {
         if (my !== searchSeq.current) return;
-        setResults(Array.isArray(data) ? data : []);
-        setActiveIdx(-1);
+        const list: NominatimResult[] = Array.isArray(data) ? data : [];
         setSearching(false);
+        if (pickFirstRef.current && list.length) {
+          pickFirstRef.current = false;
+          pickResult(list[0]);
+          return;
+        }
+        pickFirstRef.current = false;
+        setResults(list);
+        setActiveIdx(-1);
       })
       .catch(() => {
         if (my === searchSeq.current) {
@@ -265,6 +276,7 @@ export function LocationPicker({
     setSearch(q);
     if (pasteError) setPasteError(null);
     if (debounceRef.current) window.clearTimeout(debounceRef.current);
+    pickFirstRef.current = false;
     // Coordinates or a link → no address lookup; the „Ustaw" action places it.
     if (isDirectInput(q) || q.trim().length < 3) {
       setResults([]);
@@ -294,9 +306,16 @@ export function LocationPicker({
       setActiveIdx((i) => (i - 1 + results.length) % results.length);
     } else if (e.key === "Enter") {
       e.preventDefault();
+      // Enter = „weź to, co podpowiadasz”: zaznaczona podpowiedź, a bez
+      // zaznaczenia pierwsza; lista jeszcze w drodze → pierwsza, gdy dojdzie.
       if (activeIdx >= 0 && results[activeIdx]) pickResult(results[activeIdx]);
       else if (isDirectInput(search)) applyPaste();
-      else if (search.trim().length >= 3) runSearch(search.trim());
+      else if (results.length > 0 && !searching) pickResult(results[0]);
+      else if (search.trim().length >= 3) {
+        if (debounceRef.current) window.clearTimeout(debounceRef.current);
+        pickFirstRef.current = true;
+        runSearch(search.trim());
+      }
     } else if (e.key === "Escape") {
       setSearchOpen(false);
     }

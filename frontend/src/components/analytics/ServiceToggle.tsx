@@ -1,5 +1,6 @@
 /**
- * Przełącznik linii usługowej: ZDV / OFI / Oba.
+ * Przełącznik linii usługowej: ZDV / OFI / GI / Wszystko (GI — Faza 2: grupa
+ * interwencyjna to osobna linia abonamentu, liczona niezależnie).
  *
  * Firma sprzedaje dwie zupełnie różne rzeczy — zdalny dozór wizyjny (kamery,
  * SSWiN, wideorecepcja, obsługiwane z centrum monitorowania) i ochronę fizyczną
@@ -18,7 +19,7 @@
  * kwoty, która do danej linii należy, więc „ZDV" plus „OFI" daje dokładnie tyle,
  * co „Oba".
  */
-import { Camera, Layers, Shield } from "lucide-react";
+import { Camera, Layers, Shield, Siren } from "lucide-react";
 import { cn } from "@/lib/utils";
 import type { AnalyticsService } from "@/lib/api";
 import { SERVICE_LABELS } from "./service";
@@ -32,7 +33,8 @@ const OPTIONS: Array<{
     key: "zdv",
     icon: Camera,
     tip:
-      "Zdalny dozór wizyjny: obiekty z kamerami, SSWiN-em albo wideorecepcją.\n" +
+      "Zdalny dozór wizyjny: obiekty z usługą obsługiwaną przez centrum monitorowania\n" +
+      "(kamery, SSWiN, wideorecepcja, wideoweryfikacja, kontrola dostępu).\n" +
       "Przychód = abonament ZDW plus dzierżawa sprzętu.\n" +
       "Koszt osobowy = wyłącznie udział w puli centrum monitorowania.",
   },
@@ -45,12 +47,20 @@ const OPTIONS: Array<{
       "Koszt osobowy = wyłącznie wypłaty za godziny przepracowane na obiekcie.",
   },
   {
+    key: "gi",
+    icon: Siren,
+    tip:
+      "Grupa interwencyjna: obiekty z usługą GI.\n" +
+      "Przychód = abonament GI (osobna linia, nie wliczana w ZDW ani OFI).\n" +
+      "Koszt osobowy po naszej stronie = 0 (podjazdy realizuje podwykonawca).",
+  },
+  {
     key: "all",
     icon: Layers,
     tip:
-      "Obie linie razem — pełny obraz firmy.\n" +
-      "Obiekt z OFI i kamerami należy do OBU przekrojów (licznik obiektów się dubluje),\n" +
-      "ale jego abonament jest rozbity, więc przychód „ZDV” plus „OFI” równa się tej liczbie.",
+      "Wszystkie linie razem — pełny obraz firmy.\n" +
+      "Obiekt z kilkoma liniami należy do każdego z ich przekrojów (licznik obiektów się dubluje),\n" +
+      "ale jego abonament jest rozbity, więc przychód „ZDV” + „OFI” + „GI” równa się tej liczbie.",
   },
 ];
 

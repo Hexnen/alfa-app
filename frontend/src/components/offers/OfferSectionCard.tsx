@@ -59,7 +59,8 @@ interface OfferSectionCardProps {
   /** Ponowne rozwinięcie sekcji z pakietu dla nowych wartości parametrów. */
   onReexpand: (params: Record<string, number>) => Promise<void>;
   onRemoveSection: () => Promise<void>;
-  onSaveAsPackage: () => Promise<void>;
+  /** Brak = konto bez klucza Oferty (biblioteka pakietów tylko do odczytu) — przycisk znika. */
+  onSaveAsPackage?: () => Promise<void>;
   onAddItem: (picked: PickedItem) => Promise<void>;
   onUpdateItem: (itemId: number, patch: Record<string, unknown>) => Promise<void>;
   onRemoveItem: (itemId: number) => Promise<void>;
@@ -261,10 +262,10 @@ export function OfferSectionCard({
                 </>
               )}
 
-              <label className="flex cursor-pointer items-center gap-1.5">
+              <label className="flex min-h-[44px] cursor-pointer items-center gap-1.5 md:min-h-0">
                 <input
                   type="checkbox"
-                  className="h-3.5 w-3.5 accent-primary"
+                  className="h-5 w-5 accent-primary md:h-3.5 md:w-3.5"
                   checked={section.isOptional}
                   disabled={busy}
                   onChange={(e) => run(() => onUpdateSection({ isOptional: e.target.checked }))}
@@ -275,7 +276,7 @@ export function OfferSectionCard({
               <label className="flex items-center gap-1.5">
                 Wariant:
                 <Input
-                  className="h-7 w-28"
+                  className="h-10 w-28 md:h-7"
                   key={`vg-${section.id}-${section.variantGroup ?? ""}`}
                   placeholder="np. rejestrator"
                   defaultValue={section.variantGroup ?? ""}
@@ -302,23 +303,25 @@ export function OfferSectionCard({
               )}
 
               <div className="ml-auto flex items-center gap-1">
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  className="h-7"
-                  disabled={busy || items.length === 0}
-                  onClick={() => run(onSaveAsPackage)}
-                  {...tip("Zapisz tę sekcję jako pakiet wielokrotnego użytku")}
-                >
-                  <Save className="mr-1 h-3.5 w-3.5" /> Zapisz jako pakiet
-                </Button>
+                {onSaveAsPackage && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-7"
+                    disabled={busy || items.length === 0}
+                    onClick={() => run(onSaveAsPackage)}
+                    {...tip("Zapisz tę sekcję jako pakiet wielokrotnego użytku")}
+                  >
+                    <Save className="mr-1 h-3.5 w-3.5" /> Zapisz jako pakiet
+                  </Button>
+                )}
                 {/* Z PODPISEM, nie samą ikoną: to jedyna operacja w sekcji,
                     której nie da się cofnąć, a stoi obok „Zapisz jako pakiet".
                     Ikona bez etykiety zbyt łatwo łapie przypadkowy klik. */}
                 <Button
                   size="sm"
                   variant="ghost"
-                  className="h-7 text-muted-foreground hover:text-destructive"
+                  className="h-10 text-muted-foreground hover:text-destructive md:h-7"
                   disabled={busy}
                   onClick={() => {
                     if (
@@ -426,7 +429,32 @@ export function OfferSectionCard({
                           </div>
                         </td>
                         <td className="whitespace-nowrap px-2 py-1 text-xs text-muted-foreground">
-                          {OFFER_ITEM_KIND_LABEL[item.kind]}
+                          {editable && item.kind !== "material" ? (
+                            /* Cykl pozycji jednym wyborem (QA W1): usługa albo pozycja
+                               ręczna może być abonamentem miesięcznym — bez pakietu
+                               z biblioteki. Sprzęt z magazynu zostaje jednorazowy. */
+                            <select
+                              className="h-10 rounded-md border border-input bg-background px-1.5 text-xs text-foreground md:h-7"
+                              value={item.billing}
+                              disabled={busy}
+                              aria-label={`Cykl płatności: ${item.name}`}
+                              data-testid="offer-item-billing"
+                              onChange={(e) => {
+                                const billing = e.target.value as OfferItem["billing"];
+                                run(() =>
+                                  onUpdateItem(item.id, {
+                                    billing,
+                                    kind: billing === "monthly" ? "subscription" : item.kind === "subscription" ? "labour" : item.kind,
+                                  })
+                                );
+                              }}
+                            >
+                              <option value="one_time">jednorazowo</option>
+                              <option value="monthly">co miesiąc</option>
+                            </select>
+                          ) : (
+                            OFFER_ITEM_KIND_LABEL[item.kind]
+                          )}
                         </td>
                         <td className="px-2 py-1 text-right">
                           {editable ? (
@@ -439,7 +467,8 @@ export function OfferSectionCard({
                               type="number"
                               min="0"
                               step="any"
-                              className="h-7 w-20 text-right tabular-nums"
+                              inputMode="decimal"
+                              className="h-10 w-20 text-right tabular-nums md:h-7"
                               defaultValue={item.qty}
                               aria-label={`Ilość: ${item.name}`}
                               onBlur={(e) => {
@@ -466,7 +495,8 @@ export function OfferSectionCard({
                               type="number"
                               min="0"
                               step="0.01"
-                              className="h-7 w-24 text-right tabular-nums"
+                              inputMode="decimal"
+                              className="h-10 w-24 text-right tabular-nums md:h-7"
                               defaultValue={item.unitPrice}
                               aria-label={`Cena jednostkowa: ${item.name}`}
                               onBlur={(e) => {
@@ -506,7 +536,7 @@ export function OfferSectionCard({
                             <Button
                               variant="ghost"
                               size="sm"
-                              className="h-7 w-7 p-0 text-muted-foreground hover:text-destructive"
+                              className="h-10 w-10 p-0 text-muted-foreground hover:text-destructive md:h-7 md:w-7"
                               disabled={busy}
                               onClick={() => run(() => onRemoveItem(item.id))}
                               {...tip("Usuń pozycję")}

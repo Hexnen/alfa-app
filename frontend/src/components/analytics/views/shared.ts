@@ -313,7 +313,7 @@ export function cmaNote(p: PersonnelInfo): string | null {
     `Z kosztu osobowego ${plnFull(c.pool)}/mies. to udział w puli centrum ` +
     `monitorowania: dzielona przez ${c.units} jednostek dozoru na ` +
     `${c.objectsInDenominator} obiektach, czyli ${plnFull(c.perUnit)} za jednostkę ` +
-    `(kamera po sztuce, SSWiN i wideorecepcja po jednym).`
+    `(kamera po sztuce, SSWiN, wideorecepcja, wideoweryfikacja i KD po jednym).`
   );
 }
 
