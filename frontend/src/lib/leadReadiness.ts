@@ -88,6 +88,52 @@ export function stageGateOf(err: unknown): StageGate | null {
   };
 }
 
+/*
+ * BŁĄD PRZY POLU (bughunt 2026-11, H7 + kody ekipy A). Backend zapisu szansy zwraca
+ * kody (`INVALID_NIP` / `INVALID_PHONE` / `INVALID_EMAIL`) albo ogólne „Pole <klucz>
+ * jest za długie (maks. N znaków)” z ANGIELSKIM kluczem pola — tu zamieniamy je na
+ * pole formularza i zdanie bez nazw technicznych. Jedno mapowanie dla dialogu szansy
+ * i każdego innego formularza na `PUT/POST /leads`.
+ */
+const LEAD_FIELD_LABEL: Record<string, string> = {
+  title: "Tytuł szansy",
+  prospectName: "Nazwa klienta",
+  prospectNip: "NIP",
+  prospectPhone: "Telefon",
+  prospectEmail: "E-mail",
+  prospectAddress: "Siedziba — ulica i numer",
+  prospectPostalCode: "Kod pocztowy siedziby",
+  prospectCity: "Miejscowość siedziby",
+  plannedObjectName: "Nazwa obiektu",
+  objectKind: "Rodzaj obiektu",
+  address: "Adres obiektu",
+  city: "Miasto",
+  mapsUrl: "Pinezka",
+  invoiceEmail: "E-mail do faktur",
+  notes: "Notatka",
+  lostNote: "Notatka do przegranej",
+};
+
+const LEAD_FIELD_BY_CODE: Record<string, string> = {
+  INVALID_NIP: "prospectNip",
+  INVALID_PHONE: "prospectPhone",
+  INVALID_EMAIL: "prospectEmail",
+};
+
+/** Pole szansy, którego dotyczy błąd zapisu, i polski komunikat — albo null (błąd ogólny). */
+export function leadFieldErrorOf(err: unknown): { field: string; message: string } | null {
+  const msg = err instanceof Error ? err.message : "";
+  const code = apiErrorCode(err);
+  if (code && LEAD_FIELD_BY_CODE[code]) return { field: LEAD_FIELD_BY_CODE[code], message: msg };
+  const tooLong = /^Pole (\w+) jest za długie \(maks\. (\d+) znaków\)/.exec(msg);
+  if (tooLong) {
+    const [, key, max] = tooLong;
+    return { field: key, message: `${LEAD_FIELD_LABEL[key] ?? "To pole"} — za dużo znaków (maks. ${max}). Skróć tekst.` };
+  }
+  if (/NIP prospekta/.test(msg)) return { field: "prospectNip", message: "NIP ma błędną sumę kontrolną — sprawdź cyfry." };
+  return null;
+}
+
 /** „Do etapu X brakuje 2 rzeczy” — liczebnik po polsku. */
 export function missingCountLabel(n: number): string {
   return n === 1 ? "1 rzecz" : `${n} rzeczy`;
@@ -175,13 +221,26 @@ export function monthlyTotalOf(s: Pick<ServiceState, "monthlyZdw" | "monthlyOfi"
   return round2(parts.reduce<number>((a, p) => a + (p ?? 0), 0));
 }
 
-/** Koniec umowy: start + N miesięcy − 1 dzień (lustro `addMonthsIso` backendu). */
-export function endDateFor(startIso: string, months: number): string | null {
+/**
+ * Koniec umowy — LUSTRO `contractEndDate` backendu (src/lib/term-limits.ts, G3): start + N miesięcy,
+ * dzień przycięty do długości miesiąca docelowego, bez odejmowania dnia (`2027-01-31` + 1 →
+ * `2027-02-28`, `2026-11-26` + 36 → `2029-11-26`). R7 (ADV2B-8): wcześniej front liczył starą
+ * regułą (−1 dzień, przeskok miesiąca) i pokazywał inną datę niż zapisywał serwer.
+ */
+export function contractEndDate(startIso: string, months: number): string | null {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(startIso);
-  if (!m || !months) return null;
-  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1 + months, Number(m[3])));
-  d.setUTCDate(d.getUTCDate() - 1);
-  return d.toISOString().slice(0, 10);
+  if (!m || !Number.isFinite(months)) return null;
+  const base = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, 1));
+  base.setUTCMonth(base.getUTCMonth() + Math.trunc(months));
+  const lastDay = new Date(Date.UTC(base.getUTCFullYear(), base.getUTCMonth() + 1, 0)).getUTCDate();
+  base.setUTCDate(Math.min(Number(m[3]), lastDay));
+  return base.toISOString().slice(0, 10);
+}
+
+/** Koniec umowy dla podglądu (0/brak długości = brak daty) — `contractEndDate`. */
+export function endDateFor(startIso: string, months: number): string | null {
+  if (!months) return null;
+  return contractEndDate(startIso, months);
 }
 
 /**
@@ -202,6 +261,8 @@ export function targetFromWinValues(
     effectiveDate: string;
     monthlyGi?: number | null;
     monthlyOfi?: number | null;
+    /** Lustro `endDatePolicy` backendu: `withAbonament` — zlecenie (koniec tylko ze zmianą abonamentu). */
+    endDatePolicy?: "always" | "withAbonament";
   }
 ): ServiceState {
   const ordered = SERVICE_KEYS.filter((k) => before.services.includes(k) || t.services.includes(k));
@@ -217,7 +278,7 @@ export function targetFromWinValues(
     monthlyOfi: before.monthlyOfi,
     monthlyGi: before.monthlyGi,
     monthlyRental: t.monthlyRental ?? before.monthlyRental,
-    expectedEndDate: t.contractMonths ? endDateFor(t.effectiveDate, t.contractMonths) : before.expectedEndDate,
+    expectedEndDate: before.expectedEndDate,
   };
   const beforeTotal = (before.monthlyZdw ?? 0) + (before.monthlyOfi ?? 0) + (before.monthlyGi ?? 0);
   if (t.monthlyGi != null || t.monthlyOfi != null) {
@@ -245,5 +306,27 @@ export function targetFromWinValues(
     const key = line === "zdw" ? "monthlyZdw" : line === "ofi" ? "monthlyOfi" : "monthlyGi";
     after = { ...after, [key]: round2((before[key] ?? 0) + delta) };
   }
-  return after;
+  return { ...after, expectedEndDate: endDateAfterChange(before, after, t.effectiveDate, t.contractMonths, t.endDatePolicy) };
+}
+
+/**
+ * Koniec umowy „po zmianie” — jak `computeServiceChanges` w backendzie: przy zleceniu
+ * (`withAbonament`) tylko ze zmianą abonamentu (linie, dzierżawa) albo nową usługą
+ * abonamentową; przy odnowieniu (`always`) zawsze; bez długości umowy — bez zmiany.
+ * R9 (ADV3-2): jedno źródło dla podglądu tylko do odczytu i dla edytowalnej tabelki arkusza.
+ */
+export function endDateAfterChange(
+  before: ServiceState,
+  after: Pick<ServiceState, "services" | "monthlyZdw" | "monthlyOfi" | "monthlyGi" | "monthlyRental">,
+  effectiveDate: string,
+  contractMonths: number | null,
+  policy: "always" | "withAbonament" = "always"
+): string | null {
+  if (!contractMonths) return before.expectedEndDate;
+  const abonamentChanged =
+    (["monthlyZdw", "monthlyOfi", "monthlyGi", "monthlyRental"] as const).some(
+      (k) => round2(before[k] ?? 0) !== round2(after[k] ?? 0)
+    ) || after.services.some((s) => !before.services.includes(s) && SERVICE_BY_KEY[s as ServiceKey]?.subscription);
+  if (policy === "always" || abonamentChanged) return endDateFor(effectiveDate, contractMonths) ?? before.expectedEndDate;
+  return before.expectedEndDate;
 }

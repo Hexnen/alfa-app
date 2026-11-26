@@ -46,11 +46,30 @@ interface PaginatedResponse<T> {
   totalPages: number;
 }
 
+/**
+ * H17 (bughunt 2026-11): zerwane połączenie dawało w UI surowe angielskie „Failed to
+ * fetch” (TypeError z `fetch`). Zamieniamy je na polski komunikat; przerwanie przez
+ * `AbortController` (AbortError) przechodzi bez zmian — wołający je rozpoznają.
+ */
+async function fetchOrOffline(input: string, init?: RequestInit): Promise<Response> {
+  try {
+    return await fetch(input, init);
+  } catch (err) {
+    if (err instanceof TypeError) {
+      throw Object.assign(new Error("Brak połączenia z serwerem — sprawdź internet i spróbuj ponownie."), {
+        status: 0,
+        code: "NETWORK",
+      });
+    }
+    throw err;
+  }
+}
+
 async function request<T>(
   endpoint: string,
   options?: RequestInit
 ): Promise<T> {
-  const response = await fetch(`${API_BASE}${endpoint}`, {
+  const response = await fetchOrOffline(`${API_BASE}${endpoint}`, {
     ...options,
     headers: {
       "Content-Type": "application/json",
@@ -66,7 +85,7 @@ async function request<T>(
   if (!response.ok || !data.success) {
     // `status` pozwala UI odróżnić „endpointu jeszcze nie ma" (404) albo brak
     // uprawnień (403) od zwykłego błędu walidacji — bez parsowania komunikatu.
-    throw Object.assign(new Error(data.error || `Request failed (${response.status})`), {
+    throw Object.assign(new Error(data.error || `Błąd serwera (${response.status}) — spróbuj ponownie.`), {
       status: response.status,
       // Klucze pól z błędu walidacji (np. `POST /leads/:id/win` → `missing`) —
       // formularz podświetla konkretne pola zamiast sklejonego zdania.
@@ -134,7 +153,7 @@ async function requestMultipart<T>(
 ): Promise<T> {
   // Bez Content-Type (boundary dokłada przeglądarka), ale identyfikator karty musi być —
   // notatka z załącznikami też ma odświeżyć kalendarz w innych kartach.
-  const response = await fetch(`${API_BASE}${endpoint}`, {
+  const response = await fetchOrOffline(`${API_BASE}${endpoint}`, {
     ...init,
     method,
     body,
@@ -142,7 +161,7 @@ async function requestMultipart<T>(
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok || !data.success) {
-    throw Object.assign(new Error(data.error || data.message || `Request failed (${response.status})`), {
+    throw Object.assign(new Error(data.error || data.message || `Błąd serwera (${response.status}) — spróbuj ponownie.`), {
       status: response.status,
     });
   }
@@ -1157,6 +1176,9 @@ export interface OrderInput {
   megaphoneCount?: number;
   vtoolsOfferNumber?: string;
   monthlyAmount?: number;
+  /** I4 (bughunt 2026-11): część abonamentu na osobnej linii GI / OFI — backend liczy ZDW = łączny − GI − OFI (nowy obiekt). */
+  monthlyGi?: number;
+  monthlyOfi?: number;
   contractLengthMonths?: number;
   rentalAmount?: number;
   rentalLengthMonths?: number;
@@ -1395,15 +1417,20 @@ export interface OrderApplyReductions {
 
 export async function applyOrderToObject(
   id: number,
-  confirm?: { confirmCurrent?: true; stateToken?: string; confirmReductions?: true }
+  /** `confirmEarly` (I6, bughunt 2026-11): świadome wprowadzenie przed datą zmiany (po 409 `APPLY_BEFORE_EFFECTIVE`). */
+  confirm?: { confirmCurrent?: true; stateToken?: string; confirmReductions?: true; confirmEarly?: true }
 ) {
   return request<
     ApiResponse<{ orderId: number; objectId: number; appliedAt: string; periodIds: number[]; changes?: ServiceChanges }>
   >(`/orders/${id}/apply-to-object`, { method: "POST", body: JSON.stringify(confirm ?? {}) });
 }
 
+/**
+ * `data.warnings` (I4, ekipa A2): zlecenie powstało, ale coś warto sprawdzić (np. kwota „w tym GI”
+ * nie podana — cały abonament poszedł do jednej linii). Pokazać po zapisie: `warningsOf` + `WarningsList`.
+ */
 export async function createOrder(data: OrderInput) {
-  return request<ApiResponse<Order>>("/orders", {
+  return request<ApiResponse<Order & { warnings?: string[] }>>("/orders", {
     method: "POST",
     body: JSON.stringify(data),
   });
@@ -4154,7 +4181,8 @@ export const offersApi = {
     projectId: number,
     data: { packageId?: number | null; contractorId?: number | null; objectId?: number | null } = {}
   ) {
-    return request<ApiResponse<Offer>>(`/offers/from-monitoring/${projectId}`, {
+    // J4/J5 (bughunt 2026-11): `data.warnings` — widełki pakietu i liczba kamer spoza zakresu.
+    return request<ApiResponse<Offer & { warnings?: string[] }>>(`/offers/from-monitoring/${projectId}`, {
       method: "POST",
       body: JSON.stringify(data),
     });
@@ -4405,7 +4433,21 @@ export interface LeadOfferFromProjectResult {
   params: Record<string, number>;
   /** Np. „Brak pakietów CCTV w katalogu — pozycje i ceny uzupełnia dział techniczny”. */
   warning: string | null;
+  /** J4 (bughunt 2026-11): PEŁNA lista ostrzeżeń (widełki pakietu, abonament liczony dla rzeczywistej liczby…); `warning` = pierwsze. */
+  warnings?: string[];
 }
+
+/**
+ * Wszystkie ostrzeżenia z odpowiedzi API (nowe `warnings[]` albo stare pojedyncze `warning`) —
+ * oferta z projektu, zlecenie (`POST /orders`). Wyświetla je wspólny `components/ui/warnings-list`.
+ */
+export function warningsOf(d: { warning?: string | null; warnings?: string[] | null } | null | undefined): string[] {
+  if (!d) return [];
+  if (Array.isArray(d.warnings) && d.warnings.length) return d.warnings.filter((w) => typeof w === "string" && w.trim());
+  return d.warning ? [d.warning] : [];
+}
+/** Ostrzeżenia oferty z projektu — ta sama reguła co `warningsOf`. */
+export const offerWarningsOf = warningsOf;
 
 /** Technik: prośba o projekt z minimum danych szansy (bez kwot). */
 export interface LeadRequestBrief extends LeadProjectRequest {
@@ -10814,6 +10856,8 @@ export interface LeadWinResult {
   contractorId: number;
   objectId: number;
   createdContractor: boolean;
+  /** G5 (bughunt 2026-11): kontrahent był zarchiwizowany — wygrana przywróciła go (`active=true`). */
+  reactivatedContractor?: boolean;
   createdObject: boolean;
   acceptedOfferId: number | null;
   closedOfferIds: number[];

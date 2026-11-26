@@ -22,12 +22,14 @@ import {
   syncObjectServiceFlags,
   todayIso,
   upsertServiceRowsFromFlags,
+  endServicePeriods,
   type ComputedObjectFlags,
 } from "../lib/object-services.js";
 import { parseObjectServices } from "../lib/object-services-validate.js";
 import { parseMapsUrlInput, stripTrailingCity } from "../lib/maps-url.js";
 import { isServiceKey, SERVICE_REGISTRY, type ServiceFlagField, type ServiceFlags, type ServiceKey } from "../lib/service-registry.js";
 import { isValidationError, parseDate, parseString, ValidationError } from "../lib/validate.js";
+import { MAX_MONTHLY_NET } from "../lib/term-limits.js";
 import {
   HAS_ANY_REVENUE_SQL,
   MONTHLY_REVENUE_SQL,
@@ -212,13 +214,13 @@ function abonamentPatch(
   const gi = body.monthlyGi !== undefined ? { monthlyGi: parseMoneyOrNull(body.monthlyGi, "Abonament GI") } : {};
   if (body.monthlyZdw !== undefined || body.monthlyOfi !== undefined) {
     return {
-      ...(body.monthlyZdw !== undefined ? { monthlyZdw: body.monthlyZdw ?? null } : {}),
-      ...(body.monthlyOfi !== undefined ? { monthlyOfi: body.monthlyOfi ?? null } : {}),
+      ...(body.monthlyZdw !== undefined ? { monthlyZdw: parseMoneyOrNull(body.monthlyZdw, "Abonament ZDW") } : {}),
+      ...(body.monthlyOfi !== undefined ? { monthlyOfi: parseMoneyOrNull(body.monthlyOfi, "Abonament OFI") } : {}),
       ...gi,
     };
   }
   if (body.monthlyValue === undefined) return gi;
-  const split = splitAbonament({ monthlyValue: body.monthlyValue ?? null, ...services });
+  const split = splitAbonament({ monthlyValue: parseMoneyOrNull(body.monthlyValue, "Abonament"), ...services });
   return {
     monthlyZdw: split.monthlyZdw,
     monthlyOfi: split.monthlyOfi,
@@ -226,12 +228,51 @@ function abonamentPatch(
   };
 }
 
-/** Kwota netto albo null (pusty string = null); inna wartość → 400. */
-function parseMoneyOrNull(v: unknown, label: string): number | null {
+/** Błąd kwoty — 400 z `code: "INVALID_AMOUNT"` (I8, bughunt 2026-11). */
+class AmountValidationError extends ValidationError {
+  readonly code = "INVALID_AMOUNT" as const;
+}
+
+/**
+ * Kwota netto albo null (pusty string = null); inna wartość → 400 `INVALID_AMOUNT`.
+ * I8 (bughunt 2026-11): wszystkie linie abonamentu, dzierżawa i koszty — wcześniej
+ * walidowana była tylko linia GI, a tekst („abc”) w `monthly_zdw` psuł sumy firmy.
+ * Liczba albo tekst liczbowy („12.5”), ≥ 0, ≤ `max` (domyślnie limit abonamentu z
+ * src/lib/term-limits.ts — ten sam, który blokuje wygraną i „Wprowadź do kartoteki”).
+ */
+function parseMoneyOrNull(v: unknown, label: string, max: number = MAX_MONTHLY_NET): number | null {
   if (v === null || v === "") return null;
-  const n = typeof v === "number" ? v : Number(v);
-  if (!Number.isFinite(n) || n < 0) throw new ValidationError(`${label}: nieprawidłowa kwota`);
+  const n = typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v.trim().replace(",", ".")) : NaN;
+  if (!Number.isFinite(n) || n < 0) throw new AmountValidationError(`${label}: nieprawidłowa kwota`);
+  if (n > max) throw new AmountValidationError(`${label}: maksymalnie ${max.toLocaleString("pl-PL")} zł`);
   return Math.round(n * 100) / 100;
+}
+
+/** Górna granica kosztu wdrożenia obiektu (jednorazowo) — sanity, nie reguła biznesowa. */
+const MAX_SETUP_COST = 100_000_000;
+
+/**
+ * I8: dzierżawa, koszt miesięczny i koszt wdrożenia z body → liczby (albo 400).
+ * Mutuje `body`, bo POST czyta je wprost, a PUT wpuszcza resztą (`...rest`).
+ * Klucz nieobecny = bez zmian.
+ */
+function normalizeMoneyFields(body: Record<string, unknown>): void {
+  if (body.monthlyRental !== undefined) body.monthlyRental = parseMoneyOrNull(body.monthlyRental, "Dzierżawa");
+  if (body.monthlyCost !== undefined) body.monthlyCost = parseMoneyOrNull(body.monthlyCost, "Koszt miesięczny");
+  if (body.setupCost !== undefined) body.setupCost = parseMoneyOrNull(body.setupCost, "Koszt wdrożenia", MAX_SETUP_COST);
+  // Linie abonamentu: walidacja PRZED transakcją (zapis — `abonamentPatch`).
+  if (body.monthlyZdw !== undefined) parseMoneyOrNull(body.monthlyZdw, "Abonament ZDW");
+  if (body.monthlyOfi !== undefined) parseMoneyOrNull(body.monthlyOfi, "Abonament OFI");
+  if (body.monthlyValue !== undefined) parseMoneyOrNull(body.monthlyValue, "Abonament");
+}
+
+/** 400 z polskim komunikatem i — dla kwot — `code`. */
+function validationJson(err: ValidationError) {
+  return {
+    success: false as const,
+    error: err.message,
+    ...(err instanceof AmountValidationError ? { code: err.code } : {}),
+  };
 }
 
 /** Rodzaj obiektu z body: undefined = bez zmian, null/pusty = wyczyść, tekst ≤ 100 znaków. */
@@ -345,7 +386,12 @@ app.get("/", async (c) => {
   // Nieznany klucz usługi po prostu nie nakłada filtru (tak samo jak nieznany
   // klucz sortowania) — literówka w URL-u nie może zwracać pustej listy.
   if (service && isServiceKey(service)) {
-    conditions.push(eq(SERVICE_COLUMNS[service], true));
+    // I7 (bughunt 2026-11): usługi z WŁASNĄ linią abonamentu (OFI, GI) łapią też obiekt
+    // z kwotą tej linii bez okresu (np. GI zdjęta, kwota została) — inaczej suma listy
+    // liczyła kwotę, a filtr gubił obiekt. Ten sam warunek co przekroje Analityki.
+    if (service === "ofi") conditions.push(sql`(objects.has_ofi = 1 or (coalesce(objects.monthly_ofi, 0) + 0) <> 0)`);
+    else if (service === "gi") conditions.push(sql`(objects.has_gi = 1 or (coalesce(objects.monthly_gi, 0) + 0) <> 0)`);
+    else conditions.push(eq(SERVICE_COLUMNS[service], true));
   }
 
   if (contractorId) {
@@ -792,6 +838,8 @@ app.get("/:id", async (c) => {
  * (data w kalendarzu, link tylko do Google). Rzuca `ValidationError`.
  */
 function parseServiceFields(body: Partial<ObjectInput>) {
+  // I8: kwoty (mutuje body — patrz `normalizeMoneyFields`).
+  normalizeMoneyFields(body as Record<string, unknown>);
   return {
     services: parseObjectServices(body.services),
     expectedEndDate: parseDate(body.expectedEndDate, "Przewidywane zakończenie"),
@@ -837,7 +885,7 @@ app.post("/", async (c) => {
     parsed = parseServiceFields(body);
   } catch (err) {
     if (isValidationError(err)) {
-      return c.json<ApiResponse<null>>({ success: false, error: err.message }, 400);
+      return c.json(validationJson(err), 400);
     }
     throw err;
   }
@@ -998,7 +1046,7 @@ app.put("/:id", async (c) => {
     parsed = parseServiceFields(body);
   } catch (err) {
     if (isValidationError(err)) {
-      return c.json<ApiResponse<null>>({ success: false, error: err.message }, 400);
+      return c.json(validationJson(err), 400);
     }
     throw err;
   }
@@ -1114,19 +1162,28 @@ app.put("/:id", async (c) => {
         servicesChanged = applyServiceRows(tx, id, services);
         syncObjectServiceFlags(tx, id);
         periods = readObjectServices(tx, id);
-      } else if (SERVICE_REGISTRY.some((d) => body[d.flag] === true && !existing[d.flag])) {
-        // D-8 2. rundy (R3): ścieżka flagowa z NOWO włączoną usługą zakłada okres
-        // (od dziś, szacunkowo) — inaczej flaga bez okresu znikała przy najbliższym syncu.
-        // Okresy dostają wszystkie włączone flagi bez wiersza (stare dane bez okresów też),
-        // potem sync jak w ścieżce okresów.
-        const inserted = upsertServiceRowsFromFlags(
-          tx,
-          id,
-          { ...flags, cameraCount: body.cameraCount !== undefined ? body.cameraCount ?? null : existing.cameraCount },
-          todayIso(),
-          { startEstimated: true }
-        );
-        if (inserted > 0) {
+      } else {
+        let touched = false;
+        // I11 (bughunt 2026-11): `has*: false` w ścieżce flagowej KOŃCZY okresy tej usługi
+        // (zaczęte — koniec wczoraj, przyszłe — usunięte). Wcześniej flaga gasła, a okres
+        // zostawał otwarty i nocny sync zapalał ją z powrotem („rozjazd cache”).
+        const turnedOff = SERVICE_REGISTRY.filter((d) => body[d.flag] === false).map((d) => d.key);
+        if (turnedOff.length > 0 && endServicePeriods(tx, id, turnedOff) > 0) touched = true;
+        if (SERVICE_REGISTRY.some((d) => body[d.flag] === true && !existing[d.flag])) {
+          // D-8 2. rundy (R3): ścieżka flagowa z NOWO włączoną usługą zakłada okres
+          // (od dziś, szacunkowo) — inaczej flaga bez okresu znikała przy najbliższym syncu.
+          // Okresy dostają wszystkie włączone flagi bez wiersza (stare dane bez okresów też),
+          // potem sync jak w ścieżce okresów.
+          const inserted = upsertServiceRowsFromFlags(
+            tx,
+            id,
+            { ...flags, cameraCount: body.cameraCount !== undefined ? body.cameraCount ?? null : existing.cameraCount },
+            todayIso(),
+            { startEstimated: true, ignoreEnded: true }
+          );
+          if (inserted > 0) touched = true;
+        }
+        if (touched) {
           servicesChanged = true;
           syncObjectServiceFlags(tx, id);
           periods = readObjectServices(tx, id);

@@ -43,6 +43,7 @@ import {
 } from "@/lib/api";
 import { formatCurrency, joinAddress, todayIsoLocal } from "@/lib/utils";
 import { serviceLabel } from "@/lib/serviceRegistry";
+import { camerasCount } from "@/lib/calendar-labels";
 
 const ZERO_TOTALS: OfferTotals = {
   oneTimePrice: 0,
@@ -387,7 +388,7 @@ function ObjectStateStrip({ lead }: { lead: LeadDetail }) {
   const o = lead.object!;
   const parts: string[] = [];
   if (o.services.length) parts.push(o.services.map(serviceLabel).join(", "));
-  if (o.cameraCount != null) parts.push(`${o.cameraCount} kamer`);
+  if (o.cameraCount != null) parts.push(camerasCount(o.cameraCount));
   if (o.monthlyTotal != null && o.monthlyTotal > 0) parts.push(`abonament ${formatCurrency(o.monthlyTotal)}/mies.`);
   return (
     <div className="flex items-start gap-2 rounded-md border bg-muted/40 px-3 py-2 text-sm" data-testid="offer-object-state">

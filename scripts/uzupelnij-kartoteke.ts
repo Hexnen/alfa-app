@@ -5,7 +5,7 @@
  *   npx tsx scripts/uzupelnij-kartoteke.ts --report=<plik.md> # gdzie zapisać raport
  *
  * Honoruje ALFA_DB_PATH (src/db/index.ts) — pierwsze przebiegi rób na kopii bazy.
- * Skrypt jest IDEMPOTENTNY: dotyka wyłącznie pól pustych (objects.monthly_zdw i monthly_ofi IS NULL,
+ * Skrypt jest IDEMPOTENTNY: dotyka wyłącznie pól pustych (objects.monthly_zdw, monthly_ofi i monthly_gi IS NULL,
  * objects.company_id IS NULL, hr_objects.object_id IS NULL, brakujące wiersze `companies`),
  * więc drugi przebieg nie ma już czego zmieniać.
  *
@@ -271,7 +271,9 @@ function pickPayment(
 }
 
 const ofiTargets = realObjects
-  .filter((o) => o.hasOfi && o.status === "active" && o.monthlyZdw === null && o.monthlyOfi === null)
+  // I12 (bughunt 2026-11): „bez abonamentu” = żadna linia (także GI) — obiekt z samą GI
+  // dostałby inaczej dopisany abonament z wpływu bankowego (podwójne liczenie).
+  .filter((o) => o.hasOfi && o.status === "active" && o.monthlyZdw === null && o.monthlyOfi === null && o.monthlyGi === null)
   .sort((a, b) => a.id - b.id);
 
 for (const o of ofiTargets) {
@@ -413,7 +415,7 @@ function monthlyOf(objectId: number): number | null {
   if (!o) return null;
   // „Znana cena" to suma obu linii abonamentu — po rozbiciu (migracja 0082)
   // pojedynczej kolumny `monthly_value` już się nie czyta.
-  return monthlyValueOf(o.monthlyZdw, o.monthlyOfi);
+  return monthlyValueOf(o.monthlyZdw, o.monthlyOfi, o.monthlyGi);
 }
 
 for (const g of groups) {
@@ -647,7 +649,7 @@ if (apply) {
     for (const s of setMonthly) {
       const current = tx.select().from(schema.objects).where(eq(schema.objects.id, s.id)).get();
       // Idempotencja: obiekt z JAKĄKOLWIEK uzupełnioną linią abonamentu zostaje.
-      if (!current || current.monthlyZdw !== null || current.monthlyOfi !== null) continue;
+      if (!current || current.monthlyZdw !== null || current.monthlyOfi !== null || current.monthlyGi !== null) continue;
       const notes = [current.notes?.trim(), s.note].filter(Boolean).join("\n");
       // Kwotę zapisujemy ROZBITĄ na linie — tą samą regułą, co migracja 0082
       // (src/lib/abonament-split.ts). Notatka `s.note` niesie pochodzenie ceny
@@ -659,10 +661,13 @@ if (apply) {
         hasCameras: current.hasCameras,
         hasSswin: current.hasSswin,
         hasVideoreception: current.hasVideoreception,
+        hasVideoverification: current.hasVideoverification,
+        hasKd: current.hasKd,
+        hasGi: current.hasGi,
         notes: [s.note, current.notes ?? ""].join("\n"),
       });
       tx.update(schema.objects)
-        .set({ monthlyZdw: split.monthlyZdw, monthlyOfi: split.monthlyOfi, notes })
+        .set({ monthlyZdw: split.monthlyZdw, monthlyOfi: split.monthlyOfi, monthlyGi: split.monthlyGi ?? null, notes })
         .where(eq(schema.objects.id, s.id))
         .run();
       stats.monthly++;

@@ -63,7 +63,7 @@ export interface VersionUpdate {
  */
 export const UPDATES_CURRENT: VersionUpdate[] = [
   {
-    version: "1.25.0",
+    version: "1.25.0–1.25.1",
     date: "2026-11-26",
     title: "Lejek sprzedaży: od szansy do zlecenia",
     entries: [
@@ -96,6 +96,31 @@ export const UPDATES_CURRENT: VersionUpdate[] = [
         text: "Usługi mają jedną wspólną listę: OFI i grupa interwencyjna są osobno, doszły kontrola dostępu i wideoweryfikacja",
         type: "tweak",
         module: "ogolne",
+      },
+      {
+        text: "Designer ponawia nieudany zapis projektu i pokazuje, że zmiany jeszcze nie są zapisane, zamiast gubić je po odświeżeniu strony",
+        type: "fix",
+        module: "techniczny",
+      },
+      {
+        text: "Gdy dwie osoby pracują nad tym samym projektem, designer pyta, czyją wersję zostawić, i odkłada drugą w „Wersjach”",
+        type: "fix",
+        module: "techniczny",
+      },
+      {
+        text: "Kwota z oferty od razu zasila wartość szansy i lejek, bez przepisywania jej ręcznie na karcie szansy",
+        type: "fix",
+        module: "handlowy",
+      },
+      {
+        text: "Edytor oferty na telefonie pokazuje nazwy i ceny pozycji, a przy rozbudowie długość umowy ustawia się wprost w arkuszu wygranej",
+        type: "fix",
+        module: "handlowy",
+      },
+      {
+        text: "Zlecenie wprowadzane do kartoteki bierze aktualne dane zlecenia, a „Wygrane” przy rozbudowie liczą różnicę abonamentu",
+        type: "fix",
+        module: "kadry",
       },
     ],
   },

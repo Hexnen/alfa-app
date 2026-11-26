@@ -49,6 +49,7 @@ import {
   apiErrorStatus,
   leadDesignerHref,
   leadProjectsApi,
+  offerWarningsOf,
   type LeadDetail,
   type LeadOfferFromProjectResult,
   type LeadProjectCameraType,
@@ -59,6 +60,7 @@ import {
 import { OFFER_STATUS_META } from "@/components/offers/offersShared";
 import { pillClass } from "@/lib/calendar-labels";
 import { cn, formatDate } from "@/lib/utils";
+import { WarningsList } from "@/components/ui/warnings-list";
 import { ReadinessField } from "./ReadinessField";
 
 const CAM_TYPE_LABEL: Record<LeadProjectCameraType, string> = {
@@ -593,7 +595,7 @@ function OfferFromProjectDialog({
     try {
       const res = await leadProjectsApi.offerFromProject(leadId, { projectId: project.id, packageId: data.catalogEmpty ? null : packageId });
       if (!res.data) throw new Error("Serwer nie zwrócił oferty.");
-      if (res.data.warning) {
+      if (offerWarningsOf(res.data).length) {
         setResult(res.data);
         onCreated(res.data, false);
       } else {
@@ -637,11 +639,8 @@ function OfferFromProjectDialog({
             <p className="flex items-center gap-1.5 text-sm font-medium text-emerald-700 dark:text-emerald-400">
               <CheckCircle2 className="h-4 w-4" /> Oferta {result.offer.number} utworzona — liczba kamer przeniesiona.
             </p>
-            {result.warning && (
-              <p className="rounded-md border border-amber-300 bg-amber-50 p-2.5 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200">
-                {result.warning}
-              </p>
-            )}
+            {/* J4 (ekipa B): wszystkie ostrzeżenia, nie tylko pierwsze — zostają na ekranie, aż handlowiec zamknie okno. */}
+            <WarningsList warnings={offerWarningsOf(result)} testId="lead-project-offer-warnings" />
           </div>
         ) : (
           <div className="space-y-2">

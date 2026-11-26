@@ -280,7 +280,7 @@ export function HandlowyKontakty() {
           onClick={() => toggleSort(sortKey)}
           aria-label={`Sortuj po: ${label}`}
           className={cn(
-            "-mx-1 inline-flex items-center gap-1 rounded px-1 transition-colors hover:text-foreground",
+            "-mx-1 inline-flex items-center gap-1 rounded px-1 transition-colors hover:text-foreground max-md:min-h-[44px]",
             active ? "text-foreground" : "text-muted-foreground"
           )}
         >
@@ -381,7 +381,9 @@ export function HandlowyKontakty() {
         </p>
       )}
 
-      <div className={cn("grid gap-4", selected && "lg:grid-cols-[1fr_360px]")}>
+      {/* H4 (bughunt 2026-11): `minmax(0,1fr)` — bez tego ścieżka siatki brała min-content
+          9-kolumnowej tabeli i na telefonie przewijała się w bok cała strona, a nie tabela. */}
+      <div className={cn("grid grid-cols-[minmax(0,1fr)] gap-4", selected && "lg:grid-cols-[minmax(0,1fr)_360px]")}>
         <Card className="min-w-0">
           <CardContent className="p-0">
             {loading && rows.length === 0 ? (
@@ -396,7 +398,9 @@ export function HandlowyKontakty() {
                   : "Kartoteka jest pusta — dodaj pierwszą osobę kontaktową."}
               </p>
             ) : (
-              <div className="overflow-x-auto">
+              /* `relative`: `sr-only` przy gwiazdce jest `absolute` — bez pozycjonowanego
+                 przodka liczył się do szerokości CAŁEJ strony (telefon przewijał się w bok, H4). */
+              <div className="relative overflow-x-auto">
                 <table className="w-full text-sm" data-testid="kontakty-table">
                   <thead className="border-b text-xs">
                     <tr>
@@ -430,7 +434,7 @@ export function HandlowyKontakty() {
                             <a
                               href={`tel:${c.phone.replace(/\s+/g, "")}`}
                               onClick={(e) => e.stopPropagation()}
-                              className="inline-flex items-center gap-1 hover:underline"
+                              className="inline-flex max-md:min-h-[44px] items-center gap-1 hover:underline"
                             >
                               <Phone className="h-3.5 w-3.5 text-muted-foreground" aria-hidden />
                               {c.phone}
@@ -444,7 +448,7 @@ export function HandlowyKontakty() {
                             <a
                               href={`mailto:${c.email}`}
                               onClick={(e) => e.stopPropagation()}
-                              className="inline-flex items-center gap-1 truncate hover:underline"
+                              className="inline-flex max-md:min-h-[44px] items-center gap-1 truncate hover:underline"
                             >
                               <Mail className="h-3.5 w-3.5 text-muted-foreground" aria-hidden />
                               {c.email}
@@ -496,7 +500,7 @@ export function HandlowyKontakty() {
                                   ? "Zdejmij oznaczenie osoby głównej"
                                   : "Ustaw jako główną osobę kontrahenta"
                             )}
-                            className="rounded p-1 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                            className="rounded p-1 max-md:p-3 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                           >
                             <Star
                               className={cn(

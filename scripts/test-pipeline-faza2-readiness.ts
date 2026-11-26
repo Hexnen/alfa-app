@@ -24,7 +24,7 @@ import offersRoutes from "../src/routes/offers.js";
 import ordersRoutes from "../src/routes/orders.js";
 import { tabPermissionGuard } from "../src/middleware/auth.js";
 import { validateNIP } from "../src/utils/nip.js";
-import { syncObjectServiceFlags } from "../src/lib/object-services.js";
+import { flagsFromServices, syncObjectServiceFlags } from "../src/lib/object-services.js";
 import type { PermissionMap } from "../src/lib/auth/permissions.js";
 import type { User } from "../src/db/schema.js";
 
@@ -251,7 +251,7 @@ try {
   // =========================================================================
   // 3. Wymagania zależne od usług (etap „wygrany”)
   // =========================================================================
-  const svcLead = (await A("POST", "/leads", { title: `${PREFIX} SSWiN`, prospectName: `${PREFIX} P`, prospectNip: freshNip(), services: ["sswin"], prospectPhone: "600" })).data;
+  const svcLead = (await A("POST", "/leads", { title: `${PREFIX} SSWiN`, prospectName: `${PREFIX} P`, prospectNip: freshNip(), services: ["sswin"], prospectPhone: "600100200" /* bughunt-11 G10: ≥ 7 cyfr */ })).data;
   const wonMiss = (svcLead.readiness.blocked.wygrany as number) > 0;
   const svcItems = (await A("GET", `/leads/${svcLead.id}`)).data.readiness;
   void svcItems;
@@ -334,27 +334,36 @@ try {
   ok("6i: `orders` bez `objects` → 403", (await ORD("POST", `/orders/${rOrder.id}/apply-to-object`)).status === 403);
   const getOrd = await OFFICE("GET", `/orders/${rOrder.id}`);
   ok("6j: GET /orders/:id — serviceChanges sparsowane, appliedAt null", getOrd.status === 200 && getOrd.data.serviceChanges?.ops?.length === 2 && getOrd.data.appliedAt === null, getOrd.data);
-  const apply = await OFFICE("POST", `/orders/${rOrder.id}/apply-to-object`);
+  const apply = await OFFICE("POST", `/orders/${rOrder.id}/apply-to-object`, { confirmEarly: true } /* bughunt-11 I6: data zmiany w przyszłości */);
   ok("6k: „Wprowadź do kartoteki” → 200", apply.status === 200 && apply.data.periodIds.length === 2, apply);
   const periods = db.select().from(schema.objectServices).where(eq(schema.objectServices.objectId, oR.id)).all();
   const cams = periods.filter((p) => p.service === "kamery");
   ok("6l: stary okres kamer nietknięty + OSOBNY okres +4 od daty zmiany", cams.length === 2 && cams.some((p) => p.cameraCount === 8 && p.endDate === null && p.startDate === "2024-01-01") &&
     cams.some((p) => p.cameraCount === 4 && p.startDate === "2027-01-01"), cams);
-  ok("6m: BRAK podwojenia kamer mimo przyszłej daty (8 + 4 = 12, nie 20)", objRow(oR.id).cameraCount === 12, objRow(oR.id).cameraCount);
-  ok("6n: KD jako nowy okres, flaga has_kd", periods.some((p) => p.service === "kd" && p.startDate === "2027-01-01") && objRow(oR.id).hasKd === true, periods);
-  ok("6o: abonament ZDW 550, koniec umowy start + 36 mies.", objRow(oR.id).monthlyZdw === 550 && objRow(oR.id).expectedEndDate === "2029-12-31", objRow(oR.id));
+  // bughunt-11 I6 (Ekipa A2): cache flag = stan „na dziś” — rozbudowa od 2027-01-01 wchodzi do
+  // `camera_count`/`has_kd` w dniu startu (sync dzienny); stan zakontraktowany liczy się z okresów.
+  const today6 = { cams: objRow(oR.id).cameraCount, kd: objRow(oR.id).hasKd };
+  const contracted6 = flagsFromServices(periods);
+  syncObjectServiceFlags(db, oR.id, "2027-01-01"); // dzień startu — zmiana „dojrzewa”
+  ok("6m: BRAK podwojenia kamer mimo przyszłej daty (8 + 4 = 12, nie 20); dziś 8, od 2027-01-01 12",
+    today6.cams === 8 && contracted6.cameraCount === 12 && objRow(oR.id).cameraCount === 12, { today6, contracted6, after: objRow(oR.id).cameraCount });
+  ok("6n: KD jako nowy okres, flaga has_kd od dnia startu (dziś jeszcze nie)", periods.some((p) => p.service === "kd" && p.startDate === "2027-01-01") &&
+    today6.kd === false && contracted6.hasKd === true && objRow(oR.id).hasKd === true, periods);
+  ok("6o: abonament ZDW 550, koniec umowy start + 36 mies.", objRow(oR.id).monthlyZdw === 550 && objRow(oR.id).expectedEndDate === "2030-01-01" /* bughunt-11 G3: start + 36 mies. */, objRow(oR.id));
   ok("6p: historia obiektu „Zmiana ze zlecenia”", db.select().from(schema.objectHistory).where(eq(schema.objectHistory.objectId, oR.id)).all().some((h) => (h.description ?? "").includes(rOrder.orderNumber)));
-  const apply2 = await OFFICE("POST", `/orders/${rOrder.id}/apply-to-object`);
+  const apply2 = await OFFICE("POST", `/orders/${rOrder.id}/apply-to-object`, { confirmEarly: true });
   ok("6q: ponowne wprowadzenie → 409 (idempotencja)", apply2.status === 409 && objRow(oR.id).cameraCount === 12, apply2);
   const reopenWon = await A("PATCH", `/leads/${rId}/stage`, { stage: "negocjacje" });
   ok("6r: cofnięcie z „wygrany” przy zleceniu → 400 REOPEN_BLOCKED", reopenWon.status === 400 && reopenWon.code === "REOPEN_BLOCKED", reopenWon);
   // Pusta różnica = 400 NO_CHANGES; zmniejszenie kamer = 400.
   const oSame = objectWith(cR.id, "Obiekt bez zmian", [{ service: "kamery", cameraCount: 5 }], { address: "ul. Ta Sama 5" });
   const same = await A("POST", "/leads", { title: `${PREFIX} Bez zmian`, contractorId: cR.id, objectId: oSame.id, kind: "rozbudowa", services: ["kamery"], cameraCount: 5, serviceStartDate: "2027-01-01" });
-  const sameWin = await A("POST", `/leads/${same.data.id}/win`, { noOffer: true });
-  ok("6s: rozbudowa bez żadnej zmiany → 400 NO_CHANGES", sameWin.status === 400 && sameWin.code === "NO_CHANGES", sameWin);
   const lessWin = await A("POST", `/leads/${same.data.id}/win`, { noOffer: true, cameraCount: 3 });
   ok("6t: stan docelowy mniejszy niż obecny → 400 (zmniejszenie w kartotece)", lessWin.status === 400 && /kartotece/.test(lessWin.error ?? ""), lessWin);
+  // bughunt-11 G1: pusta różnica w trybie zlecenia jest legalna (sprzedaż jednorazowa) → zlecenie „zmiana” bez migawki.
+  const sameWin = await A("POST", `/leads/${same.data.id}/win`, { noOffer: true });
+  const sameOrd = sameWin.data?.orderId ? db.select().from(schema.orders).where(eq(schema.orders.id, sameWin.data.orderId)).get() : undefined;
+  ok("6s: rozbudowa bez żadnej zmiany → 201, zlecenie „zmiana” bez „było → będzie” (bughunt-11 G1)", sameWin.status === 201 && sameOrd?.kind === "zmiana" && sameOrd?.serviceChanges == null && objRow(oSame.id).cameraCount === 5, { sameWin, sameOrd });
 
   // --- 5b. ODNOWIENIE: bez wizji, wygrana BEZ zlecenia, zmiana warunków na obiekcie
   const oN = objectWith(cR.id, "Obiekt do odnowienia", [{ service: "sswin" }], { address: "ul. Odnowy 1", monthlyZdw: 300, expectedEndDate: "2026-12-31" });
@@ -375,7 +384,7 @@ try {
   ok("5e2: [R5] handlowiec: odnowienie → 403 RENEWAL_NEEDS_OFFICE, obiekt bez zmian", nNoOffer.status === 403 && nNoOffer.code === "RENEWAL_NEEDS_OFFICE" && objRow(oN.id).monthlyZdw === 300, nNoOffer);
   const nWin = await ADMR("POST", `/leads/${nId}/win`, { noOffer: true, serviceStartDate: "2027-01-01", contractLengthMonths: 24 });
   ok("5f: win odnowienia → 201, mode=renewal, BEZ zlecenia", nWin.status === 201 && nWin.data.mode === "renewal" && nWin.data.orderId === null && db.select().from(schema.orders).where(eq(schema.orders.leadId, nId)).all().length === ordersBeforeN, nWin);
-  ok("5g: obiekt: abonament 330, koniec umowy 2028-12-31, bez nowych okresów", objRow(oN.id).monthlyZdw === 330 && objRow(oN.id).expectedEndDate === "2028-12-31" &&
+  ok("5g: obiekt: abonament 330, koniec umowy 2029-01-01 (bughunt-11 G3), bez nowych okresów", objRow(oN.id).monthlyZdw === 330 && objRow(oN.id).expectedEndDate === "2029-01-01" &&
     db.select().from(schema.objectServices).where(eq(schema.objectServices.objectId, oN.id)).all().length === 1, objRow(oN.id));
   ok("5h: historia obiektu (odnowienie) + szansa wygrana z won_changes", db.select().from(schema.objectHistory).where(eq(schema.objectHistory.objectId, oN.id)).all().some((h) => (h.description ?? "").includes("odnowienie")) &&
     leadRow(nId).stage === "wygrany" && !!leadRow(nId).wonChanges, leadRow(nId));

@@ -34,6 +34,7 @@ import {
 import { canEdit, canView, isAdmin } from "../lib/auth/permissions.js";
 import { createOrderInTransactionSync, parseOrderInput } from "../services/orders.js";
 import { isValidEmail, ValidationError } from "../lib/validate.js";
+import { EMPTY_CHANGES_JSON, wonMonthlyGain } from "../lib/abonament-split.js";
 import { acceptOfferWithOrderSync, offerToOrderFields } from "./offers.js";
 import { getUser } from "../middleware/auth.js";
 import { canSeeOfferCosts, redactOfferCosts } from "../lib/offer-costs.js";
@@ -53,6 +54,7 @@ import {
   syncObjectServiceFlags,
   todayIso,
   upsertServiceRowsFromFlags,
+  withContractedServiceFlags,
 } from "../lib/object-services.js";
 import {
   SALES_ALL_KEY,
@@ -96,6 +98,8 @@ import {
   loadReadinessInput,
   missingMessage,
   objectServiceState,
+  offerCameraCount,
+  offerItemCategories,
   sameServiceState,
   type ReadinessItem,
   type ServiceChanges,
@@ -103,7 +107,7 @@ import {
   wonOnlyByWin,
 } from "../lib/lead-readiness.js";
 import { isMfError, lookupCompanyByNip } from "../lib/mf-whitelist.js";
-import { closeLeadProjectRequests, leadProjectCameraCount } from "../lib/lead-projects.js";
+import { closeLeadProjectRequests, leadProjectCameraCount, syncLeadProjectRequestEvents } from "../lib/lead-projects.js";
 import { publishCalendarChange } from "../lib/calendar-live.js";
 import { amountError, firstError, monthsError, strictNumber, termDateError, MAX_CONTRACT_MONTHS } from "../lib/term-limits.js";
 
@@ -600,6 +604,32 @@ app.get("/pick", async (c) => {
  */
 const WON_MONTHLY_SQL = sql`coalesce((select o.monthly_amount from orders o where o.id = leads.order_id and o.monthly_amount > 0), leads.estimated_monthly, 0)`;
 
+/**
+ * I5 (bughunt 2026-11, Ekipa A2): suma „Wygrane” (kanban, pulpit) — wygrana na ISTNIEJĄCYM
+ * obiekcie (`kind ≠ nowy_obiekt`) liczy PRZYROST abonamentu z migawki „było → będzie”
+ * (`leads.won_changes` przy odnowieniu, `orders.service_changes` zlecenia `kind=zmiana`),
+ * tą samą funkcją co lejek analityki (`wonMonthlyGain`, src/lib/abonament-split.ts).
+ * Bez migawki (starsze dane) zostaje `WON_MONTHLY_SQL`. Nowy obiekt — jak dotąd.
+ */
+function wonMonthlySum(where: SQL | undefined): number {
+  const rows = db
+    .select({
+      kind: schema.leads.kind,
+      wonChanges: schema.leads.wonChanges,
+      orderChanges: sql<string | null>`(select coalesce(o.service_changes, ${EMPTY_CHANGES_JSON}) from orders o where o.id = leads.order_id and o.kind = 'zmiana')`,
+      base: sql<number | null>`${WON_MONTHLY_SQL}`,
+    })
+    .from(schema.leads)
+    .where(where)
+    .all();
+  let sum = 0;
+  for (const r of rows) {
+    const base = Number(r.base ?? 0) || 0;
+    sum += r.kind !== "nowy_obiekt" ? wonMonthlyGain(r.wonChanges ?? r.orderChanges) ?? base : base;
+  }
+  return Math.round(sum * 100) / 100;
+}
+
 app.get("/board", async (c) => {
   try {
     const user = getUser(c);
@@ -643,7 +673,7 @@ app.get("/board", async (c) => {
       const agg = db
         .select({
           count: sql<number>`count(*)`,
-          monthly: stage === "wygrany" ? sql<number | null>`sum(${WON_MONTHLY_SQL})` : sql<number | null>`sum(coalesce(leads.estimated_monthly, 0))`,
+          monthly: sql<number | null>`sum(coalesce(leads.estimated_monthly, 0))`,
           setup: sql<number | null>`sum(coalesce(leads.estimated_setup, 0))`,
         })
         .from(schema.leads)
@@ -665,7 +695,8 @@ app.get("/board", async (c) => {
       return {
         stage,
         count: Number(agg?.count ?? 0),
-        monthly: Number(agg?.monthly ?? 0),
+        // I5: „Wygrane” — przyrost abonamentu przy rozbudowie/odnowieniu (`wonMonthlySum`).
+        monthly: stage === "wygrany" ? wonMonthlySum(where) : Number(agg?.monthly ?? 0),
         setup: Number(agg?.setup ?? 0),
         items: loadLeads(db, ids, now),
       };
@@ -735,16 +766,18 @@ app.get("/stats/pipeline", async (c) => {
       return out;
     };
 
+    const wonWhere = and(...conds, eq(schema.leads.stage, "wygrany"), ...closedRange("won_at"));
     const won = db
       .select({
         count: sql<number>`count(*)`,
-        // QA W5 (B5): wygrana = faktyczna kwota zlecenia (łącznie z GI/OFI), potem abonament szansy.
-        monthly: sql<number | null>`sum(${WON_MONTHLY_SQL})`,
         setup: sql<number | null>`sum(coalesce(leads.estimated_setup, 0))`,
       })
       .from(schema.leads)
-      .where(and(...conds, eq(schema.leads.stage, "wygrany"), ...closedRange("won_at")))
+      .where(wonWhere)
       .get();
+    // QA W5 (B5): wygrana = faktyczna kwota zlecenia (łącznie z GI/OFI), potem abonament szansy;
+    // I5 (bughunt 2026-11): na istniejącym obiekcie — przyrost abonamentu (`wonMonthlySum`).
+    const wonMonthlyTotal = wonMonthlySum(wonWhere);
 
     const lostConds = and(...conds, eq(schema.leads.stage, "przegrany"), ...closedRange("lost_at"));
     const lostTotal = db
@@ -785,7 +818,7 @@ app.get("/stats/pipeline", async (c) => {
         byStage,
         won: {
           count: Number(won?.count ?? 0),
-          monthly: Number(won?.monthly ?? 0),
+          monthly: wonMonthlyTotal,
           setup: Number(won?.setup ?? 0),
         },
         lost: { count: Number(lostTotal?.count ?? 0), byReason },
@@ -1180,13 +1213,33 @@ function parseLeadInput(b: Record<string, unknown>, partial: boolean): LeadPatch
   if (has("prospectName")) out.prospectName = optText(b.prospectName, "prospectName", 200);
   if (has("prospectNip")) {
     const nip = optText(b.prospectNip, "prospectNip", 20);
+    // G13 (bughunt 2026-11): po zdjęciu prefiksu „PL” i separatorów dokładnie 10 cyfr —
+    // `normalizeNIP` obcina do 10, więc 11. cyfra po cichu dawała (czasem poprawny) cudzy NIP.
+    if (nip) {
+      const bare = nip.trim().replace(/^PL/i, "");
+      if (/[^\d\s.\-]/.test(bare) || bare.replace(/\D/g, "").length !== 10) {
+        throw new GateError(400, "NIP musi mieć dokładnie 10 cyfr (bez prefiksu kraju)", { code: "INVALID_NIP" });
+      }
+    }
     if (nip && !validateNIP(normalizeNIP(nip))) {
       throw new ApiError(400, "Nieprawidłowy NIP prospekta (błędna suma kontrolna)");
     }
     out.prospectNip = nip ? normalizeNIP(nip) : null;
   }
-  if (has("prospectPhone")) out.prospectPhone = optText(b.prospectPhone, "prospectPhone", 60);
-  if (has("prospectEmail")) out.prospectEmail = optText(b.prospectEmail, "prospectEmail", 200);
+  if (has("prospectPhone")) {
+    out.prospectPhone = optText(b.prospectPhone, "prospectPhone", 60);
+    // G10 (bughunt 2026-11): łagodnie — co najmniej 7 cyfr (format dowolny: +48, spacje, myślniki).
+    if (out.prospectPhone && out.prospectPhone.replace(/\D/g, "").length < 7) {
+      throw new GateError(400, "Telefon klienta: podaj numer (co najmniej 7 cyfr)", { code: "INVALID_PHONE" });
+    }
+  }
+  if (has("prospectEmail")) {
+    out.prospectEmail = optText(b.prospectEmail, "prospectEmail", 200);
+    // G10: zły e-mail wychodził dopiero przy wygranej („E-mail kontrahenta musi być adresem e-mail”).
+    if (out.prospectEmail && !isValidEmail(out.prospectEmail)) {
+      throw new GateError(400, "Nieprawidłowy e-mail klienta", { code: "INVALID_EMAIL" });
+    }
+  }
   if (has("objectKind")) out.objectKind = optText(b.objectKind, "objectKind", 100);
   // Adres bez końcowego „województwo …”/„Polska” (geokoder z frontu je dokleja).
   // QA W3 (B5): bez końcowego członu równego miastu („ul. X 7, Płock” + city „Płock”).
@@ -1481,6 +1534,56 @@ function defaultLeadOwner(objectId: number | null, contractorId: number | null):
   return null;
 }
 
+/**
+ * G2 (bughunt 2026-11): szansa wygrana ze zleceniem (albo z zapisaną zmianą warunków odnowienia)
+ * ma klienta, obiekt, rodzaj, usługi i warunki „zamrożone” — źródłem prawdy jest zlecenie/kartoteka.
+ * Blokuje tylko RÓŻNICĘ (front może odesłać cały formularz z niezmienionymi wartościami);
+ * notatki, opiekun, kontakty, tytuł i reszta pól — edytowalne.
+ */
+const WON_FROZEN_FIELDS: { key: keyof LeadPatch; label: string }[] = [
+  { key: "contractorId", label: "klient" },
+  { key: "prospectNip", label: "NIP klienta" },
+  { key: "objectId", label: "obiekt" },
+  { key: "kind", label: "rodzaj szansy" },
+  { key: "services", label: "usługi" },
+  { key: "estimatedMonthly", label: "abonament" },
+  { key: "estimatedSetup", label: "wdrożenie" },
+  { key: "cameraCount", label: "liczba kamer" },
+  { key: "contractMonths", label: "długość umowy" },
+];
+
+function assertWonLeadFrozen(before: typeof schema.leads.$inferSelect, patch: LeadPatch): void {
+  if (before.orderId == null && before.wonChanges == null) return;
+  const norm = (k: keyof LeadPatch, v: unknown): unknown => {
+    if (k === "services") return Array.isArray(v) ? [...(v as string[])].sort().join(",") : "";
+    if (typeof v === "number") return Math.round(v * 100) / 100;
+    return v ?? null;
+  };
+  // R7 (ADV2B-1): pole zamrożone wysłane jako `null` (pusty) albo z wartością równą obecnej
+  // to „bez zmiany” — okno „Edytuj szansę” historycznie wysyła `prospectNip: null` przy kliencie
+  // z kartoteki i `objectId: null` przy szansie „nowy obiekt”. Takie klucze ZDEJMUJEMY z patcha,
+  // żeby zapis nigdy po cichu nie zerował obiektu/NIP-u/warunków wygranej szansy.
+  const changed: typeof WON_FROZEN_FIELDS = [];
+  for (const f of WON_FROZEN_FIELDS) {
+    const v = patch[f.key];
+    if (v === undefined) continue;
+    const empty = v === null || (f.key === "services" && Array.isArray(v) && v.length === 0);
+    if (empty || norm(f.key, v) === norm(f.key, (before as Record<string, unknown>)[f.key])) {
+      delete patch[f.key];
+      continue;
+    }
+    changed.push(f);
+  }
+  if (!changed.length) return;
+  const where = before.orderId != null
+    ? "Szansa jest wygrana i ma zlecenie — zmiany warunków wprowadź na zleceniu"
+    : "Szansa jest wygrana, a nowe warunki zapisano na obiekcie — zmiany wprowadź w kartotece obiektu";
+  throw new GateError(409, `${where} (nie można zmienić: ${changed.map((f) => f.label).join(", ")})`, {
+    code: "LEAD_WON_FROZEN",
+    fields: changed.map((f) => f.key),
+  });
+}
+
 app.post("/", async (c) => {
   try {
     const user = getUser(c);
@@ -1604,6 +1707,7 @@ app.put("/:id{[0-9]+}", async (c) => {
     const b = await body(c);
     const patch = parseLeadInput(b, true);
     assertLeadRefs(db, patch);
+    assertWonLeadFrozen(before, patch);
     const contractorChanged = patch.contractorId !== undefined && patch.contractorId !== before.contractorId;
     if (patch.contractorId != null && contractorChanged) {
       assertContractorReachable(user, patch.contractorId, b);
@@ -1623,11 +1727,28 @@ app.put("/:id{[0-9]+}", async (c) => {
     }
     // Bramka TYLKO przy zmianie etapu (Faza 2): zwykły zapis pól nigdy nie blokuje.
     // Liczona na stanie PO zapisie (w transakcji niżej), z regułami przejść jak `PATCH /stage`.
+    // G11 (bughunt 2026-11): odnowienie nie ma „Wizji” — zmiana rodzaju na odnowienie przy szansie
+    // stojącej na wizji cofa ją na „Kontakt” (wstecz, bez bramki). Jawny skok NA wizję łapie bramka.
+    const nextKind = patch.kind ?? before.kind;
+    if (nextKind === "odnowienie" && before.stage === "wizja" && (patch.stage === undefined || patch.stage === "wizja")) {
+      patch.stage = "kontakt";
+    }
     const stageChanged = patch.stage !== undefined && patch.stage !== before.stage;
     if (stageChanged && patch.stage === "wygrany") throw wonOnlyByWin();
     const closing = stageChanged ? closingFields(patch.stage!, b, before) : {};
-    if (patch.siteContactId != null && patch.siteContactId !== before.siteContactId) {
+    if (patch.siteContactId != null && (patch.siteContactId !== before.siteContactId || contractorChanged)) {
       assertSiteContact(patch.siteContactId, id, nextContractorId);
+    }
+    // G8 (bughunt 2026-11): zmiana klienta zeruje „kontakt na obiekcie”, który nie jest kontaktem
+    // tej szansy ani nowego klienta (inaczej osoba poprzedniego klienta trafiała na zlecenie).
+    if (contractorChanged && patch.siteContactId === undefined && before.siteContactId != null) {
+      const sc = db
+        .select({ leadId: schema.contacts.leadId, contractorId: schema.contacts.contractorId })
+        .from(schema.contacts)
+        .where(eq(schema.contacts.id, before.siteContactId))
+        .get();
+      const keep = !!sc && (sc.leadId === id || (nextContractorId != null && sc.contractorId === nextContractorId));
+      if (!keep) patch.siteContactId = null;
     }
     await fillProspectAddress(patch, b, before);
     // QA W3 (B5): adres bez zdublowanego miasta także przy zapisie samego adresu albo samego miasta.
@@ -1674,6 +1795,8 @@ app.put("/:id{[0-9]+}", async (c) => {
         // D3-2 (R4): przegrana zamyka oczekującą prośbę o projekt i jej zadanie techniczne.
         closedEvents = closeLeadProjectRequests(tx, id, user, "Szansa przegrana — prośba o projekt zamknięta").eventIds;
       }
+      // J11 (c) (bughunt 2026-11): tytuł/adres/obiekt/opiekun szansy → otwarte zadanie prośby o projekt.
+      closedEvents.push(...syncLeadProjectRequestEvents(tx, id, user, before));
       // Edycja szansy to też ruch na szansie — inaczej „cisza > 7 dni” liczyłaby
       // się mimo tego, że handlowiec właśnie przy niej pracował.
       touchLead(tx, id);
@@ -2275,8 +2398,18 @@ function winGate(
     : [];
   const monthly = Number(values.monthlyAmount) || 0;
   // Abonament: usługi arkusza/szansy, a przy obiekcie z kartoteki także jego usługi (odnowienie).
-  const objectServices = inp?.object ? servicesFromObjectFlags(inp.object) : [];
-  const subscription = hasSubscription([...services, ...leadServiceKeys(lead.services), ...objectServices], monthly);
+  const objectServices = inp?.object ? servicesFromObjectFlags(withContractedServiceFlags(db, inp.object)) : [];
+  let subscription = hasSubscription([...services, ...leadServiceKeys(lead.services), ...objectServices], monthly);
+  if (mode === "order" && inp?.object && subscription) {
+    // G1 (bughunt 2026-11): zlecenie na ISTNIEJĄCYM obiekcie wymaga długości umowy tylko przy zmianie
+    // abonamentu (inna łączna kwota albo nowa usługa abonamentowa) — sprzedaż jednorazowa jej nie ma.
+    const o = inp.object;
+    const current = Math.round(((o.monthlyZdw ?? 0) + (o.monthlyOfi ?? 0) + (o.monthlyGi ?? 0)) * 100) / 100;
+    const newSub = [...services, ...leadServiceKeys(lead.services)].some(
+      (k) => SERVICE_BY_KEY[k]?.subscription && !objectServices.includes(k)
+    );
+    subscription = Math.round(monthly * 100) / 100 !== current || newSub;
+  }
   if (mode === "order") {
     required.push(...WIN_REQUIRED, "payerInvoiceEmail", "serviceStartDate");
     if (values.isCameraInstallation === true || services.includes("kamery")) required.push("cameraCount");
@@ -2330,7 +2463,8 @@ function winChanges(
   object: typeof schema.objects.$inferSelect,
   values: Record<string, unknown>,
   today: string,
-  override?: Partial<ServiceState>
+  override: Partial<ServiceState> | undefined,
+  mode: WinMode
 ): ServiceChanges {
   const services = Array.isArray(values.objectServices)
     ? (values.objectServices as { service: string }[]).map((r) => r.service).filter((k): k is ServiceKey => !!normalizeServiceKey(k))
@@ -2352,6 +2486,8 @@ function winChanges(
       effectiveDate: start,
       override,
       lineTargets: { monthlyGi: lineGi, monthlyOfi: lineOfi },
+      // G1: zlecenie (rozbudowa/sprzedaż) zmienia koniec umowy tylko razem z abonamentem; odnowienie — zawsze.
+      endDatePolicy: mode === "renewal" ? "always" : "withAbonament",
     }),
     objectId: object.id,
   };
@@ -2525,6 +2661,15 @@ function winOfferOptions(leadId: number, today: string) {
 }
 
 /**
+ * G4 (bughunt 2026-11): „Dokończ zlecenie” szansy NOWY OBIEKT, której zlecenie usunięto
+ * (FK `leads.order_id ON DELETE SET NULL`). Obiekt szansy powstał z tamtego zlecenia — to nie
+ * „zmiana na istniejącym obiekcie”: bez „było → będzie”, zlecenie `kind = nowy_obiekt`.
+ */
+function resumesOwnObject(lead: typeof schema.leads.$inferSelect, object: unknown): boolean {
+  return !!object && (lead.kind ?? "nowy_obiekt") === "nowy_obiekt" && lead.stage === "wygrany" && lead.orderId == null && lead.wonChanges == null;
+}
+
+/**
  * Arkusz wygranej (Faza 1, pkt 3): wartości zlecenia z priorytetem
  * oferta > obiekt z kartoteki > szansa > kontrahent > domyślne, ze źródłem
  * każdego pola. Wyjątki (opisane w kontrakcie): nazwa/adres/miasto/pinezka przy
@@ -2536,58 +2681,6 @@ function winOfferOptions(leadId: number, today: string) {
  * prospekta, którego pytający nie ma w portfelu, NIE są używane (tylko nazwa
  * i NIP) — inaczej arkusz ujawniałby telefony cudzego klienta.
  */
-/** Pozycja oferty to kamera: kategoria towaru „Kamery…”, a bez towaru z magazynu — nazwa „kamera/kamery …” (nie „uchwyt do kamer”). */
-const CAMERA_CATEGORY_RE = /^\s*kamer/i;
-const CAMERA_NAME_RE = /(^|[^\p{L}])kamer[ay]([^\p{L}]|$)/iu;
-const NOT_CAMERA_NAME_RE = /(^|[^\p{L}])(do|dla|pod)\s+kamer/iu;
-
-/**
- * QA D4 (B5): liczba kamer z oferty. Sekcje `cctv` liczone do sumy (bez opcji i
- * niewybranych wariantów): parametr pakietu `cameras`, a gdy go nie ma — suma ilości
- * pozycji-kamer (towar z kategorii „Kamery”, ręczna pozycja „Kamera …”), bez pozycji
- * opcjonalnych i usług. Parametr bije pozycje w tej samej sekcji (pakiet parametryczny
- * ma i parametr, i pozycje — bez tego kamery liczyłyby się podwójnie).
- */
-function offerCameraCount(
-  sections: (typeof schema.offerSections.$inferSelect)[],
-  items: (typeof schema.offerItems.$inferSelect)[]
-): number {
-  const counted = sections.filter((s) => s.category === "cctv" && !s.isOptional && (!s.variantGroup || s.variantSelected));
-  if (counted.length === 0) return 0;
-  const whIds = [...new Set(items.map((i) => i.warehouseItemId).filter((v): v is number => v != null))];
-  const whCategory = new Map<number, string | null>(
-    whIds.length
-      ? db
-          .select({ id: schema.warehouseItems.id, category: schema.warehouseItems.category })
-          .from(schema.warehouseItems)
-          .where(inArray(schema.warehouseItems.id, whIds))
-          .all()
-          .map((r) => [r.id, r.category])
-      : []
-  );
-  const isCamera = (it: typeof schema.offerItems.$inferSelect): boolean => {
-    if (it.isOptional || it.source === "service" || it.kind === "labour" || it.kind === "subscription") return false;
-    const cat = it.warehouseItemId != null ? whCategory.get(it.warehouseItemId) : null;
-    if (cat) return CAMERA_CATEGORY_RE.test(cat);
-    return CAMERA_NAME_RE.test(it.name) && !NOT_CAMERA_NAME_RE.test(it.name);
-  };
-  let total = 0;
-  for (const s of counted) {
-    const params = (typeof s.params === "string" ? safeJson(s.params) : s.params) as Record<string, unknown> | null;
-    const n = Number(params?.cameras);
-    if (Number.isFinite(n) && n > 0) {
-      total += n;
-      continue;
-    }
-    for (const it of items) {
-      if (it.sectionId !== s.id || !isCamera(it)) continue;
-      const q = Number(it.qty);
-      if (Number.isFinite(q) && q > 0) total += Math.round(q);
-    }
-  }
-  return total;
-}
-
 function buildWinContext(user: User, lead: typeof schema.leads.$inferSelect, offerChoice: number | null | undefined): WinContext {
   const today = zonedNow().slice(0, 10);
   const scope = salesScope(user);
@@ -2612,8 +2705,10 @@ function buildWinContext(user: User, lead: typeof schema.leads.$inferSelect, off
     }
   }
   const tc = trusted ? contractor : undefined;
-  const object =
+  const object0 =
     lead.objectId != null ? db.select().from(schema.objects).where(eq(schema.objects.id, lead.objectId)).get() : undefined;
+  // I6 (bughunt 2026-11): „było” arkusza = stan ZAKONTRAKTOWANY z okresów (cache flag to stan „na dziś”).
+  const object = object0 && withContractedServiceFlags(db, object0);
 
   const offers = winOfferOptions(lead.id, today);
   let selectedOfferId: number | null = null;
@@ -2633,7 +2728,8 @@ function buildWinContext(user: User, lead: typeof schema.leads.$inferSelect, off
   const offerItems = offer ? db.select().from(schema.offerItems).where(eq(schema.offerItems.offerId, offer.id)).all() : [];
   const sectionsWithItems = new Set(offerItems.map((i) => i.sectionId));
   const offerCategories = new Set(offerSections.filter((s) => sectionsWithItems.has(s.id)).map((s) => s.category));
-  const offerCameras = offerCameraCount(offerSections, offerItems);
+  // G9 (bughunt 2026-11): ta sama funkcja co readiness (`lead-readiness.ts`).
+  const offerCameras = offerCameraCount(offerSections, offerItems, offerItemCategories(db, offerItems));
 
   const sources: Partial<Record<keyof WinValues, WinSource>> = {};
   const pickVal = <K extends keyof WinValues>(key: K, ...cands: [WinValues[K] | null | undefined, WinSource][]): WinValues[K] => {
@@ -2763,7 +2859,9 @@ function buildWinContext(user: User, lead: typeof schema.leads.$inferSelect, off
       [services.includes("wideorecepcja") ? true : null, "lead"],
       [false, "default"]
     ),
-    monthlyAmount: pickVal("monthlyAmount", [offerMapped?.monthlyAmount, "offer"], [lead.estimatedMonthly, "lead"]) || null,
+    // G1 (bughunt 2026-11): szacunek z szansy tylko „bez oferty” — oferta bez pozycji miesięcznych
+    // (sprzedaż jednorazowa) to brak abonamentu, a nie abonament z szansy.
+    monthlyAmount: pickVal("monthlyAmount", [offerMapped?.monthlyAmount, "offer"], [offer ? null : lead.estimatedMonthly, "lead"]) || null,
     monthlyGi: pickVal("monthlyGi", [offerLines.monthlyGi, "offer"]) || null,
     monthlyOfi: pickVal("monthlyOfi", [offerLines.monthlyOfi, "offer"]) || null,
     contractLengthMonths:
@@ -2809,9 +2907,9 @@ function buildWinContext(user: User, lead: typeof schema.leads.$inferSelect, off
   // W4-1 (R5): stan „po zmianie” poza zakresem (np. ujemna linia) nie wywraca prefillu — arkusz się otwiera,
   // a ten sam błąd (400) dostanie dopiero zapis z tymi wartościami.
   let changes: ServiceChanges | null = null;
-  if (object) {
+  if (object && !resumesOwnObject(lead, object)) {
     try {
-      changes = winChanges(object, values as unknown as Record<string, unknown>, today);
+      changes = winChanges(object, values as unknown as Record<string, unknown>, today, undefined, mode);
       // D4-7 (R5): podgląd tego, co zrobi zapis odnowienia — linia GI/OFI usługi kończącej się przed nowym końcem umowy → 0.
       if (mode === "renewal") zeroLinesOfEndingServices(db, object.id, changes, changes.after.expectedEndDate !== changes.before.expectedEndDate);
     } catch (e) {
@@ -2940,6 +3038,27 @@ function closeOtherOffers(tx: DbOrTx, leadId: number, keepId: number | null, cho
   return others.map((o) => o.id);
 }
 
+/** G6 (bughunt 2026-11): obiekt nadal należy do klienta szansy — inaczej 409 z nazwą obecnego właściciela. */
+function assertObjectOwner(
+  tx: DbOrTx,
+  obj: typeof schema.objects.$inferSelect,
+  contractorId: number,
+  user: Parameters<typeof salesScope>[0]
+): void {
+  if (obj.contractorId === contractorId) return;
+  // R7 (ADV2B-9): nazwę i id nowego właściciela widzi tylko konto bez zawężenia (biuro/admin) —
+  // handlowiec „tylko swoje” nie może się tędy dowiedzieć, czyj jest cudzy klient.
+  const full = salesScope(user, tx).all;
+  const owner = full && obj.contractorId != null
+    ? tx.select({ name: schema.contractors.name }).from(schema.contractors).where(eq(schema.contractors.id, obj.contractorId)).get()
+    : undefined;
+  throw new GateError(
+    409,
+    `Obiekt „${obj.name}” należy teraz do ${owner ? `„${owner.name}”` : "innego kontrahenta"} — popraw klienta szansy (albo obiekt) i spróbuj ponownie`,
+    { code: "OBJECT_OWNER_CHANGED", objectId: obj.id, ...(full ? { ownerContractorId: obj.contractorId ?? null } : {}) }
+  );
+}
+
 /**
  * W2-2 (R3): stan szansy sprawdzony PONOWNIE w transakcji wygranej (oba tryby). Druga
  * z dwóch równoległych wygranych dostaje 409, zanim cokolwiek zapisze.
@@ -3047,7 +3166,8 @@ app.post("/:id{[0-9]+}/win", async (c) => {
       if (!Number.isInteger(n) || n < 0 || n > 10000) throw new ApiError(400, "Liczba kamer: 0–10000");
     }
     const override = parseChangesOverride(b.changes);
-    const changes = ctx.object ? winChanges(ctx.object, values, today, override) : null;
+    const resumeOwn = resumesOwnObject(lead, ctx.object);
+    const changes = ctx.object && !resumeOwn ? winChanges(ctx.object, values, today, override, mode) : null;
     if (changes) assertChangesInRange(changes);   // W4-1 (R5): wszyscy, oba tryby
     if (changes && ctx.object && !canOverrideChanges(user)) {
       // W4-1 (R5): odnowienie z konta handlowca zatrzymuje już `winWriteBlock` wyżej (RENEWAL_NEEDS_OFFICE),
@@ -3062,13 +3182,24 @@ app.post("/:id{[0-9]+}/win", async (c) => {
       // W5-2 (R6): stan z prefillu liczymy TYLKO w trybie ścisłym — bez oferty prefill niesie kwotę z szansy,
       // a ta (np. sam przyrost 1 zł przy GI 100) potrafi dać ujemny ZDW i 400, choć arkusz jest poprawny.
       const strict = mode === "renewal" || !!ctx.offer;
+      // R9 (ADV3-1): w trybie ZLECENIA (rozbudowa) długość umowy, której oferta ani szansa nie niosą
+      // (prefill pusty), podaje handlowiec w arkuszu — to warunek zlecenia (do kartoteki trafia dopiero
+      // „Wprowadź do kartoteki” biura), a nie zmiana warunków ponad ofertę. Wartość z oferty/szansy
+      // nadal jest wiążąca; odnowienie (zapis od razu w kartotece) bez zmian — tylko z prefillu.
+      const prefillMonths = (ctx.prefill.values as unknown as Record<string, unknown>).contractLengthMonths;
+      const sheetMonths =
+        mode === "order" && (prefillMonths === null || prefillMonths === undefined || prefillMonths === "")
+          ? { contractLengthMonths: values.contractLengthMonths }
+          : {};
       const reference = strict
         ? winChanges(
             ctx.object,
-            { ...(ctx.prefill.values as unknown as Record<string, unknown>), serviceStartDate: values.serviceStartDate },
-            today
+            { ...(ctx.prefill.values as unknown as Record<string, unknown>), serviceStartDate: values.serviceStartDate, ...sheetMonths },
+            today,
+            undefined,
+            mode
           ).after
-        : winChanges(ctx.object, values, today).after;
+        : winChanges(ctx.object, values, today, undefined, mode).after;
       if (!sameServiceState(reference, changes.after)) {
         throw new GateError(
           403,
@@ -3091,8 +3222,20 @@ app.post("/:id{[0-9]+}/win", async (c) => {
       if (changes.ops.some((o) => o.op === "cameras" && o.delta < 0)) {
         throw new ApiError(400, "Zmniejszenie liczby kamer wprowadź w kartotece obiektu — tu podaj stan docelowy nie mniejszy niż obecny");
       }
-      if (changes.empty) {
+      // G1 (bughunt 2026-11): w trybie ZLECENIA pusta różnica jest legalna — sprzedaż jednorazowa
+      // (sprzęt bez zmiany abonamentu i kamer) daje zlecenie bez „było → będzie”. Odnowienie bez
+      // zmiany warunków nadal nie ma sensu (nic by nie zapisało).
+      if (changes.empty && mode === "renewal") {
         throw new GateError(400, "Nic się nie zmienia na obiekcie — wybierz ofertę albo popraw stan „po zmianie”", { code: "NO_CHANGES", changes });
+      }
+      // G7 (bughunt 2026-11): odnowienie = zmiana warunków ISTNIEJĄCYCH usług. Nowa usługa albo przyrost
+      // kamer to rozbudowa — idzie przez zlecenie (montaż musi trafić do techników).
+      if (mode === "renewal" && changes.ops.length) {
+        throw new GateError(
+          400,
+          `Odnowienie nie dodaje usług ani kamer (${changes.labels.filter((l) => /nowa|Kamery/.test(l)).join("; ")}) — to rozbudowa: zmień rodzaj szansy na „Rozbudowa”, wygrana utworzy zlecenie`,
+          { code: "RENEWAL_NO_EXPANSION", changes }
+        );
       }
     }
 
@@ -3107,7 +3250,8 @@ app.post("/:id{[0-9]+}/win", async (c) => {
         // (dwa urządzenia, podwójny klik) przeszłyby kontrolę sprzed `await body(c)`.
         assertLeadWinnable(tx, lead.id);
         const objNow = tx.select().from(schema.objects).where(eq(schema.objects.id, objectId)).get();
-        if (!objNow || !sameServiceState(objectServiceState(objNow), changes.before)) {
+        if (objNow && lead.contractorId != null) assertObjectOwner(tx, objNow, lead.contractorId, user);
+        if (!objNow || !sameServiceState(objectServiceState(withContractedServiceFlags(tx, objNow)), changes.before)) {
           throw new ApiError(409, "Kartoteka obiektu zmieniła się w międzyczasie — odśwież arkusz i sprawdź „było → będzie”");
         }
         const periodIds = applyServiceChangesToObject(tx, objectId, changes, {
@@ -3174,9 +3318,14 @@ app.post("/:id{[0-9]+}/win", async (c) => {
           acceptedOfferId = ctx.offer.id;
         }
         const closedOfferIds = closeOtherOffers(tx, lead.id, acceptedOfferId, ctx.offer ? `ofertę ${ctx.offer.number}` : "odnowienie bez oferty", user);
+        // R9 (ADV3-4): wygrana zamyka oczekującą prośbę o projekt i jej zadanie techniczne (jak przegrana/kosz).
+        const closedEvents = closeLeadProjectRequests(tx, lead.id, user, "Szansa wygrana — prośba o projekt zamknięta").eventIds;
         touchLead(tx, lead.id);
-        return { acceptedOfferId, closedOfferIds, periodIds };
+        return { acceptedOfferId, closedOfferIds, periodIds, closedEvents };
       });
+      if (result.closedEvents.length) {
+        publishCalendarChange({ department: "technical", kind: "updated", eventIds: result.closedEvents, actorUserId: user?.id ?? null });
+      }
       return c.json(
         {
           success: true,
@@ -3234,18 +3383,62 @@ app.post("/:id{[0-9]+}/win", async (c) => {
 
     const result = db.transaction((tx) => {
       assertLeadWinnable(tx, lead.id);
-      const core = createOrderInTransactionSync(input, { user });
-      if (!core.ok) throw new ApiError(core.status === 409 ? 409 : 400, core.error);
+      // G6 (bughunt 2026-11): obiekt przepięty w kartotece do innego kontrahenta po założeniu szansy —
+      // zlecenie z płatnikiem A i obiektem B to błąd danych; 409 z nazwą obecnego właściciela.
+      if (ctx.object && ctx.contractor) {
+        const objNow = tx.select().from(schema.objects).where(eq(schema.objects.id, ctx.object.id)).get();
+        if (objNow) assertObjectOwner(tx, objNow, ctx.contractor.id, user);
+      }
+      const core = createOrderInTransactionSync(input, { user, skipServiceChanges: true });
+      if (!core.ok) throw new GateError(core.status === 409 ? 409 : 400, core.error, core.code ? { code: core.code } : {});
 
       // „Było → będzie” na zleceniu (Faza 2): przy istniejącym obiekcie kartoteka NIE
       // zmienia się teraz — dopiero jawne „Wprowadź do kartoteki” na zleceniu.
+      // G1: pusta różnica (sprzedaż jednorazowa) = zlecenie „zmiana” bez migawki; G4: dokończenie
+      // szansy „nowy obiekt” po usunięciu zlecenia = znów `nowy_obiekt`.
       tx.update(schema.orders)
         .set({
-          kind: core.createdObject ? "nowy_obiekt" : "zmiana",
-          serviceChanges: !core.createdObject && changes ? JSON.stringify(changes) : null,
+          kind: core.createdObject || resumeOwn ? "nowy_obiekt" : "zmiana",
+          serviceChanges: !core.createdObject && changes && !changes.empty ? JSON.stringify(changes) : null,
         })
         .where(eq(schema.orders.id, core.orderId))
         .run();
+
+      // G5 (bughunt 2026-11): wygrana na kontrahenta z archiwum (nieaktywnego) przywraca go do bieżących.
+      let reactivatedContractor = false;
+      if (!core.createdContractor) {
+        const ct = tx
+          .select({ active: schema.contractors.active, name: schema.contractors.name, sp: schema.contractors.salespersonId })
+          .from(schema.contractors)
+          .where(eq(schema.contractors.id, core.contractorId))
+          .get();
+        // R7 (ADV2B-10): handlowiec przywraca z archiwum tylko SWOJEGO albo „niczyjego” klienta.
+        // Klient innego opiekuna — decyzja biura (wygrana wycofana w całości, transakcja).
+        if (ct && !ct.active && ct.sp != null && !canWriteContractorRecord(user, core.contractorId, tx)) {
+          throw new GateError(
+            409,
+            "Klient jest w archiwum i ma innego opiekuna — poproś biuro o przywrócenie klienta (albo przekazanie go Tobie), potem oznacz szansę jako wygraną",
+            { code: "CONTRACTOR_ARCHIVED_FOREIGN" }
+          );
+        }
+        if (ct && !ct.active) {
+          tx.update(schema.contractors)
+            .set({ active: true, updatedAt: sql`(datetime('now'))` })
+            .where(eq(schema.contractors.id, core.contractorId))
+            .run();
+          logActivity(tx, {
+            entityType: "contractor",
+            entityId: core.contractorId,
+            user,
+            action: "restored",
+            field: "active",
+            oldValue: false,
+            newValue: true,
+            summary: `Kontrahent „${ct.name}” przywrócony z archiwum — wygrana szansy „${lead.title}” (zlecenie ${core.orderNumber})`,
+          });
+          reactivatedContractor = true;
+        }
+      }
 
       // Opiekun nowego klienta / obiektu = handlowiec szansy (decyzja: handlowiec oryginalny).
       if (core.createdContractor && lead.salespersonId != null) {
@@ -3279,6 +3472,11 @@ app.post("/:id{[0-9]+}/win", async (c) => {
           // QA W5 (B5): abonament szansy = wygrana łączna kwota ze zlecenia (z GI/OFI) — KPI,
           // lejek i karta widzą kwotę wygranej, a nie szacunek (albo puste pole).
           ...(input.monthlyAmount != null && input.monthlyAmount > 0 ? { estimatedMonthly: input.monthlyAmount } : {}),
+          // R9 (ADV3-7): długość umowy podana dopiero w arkuszu wygranej zostaje też na szansie
+          // (pole jest po wygranej zamrożone — bez tego „Edytuj szansę” pokazywało puste).
+          ...(lead.contractMonths == null && input.contractLengthMonths != null && input.contractLengthMonths > 0
+            ? { contractMonths: input.contractLengthMonths }
+            : {}),
           updatedBy: user?.id ?? null,
           updatedAt: sql`(datetime('now'))`,
         })
@@ -3340,8 +3538,11 @@ app.post("/:id{[0-9]+}/win", async (c) => {
         ctx.offer ? `ofertę ${ctx.offer.number}` : "wygraną bez oferty",
         user
       );
+      // R9 (ADV3-4): wygrana zamyka oczekującą prośbę o projekt i jej zadanie techniczne (jak przegrana/kosz).
+      const closedEvents = closeLeadProjectRequests(tx, lead.id, user, "Szansa wygrana — prośba o projekt zamknięta").eventIds;
       touchLead(tx, lead.id);
       return {
+        closedEvents,
         orderId: core.orderId,
         orderNumber: core.orderNumber,
         contractorId: core.contractorId,
@@ -3351,10 +3552,15 @@ app.post("/:id{[0-9]+}/win", async (c) => {
         acceptedOfferId,
         closedOfferIds,
         warehouseDocId,
+        reactivatedContractor,
       };
     });
 
-    return c.json({ success: true, data: { lead: loadLead(db, lead.id), mode, changes, ...result } }, 201);
+    const { closedEvents: winClosedEvents, ...winResult } = result;
+    if (winClosedEvents.length) {
+      publishCalendarChange({ department: "technical", kind: "updated", eventIds: winClosedEvents, actorUserId: user?.id ?? null });
+    }
+    return c.json({ success: true, data: { lead: loadLead(db, lead.id), mode, changes, ...winResult } }, 201);
   } catch (error) {
     // `acceptOfferWithOrderSync` rzuca ApiError z src/routes/offers.ts (inna klasa).
     if (!(error instanceof ApiError) && error instanceof Error && typeof (error as { status?: unknown }).status === "number") {
@@ -3779,6 +3985,17 @@ app.delete("/:id{[0-9]+}", async (c) => {
     const user = getUser(c);
     const id = idParam(c);
     const lead = leadRow(id, user);
+    // G12 (bughunt 2026-11): wygrana ze zleceniem / zapisaną zmianą warunków nie idzie do kosza —
+    // inaczej znika z KPI „Wygrane”, a zlecenie dalej wskazuje szansę z kosza.
+    if (lead.orderId != null || lead.wonChanges != null) {
+      throw new GateError(
+        409,
+        lead.orderId != null
+          ? "Szansy ze zleceniem nie można usunąć — najpierw usuń zlecenie"
+          : "Wygranej szansy z zapisaną zmianą warunków nie można usunąć",
+        { code: "LEAD_HAS_ORDER" }
+      );
+    }
     const closed = db.transaction((tx) => {
       tx.update(schema.leads)
         .set({ deletedAt: sql`(datetime('now'))`, updatedBy: user?.id ?? null, updatedAt: sql`(datetime('now'))` })

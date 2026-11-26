@@ -67,8 +67,8 @@ import {
 } from "../lib/offer-packages.js";
 import { logActivity, logFieldDiffs } from "../lib/activity-log.js";
 import { touchLead } from "../lib/sales-leads.js";
-import { autoAdvanceToOffer } from "../lib/lead-readiness.js";
-import { projectLeadForOffer } from "../lib/lead-projects.js";
+import { GateError, autoAdvanceToOffer } from "../lib/lead-readiness.js";
+import { expandProjectPackage, projectLeadForOffer } from "../lib/lead-projects.js";
 import {
   canSeeLead,
   canSeeOffer,
@@ -130,6 +130,208 @@ app.use("*", async (c, next) => {
   }
   return next();
 });
+
+/**
+ * H1 (bughunt 2026-11): po KAŻDYM udanym zapisie oferty (nagłówek, sekcje, pozycje,
+ * wersja, wysyłka, odrzucenie, usunięcie, oferta z projektu) kwoty oferty szansy
+ * zasilają szansę (`leads.estimated_monthly` / `estimated_setup`) — patrz
+ * `syncLeadEstimateFromOffers`. Middleware, a nie wywołania w ~20 trasach: nowa trasa
+ * zapisu nie może o tym „zapomnieć”. Szansę bierzemy z oferty PRZED i PO zapisie
+ * (zmiana `leadId`, usunięcie), a nową ofertę (POST /, /version, /from-monitoring) z id
+ * w odpowiedzi. Błąd synchronizacji nie psuje odpowiedzi (zapis oferty już się udał).
+ */
+const OFFER_CREATE_RE = /\/offers\/?$|\/offers\/from-monitoring\/\d+$|\/offers\/\d+\/version$/;
+app.use("*", async (c, next) => {
+  if (["GET", "HEAD", "OPTIONS"].includes(c.req.method.toUpperCase())) return next();
+  const m = /\/offers\/(\d+)(?:\/|$)/.exec(c.req.path);
+  const offerId = m ? Number(m[1]) : null;
+  const leadOf = (id: number) =>
+    db.select({ leadId: schema.offers.leadId }).from(schema.offers).where(eq(schema.offers.id, id)).get()?.leadId ?? null;
+  const leadBefore = offerId != null ? leadOf(offerId) : null;
+  // R7 (ADV2B-7): podpis „wybrana oferta → kwoty” szansy PRZED zapisem — synchronizujemy tylko,
+  // gdy zapis REALNIE zmienił kwoty wybranej oferty albo wybór (akceptacja/odrzucenie/przepięcie).
+  // Wysyłka, opisy, nagłówek bez zmian kwot, nowa wersja-kopia — nie ruszają kwoty szansy.
+  let sigBefore: string | null = null;
+  try {
+    if (leadBefore != null) sigBefore = chosenOfferSignature(db, leadBefore);
+  } catch (e) {
+    console.error("[oferty] podpis kwot szansy przed zapisem: błąd", e);
+  }
+  await next();
+  if (c.res.status < 200 || c.res.status >= 300) return;
+  try {
+    const changed = new Set<number>();
+    if (offerId != null) changed.add(offerId);
+    const created = new Set<number>();
+    if (OFFER_CREATE_RE.test(c.req.path)) {
+      const j = (await c.res.clone().json().catch(() => null)) as { data?: { id?: unknown } } | null;
+      if (typeof j?.data?.id === "number") {
+        changed.add(j.data.id);
+        created.add(j.data.id);
+      }
+    }
+    const leads = new Set<number>();
+    if (leadBefore != null) leads.add(leadBefore);
+    for (const id of changed) {
+      const l = leadOf(id);
+      if (l != null) leads.add(l);
+    }
+    for (const leadId of leads) {
+      // Szansa bez podpisu sprzed zapisu (nowa oferta albo oferta przepięta do tej szansy) — „przed”
+      // = bez ofert zmienionych/utworzonych w tym żądaniu.
+      const before =
+        leadId === leadBefore && sigBefore != null
+          ? sigBefore
+          : chosenOfferSignature(db, leadId, leadId === leadBefore ? created : changed);
+      if (before === chosenOfferSignature(db, leadId)) continue;
+      syncLeadEstimateFromOffers(db, leadId, { changedOfferIds: changed, force: true, user: getUser(c) });
+    }
+  } catch (e) {
+    console.error("[oferty] synchronizacja kwot szansy z oferty: błąd", e);
+  }
+});
+
+/** Wybrana oferta szansy (zaakceptowana, inaczej najnowsza nieodrzucona) — jedna reguła. */
+function chosenLeadOffer(dbx: DbOrTx, leadId: number, exclude?: Set<number>) {
+  const offers = dbx
+    .select({ id: schema.offers.id, status: schema.offers.status, updatedAt: schema.offers.updatedAt })
+    .from(schema.offers)
+    .where(eq(schema.offers.leadId, leadId))
+    .orderBy(desc(schema.offers.id))
+    .all()
+    .filter((o) => !exclude?.has(o.id));
+  return offers.find((o) => o.status === "accepted") ?? offers.find((o) => o.status !== "rejected") ?? null;
+}
+
+/** R7: podpis kwot wybranej oferty szansy (`brak` = szansa nie ma oferty do wyboru). */
+function chosenOfferSignature(dbx: DbOrTx, leadId: number, exclude?: Set<number>): string {
+  const chosen = chosenLeadOffer(dbx, leadId, exclude);
+  if (!chosen) return "brak";
+  const d = loadOfferSync(dbx, chosen.id);
+  return `${round2(d.totals.monthlyPriceNet)}|${round2(d.totals.oneTimePayable)}|${d.items.length > 0 ? 1 : 0}`;
+}
+
+/** Prefiks `summary` wpisów dziennika szansy pisanych przez synchronizację z oferty. */
+const LEAD_FROM_OFFER_SUMMARY = "Z oferty";
+
+/**
+ * H1 (bughunt 2026-11): kwoty szansy z jej oferty — żeby lejek, MRR, „Ważony abonament”
+ * i kanban nie pokazywały 0 do wygranej, gdy handlowiec wpisał kwotę tylko w ofercie
+ * (plan: „źródło prawdy kwot: wybrana oferta > szansa”).
+ *
+ * Która oferta (decyzja „1 obiekt, ofert może być kilka”): ZAAKCEPTOWANA, a bez niej
+ * NAJNOWSZA nieodrzucona (najwyższe id — nowa wersja wygrywa z poprzednią). Kwoty:
+ * abonament = `monthlyPriceNet` (po rabacie, bez dzierżawy — jak kwota zlecenia
+ * w `offerToOrderFields`), wdrożenie = `oneTimePayable`. Kwota 0 (oferta bez pozycji
+ * abonamentowych / jednorazowych) nie nadpisuje szansy.
+ *
+ * Kwoty wpisanej RĘCZNIE po ostatniej zmianie tej oferty nie ruszamy: OSTATNI wpis
+ * dziennika szansy dla pola (`estimated_monthly` / `estimated_setup`) jest ręczny
+ * (summary ≠ „Z oferty…”) i nowszy niż zmiana wybranej oferty. Zmiana oferty =
+ * „teraz”, gdy oferta jest w `changedOfferIds` (bieżący zapis), inaczej `offers.updated_at`.
+ * Bez migracji — rozróżnienie po dzienniku (`logFieldDiffs` w PUT /leads loguje te pola).
+ *
+ * Szansa wygrana/przegrana/zamknięta (`order_id`, `won_changes`) albo w koszu — bez zmian:
+ * po wygranej kwotą rządzi wygrana (zlecenie / „było → będzie”).
+ */
+export function syncLeadEstimateFromOffers(
+  dbx: DbOrTx,
+  leadId: number,
+  opts: { changedOfferIds?: Set<number>; force?: boolean; user?: Parameters<typeof logActivity>[1]["user"] } = {}
+): { monthly: number | null; setup: number | null } | null {
+  const lead = dbx.select().from(schema.leads).where(eq(schema.leads.id, leadId)).get();
+  if (!lead || lead.deletedAt) return null;
+  if (lead.stage === "wygrany" || lead.stage === "przegrany" || lead.orderId != null || lead.wonChanges != null) return null;
+  const chosen = chosenLeadOffer(dbx, leadId);
+  /** Ostatni wpis dziennika pola: z synchronizacji („Z oferty…”) czy ręczny, i czy nowszy niż oferta. */
+  const lastEntry = (field: string, since: string | null) =>
+    dbx.get<{ manual: number; newer: number | null }>(sql`
+      select (a.summary is null or a.summary not like ${LEAD_FROM_OFFER_SUMMARY + "%"}) as manual,
+             julianday(a.created_at) > julianday(${since ?? "1970-01-01"}) as newer
+      from activity_log a
+      where a.entity_type = 'lead' and a.entity_id = ${leadId} and a.field = ${field}
+      order by a.id desc limit 1`);
+  /** R7 (ADV2B-11): kwota szansy pochodzi z oferty (ostatni wpis pola = synchronizacja). */
+  const fromOffer = (field: string): boolean => {
+    const row = lastEntry(field, null);
+    return !!row && !row.manual;
+  };
+  const patch: { estimatedMonthly?: number | null; estimatedSetup?: number | null } = {};
+  if (!chosen) {
+    // R7 (ADV2B-11 b): oferta przepięta/usunięta/odrzucona — kwota, która przyszła z oferty, znika
+    // (inaczej dwie szanse pokazywały tę samą kwotę). Kwota ręczna zostaje.
+    if (lead.estimatedMonthly != null && fromOffer("estimated_monthly")) patch.estimatedMonthly = null;
+    if (lead.estimatedSetup != null && fromOffer("estimated_setup")) patch.estimatedSetup = null;
+    if (patch.estimatedMonthly === undefined && patch.estimatedSetup === undefined) return null;
+    dbx.update(schema.leads).set(patch).where(eq(schema.leads.id, leadId)).run();
+    const pl = (v: number | null) => (v == null ? "—" : `${v.toLocaleString("pl-PL")} zł`);
+    for (const [field, key, label] of [
+      ["estimated_monthly", "estimatedMonthly", "abonament"],
+      ["estimated_setup", "estimatedSetup", "wdrożenie"],
+    ] as const) {
+      if (patch[key] === undefined) continue;
+      logActivity(dbx, {
+        entityType: "lead", entityId: leadId, objectId: lead.objectId, user: opts.user ?? null, action: "updated",
+        field, oldValue: lead[key], newValue: null,
+        summary: `${LEAD_FROM_OFFER_SUMMARY} — szansa nie ma już oferty: ${label} ${pl(lead[key])} → —`,
+      });
+    }
+    return { monthly: null, setup: null };
+  }
+  const detail = loadOfferSync(dbx, chosen.id);
+  const monthly = round2(detail.totals.monthlyPriceNet);
+  const setup = round2(detail.totals.oneTimePayable);
+  const hasItems = detail.items.length > 0;
+  const changedNow = !!opts.force || (opts.changedOfferIds?.has(chosen.id) ?? false);
+  const manualNewer = (field: string): boolean => {
+    if (changedNow) return false;
+    // Ostatni wpis pola (kolejność zapisu = id). Wpis synchronizacji = ręczna kwota już
+    // nadpisana ofertą; ręczny wpis liczy się, gdy jest nowszy niż zmiana wybranej oferty.
+    const row = lastEntry(field, chosen.updatedAt);
+    return !!row?.manual && !!row?.newer;
+  };
+  const pick = (v: number, cur: number | null, field: string): number | null | undefined => {
+    if (v > 0) return v !== cur && !manualNewer(field) ? v : undefined;
+    // R7 (ADV2B-11 a): wypełniona oferta bez abonamentu (sprzedaż jednorazowa) — kwota „z oferty”
+    // znika. Pusta oferta (dopiero założona) i kwota ręczna — bez zmian.
+    return hasItems && cur != null && fromOffer(field) ? null : undefined;
+  };
+  const pm = pick(monthly, lead.estimatedMonthly, "estimated_monthly");
+  const ps = pick(setup, lead.estimatedSetup, "estimated_setup");
+  if (pm !== undefined) patch.estimatedMonthly = pm;
+  if (ps !== undefined) patch.estimatedSetup = ps;
+  if (patch.estimatedMonthly === undefined && patch.estimatedSetup === undefined) return null;
+  dbx.update(schema.leads).set(patch).where(eq(schema.leads.id, leadId)).run();
+  const number = detail.offer.number;
+  const pl = (v: number | null) => (v == null ? "—" : `${v.toLocaleString("pl-PL")} zł`);
+  if (patch.estimatedMonthly !== undefined) {
+    logActivity(dbx, {
+      entityType: "lead",
+      entityId: leadId,
+      objectId: lead.objectId,
+      user: opts.user ?? null,
+      action: "updated",
+      field: "estimated_monthly",
+      oldValue: lead.estimatedMonthly,
+      newValue: patch.estimatedMonthly,
+      summary: `${LEAD_FROM_OFFER_SUMMARY} ${number}: abonament ${pl(lead.estimatedMonthly)} → ${pl(patch.estimatedMonthly)}`,
+    });
+  }
+  if (patch.estimatedSetup !== undefined) {
+    logActivity(dbx, {
+      entityType: "lead",
+      entityId: leadId,
+      objectId: lead.objectId,
+      user: opts.user ?? null,
+      action: "updated",
+      field: "estimated_setup",
+      oldValue: lead.estimatedSetup,
+      newValue: patch.estimatedSetup,
+      summary: `${LEAD_FROM_OFFER_SUMMARY} ${number}: wdrożenie ${pl(lead.estimatedSetup)} → ${pl(patch.estimatedSetup)}`,
+    });
+  }
+  return { monthly: patch.estimatedMonthly ?? null, setup: patch.estimatedSetup ?? null };
+}
 
 /**
  * TRYB SZANSY (Faza 1, docs/PIPELINE-FAZA-1-KONTRAKT.md). API_TAB_MAP wpuszcza na
@@ -323,6 +525,10 @@ async function guard(
   try {
     return await fn();
   } catch (err) {
+    // Bramki z kodem (`GateError`, np. LEAD_CLOSED / PACKAGE_INACTIVE) — z `code` dla frontu.
+    if (err instanceof GateError) {
+      return c.json({ success: false, error: err.message, ...err.payload }, err.status as 400 | 403 | 404 | 409);
+    }
     if (err instanceof ApiError) return jsonError(c, err.status, err.message);
     throw err;
   }
@@ -3481,6 +3687,24 @@ app.post("/from-monitoring/:projectId{[0-9]+}", async (c) => {
        * mają pierwszeństwo, ale przechodzą tę samą kontrolę zasięgu, co `POST /offers`.
        */
       assertOfferRefsReachable(c, b, { contractorId: bodyContractorId, objectId: bodyObjectId });
+      /*
+       * J5 (bughunt 2026-11): te same bramki co „Oferta z projektu” na karcie szansy
+       * (src/routes/lead-projects.ts). Projekt ZAMKNIĘTEJ szansy (przegrana, wygrana, w koszu)
+       * → 409 LEAD_CLOSED — wcześniej oferta po cichu podpinała się pod przegraną szansę
+       * albo (kosz) powstawała bez szansy. Sprawdzane na surowym wierszu szansy, niezależnie
+       * od tego, czy konto ją widzi.
+       */
+      if (project.leadId != null) {
+        const pl = tx.select().from(schema.leads).where(eq(schema.leads.id, project.leadId)).get();
+        if (
+          pl &&
+          (pl.deletedAt != null || pl.stage === "przegrany" || pl.stage === "wygrany" || pl.orderId != null || pl.wonChanges != null)
+        ) {
+          throw new GateError(409, "Szansa tego projektu jest zamknięta (wygrana, przegrana albo w koszu) — oferty z projektu robi się na otwartej szansie", {
+            code: "LEAD_CLOSED",
+          });
+        }
+      }
       // Faza 3 (P3): projekt szansy → oferta szansy (szansa, handlowiec, klient i obiekt).
       const projLead = projectLeadForOffer(tx, user, project.leadId);
       const objectId = bodyObjectId ?? project.objectId ?? projLead?.objectId ?? null;
@@ -3529,25 +3753,38 @@ app.post("/from-monitoring/:projectId{[0-9]+}", async (c) => {
         .get();
       attachDefaultTextsSync(tx, offer.id);
 
-      if (packageId !== null && cameras > 0) {
-        const pkg = tx
-          .select()
-          .from(schema.offerPackages)
-          .where(eq(schema.offerPackages.id, packageId))
-          .all()[0];
+      const warnings: string[] = [];
+      // J5: pakiet sprawdzany ZAWSZE (także przy projekcie bez kamer) — nieaktywny albo
+      // spoza CCTV → 400, zamiast pustej oferty albo sekcji z pakietu wycofanego z katalogu.
+      const pkg =
+        packageId !== null
+          ? tx.select().from(schema.offerPackages).where(eq(schema.offerPackages.id, packageId)).all()[0]
+          : undefined;
+      if (packageId !== null) {
         if (!pkg) throw new ApiError(404, "Nie znaleziono pakietu");
+        if (!pkg.active) throw new GateError(400, "Pakiet jest nieaktywny — wybierz aktywny pakiet CCTV", { code: "PACKAGE_INACTIVE" });
+        if (pkg.category !== "cctv") {
+          throw new GateError(400, "Do oferty z projektu CCTV wybierz pakiet CCTV", { code: "PACKAGE_NOT_CCTV" });
+        }
+        if (cameras === 0) warnings.push("Projekt nie ma jeszcze kamer — oferta powstała bez sekcji CCTV (pakietu nie rozwinięto)");
+      }
+
+      if (pkg && cameras > 0) {
         const pkgItems = tx
           .select()
           .from(schema.offerPackageItems)
-          .where(eq(schema.offerPackageItems.packageId, packageId))
+          .where(eq(schema.offerPackageItems.packageId, pkg.id))
           .all();
         const { values } = getCompanyConfig();
-        const expanded = expandPackage(
+        // J4: widełki pakietu nie ucinają po cichu — abonament dla rzeczywistej liczby kamer,
+        // ostrzeżenie w `warnings`. Kabel/słupy z planu: Faza 4 (tu wciąż tylko `cameras`).
+        const expanded = expandProjectPackage(
           pkg,
           pkgItems,
           { cameras },
           priceSourceSync(tx, values.warehouseMarkup)
         );
+        warnings.push(...expanded.warnings);
         if (expanded.missingPrices.length)
           throw new ApiError(
             400,
@@ -3562,7 +3799,7 @@ app.post("/from-monitoring/:projectId{[0-9]+}", async (c) => {
             position: 1,
             category: pkg.category,
             title: pkg.name,
-            packageId,
+            packageId: pkg.id,
             params: JSON.stringify({ cameras }),
           })
           .returning()
@@ -3583,7 +3820,8 @@ app.post("/from-monitoring/:projectId{[0-9]+}", async (c) => {
         action: "created",
         summary: `Utworzono ofertę ${offer.number} z projektu CCTV „${project.name}”`,
       });
-      return offer;
+      // J4/J5: `warnings` obok pól oferty (front pokazuje je po utworzeniu).
+      return { ...offer, warnings };
     });
 
     return c.json(

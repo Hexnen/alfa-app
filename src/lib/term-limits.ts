@@ -83,6 +83,24 @@ export function amountError(v: unknown, label: string): string | null {
   return null;
 }
 
+/**
+ * G3 (bughunt 2026-11): JEDNA reguła końca umowy — start + N miesięcy, dzień przycięty do
+ * długości miesiąca docelowego (`2027-01-31` + 1 → `2027-02-28`, `2026-11-26` + 36 → `2029-11-26`),
+ * BEZ odejmowania dnia. To konwencja formularza zleceń biura (obiekt ze zlecenia), a kartoteka
+ * nie ma innych danych (0 obiektów z `expected_end_date` na kopii 2026-11-26). Używają jej:
+ * nowy obiekt ze zlecenia (`services/orders.ts` `addMonths`), odnowienie i rozbudowa
+ * (`computeServiceChanges`). `null` — nieprawidłowa data albo długość.
+ */
+export function contractEndDate(startIso: string, months: number): string | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(startIso);
+  if (!m || !Number.isFinite(months)) return null;
+  const base = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, 1));
+  base.setUTCMonth(base.getUTCMonth() + Math.trunc(months));
+  const lastDay = new Date(Date.UTC(base.getUTCFullYear(), base.getUTCMonth() + 1, 0)).getUTCDate();
+  base.setUTCDate(Math.min(Number(m[3]), lastDay));
+  return base.toISOString().slice(0, 10);
+}
+
 /** Pierwszy błąd z listy (null = wszystko w zakresie). */
 export function firstError(...errs: (string | null)[]): string | null {
   return errs.find((e) => e != null) ?? null;

@@ -31,6 +31,7 @@ import { STAGE_INDEX, fallbackStage, missingCountLabel, stageGateOf } from "@/li
 import { ReadinessField } from "./ReadinessField";
 import { applyFieldPatches, type FieldPatch } from "@/lib/leadFieldPatches";
 import { cn } from "@/lib/utils";
+import { useBackToClose, useUnloadGuard } from "@/lib/useSheetGuards";
 
 export interface LeadGateSheetProps {
   open: boolean;
@@ -104,6 +105,22 @@ export function LeadGateSheet({ open, leadId, initialLead, target, items: initia
     if (dirty) setConfirmClose(true);
     else onClose();
   };
+  /*
+   * H3 (bughunt 2026-11): „wstecz” (Android: sprzętowy) zamyka arkusz zamiast przenosić
+   * na listę szans — z wpisanymi uzupełnieniami pyta jak „Anuluj”; odświeżenie strony
+   * z wpisanymi danymi pyta przeglądarka. (Szkic w sessionStorage odrzucony: pola
+   * arkusza trzymają stan we własnych komponentach — patrz NAPRAWY, ekipa C.)
+   */
+  useBackToClose(open, () => {
+    if (busy) return true;
+    if (dirty) {
+      setConfirmClose(true);
+      return true;
+    }
+    onClose();
+    return false;
+  });
+  useUnloadGuard(open && dirty);
   const saveWithoutMove = async () => {
     if (!lead) return;
     setBusy(true);

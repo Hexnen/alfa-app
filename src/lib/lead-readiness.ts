@@ -31,6 +31,7 @@ import {
 } from "./service-registry.js";
 import { syncObjectServiceFlags } from "./object-services.js";
 import { zonedNow } from "./tz.js";
+import { contractEndDate } from "./term-limits.js";
 
 // ---------------------------------------------------------------------------
 // Typy kontraktu
@@ -123,16 +124,70 @@ function parseParams(raw: unknown): Record<string, unknown> | null {
   return null;
 }
 
-/** Liczba kamer z sekcji CCTV oferty (bez opcjonalnych i niewybranych wariantów) — jak w `win-prefill`. */
+/** Pozycja oferty to kamera: kategoria towaru „Kamery…”, a bez towaru z magazynu — nazwa „kamera/kamery …” (nie „uchwyt do kamer”). */
+const CAMERA_CATEGORY_RE = /^\s*kamer/i;
+const CAMERA_NAME_RE = /(^|[^\p{L}])kamer[ay]([^\p{L}]|$)/iu;
+const NOT_CAMERA_NAME_RE = /(^|[^\p{L}])(do|dla|pod)\s+kamer/iu;
+
+type CameraSection = { id: number; category: string; isOptional: boolean | null; variantGroup: string | null; variantSelected: boolean | null; params: unknown };
+type CameraItem = {
+  sectionId: number;
+  warehouseItemId: number | null;
+  isOptional: boolean | null;
+  source: string | null;
+  kind: string | null;
+  name: string;
+  qty: number | null;
+};
+
+/** Kategorie towarów magazynu dla pozycji oferty (jedno zapytanie) — wejście `offerCameraCount`. */
+export function offerItemCategories(dbx: DbOrTx, items: readonly { warehouseItemId: number | null }[]): Map<number, string | null> {
+  const ids = [...new Set(items.map((i) => i.warehouseItemId).filter((v): v is number => v != null))];
+  if (!ids.length) return new Map();
+  return new Map(
+    dbx
+      .select({ id: schema.warehouseItems.id, category: schema.warehouseItems.category })
+      .from(schema.warehouseItems)
+      .where(inArray(schema.warehouseItems.id, ids))
+      .all()
+      .map((r) => [r.id, r.category])
+  );
+}
+
+/**
+ * Liczba kamer z oferty — JEDNA funkcja dla readiness i arkusza wygranej (G9, bughunt 2026-11;
+ * reguła QA D4/B5). Sekcje `cctv` liczone do sumy (bez opcji i niewybranych wariantów): parametr
+ * pakietu `cameras`, a gdy go nie ma — suma ilości pozycji-kamer (towar z kategorii „Kamery”,
+ * ręczna pozycja „Kamera …”), bez pozycji opcjonalnych i usług. Parametr bije pozycje w tej
+ * samej sekcji (pakiet parametryczny ma i parametr, i pozycje — bez tego kamery liczyłyby się podwójnie).
+ */
 export function offerCameraCount(
-  sections: { category: string; isOptional: boolean | null; variantGroup: string | null; variantSelected: boolean | null; params: unknown }[]
+  sections: readonly CameraSection[],
+  items: readonly CameraItem[],
+  whCategory: ReadonlyMap<number, string | null> = new Map()
 ): number {
-  return sections
-    .filter((s) => s.category === "cctv" && !s.isOptional && (!s.variantGroup || s.variantSelected))
-    .reduce((sum, s) => {
-      const n = Number(parseParams(s.params)?.cameras);
-      return Number.isFinite(n) && n > 0 ? sum + n : sum;
-    }, 0);
+  const counted = sections.filter((s) => s.category === "cctv" && !s.isOptional && (!s.variantGroup || s.variantSelected));
+  if (counted.length === 0) return 0;
+  const isCamera = (it: CameraItem): boolean => {
+    if (it.isOptional || it.source === "service" || it.kind === "labour" || it.kind === "subscription") return false;
+    const cat = it.warehouseItemId != null ? whCategory.get(it.warehouseItemId) : null;
+    if (cat) return CAMERA_CATEGORY_RE.test(cat);
+    return CAMERA_NAME_RE.test(it.name) && !NOT_CAMERA_NAME_RE.test(it.name);
+  };
+  let total = 0;
+  for (const s of counted) {
+    const n = Number(parseParams(s.params)?.cameras);
+    if (Number.isFinite(n) && n > 0) {
+      total += n;
+      continue;
+    }
+    for (const it of items) {
+      if (it.sectionId !== s.id || !isCamera(it)) continue;
+      const q = Number(it.qty);
+      if (Number.isFinite(q) && q > 0) total += Math.round(q);
+    }
+  }
+  return total;
 }
 
 /**
@@ -212,16 +267,12 @@ export function loadReadinessInputs(dbx: DbOrTx, leads: LeadRow[]): Map<number, 
   const sections = bestIds.length
     ? dbx.select().from(schema.offerSections).where(inArray(schema.offerSections.offerId, bestIds)).all()
     : [];
-  const monthly = new Set(
-    bestIds.length
-      ? dbx
-          .select({ offerId: schema.offerItems.offerId })
-          .from(schema.offerItems)
-          .where(and(inArray(schema.offerItems.offerId, bestIds), eq(schema.offerItems.billing, "monthly")))
-          .all()
-          .map((r) => r.offerId)
-      : []
-  );
+  // G9: pozycje najlepszych ofert — kamery liczone tą samą funkcją co arkusz wygranej.
+  const bestItems = bestIds.length
+    ? dbx.select().from(schema.offerItems).where(inArray(schema.offerItems.offerId, bestIds)).all()
+    : [];
+  const monthly = new Set(bestItems.filter((i) => i.billing === "monthly").map((i) => i.offerId));
+  const whCategory = offerItemCategories(dbx, bestItems);
 
   for (const l of leads) {
     const ctr = l.contractorId != null ? contractors.get(l.contractorId) ?? null : null;
@@ -242,7 +293,11 @@ export function loadReadinessInputs(dbx: DbOrTx, leads: LeadRow[]): Map<number, 
       offer: best
         ? {
             contractMonths: best.contractMonths ?? null,
-            cameras: offerCameraCount(sections.filter((s) => s.offerId === best.id)),
+            cameras: offerCameraCount(
+              sections.filter((s) => s.offerId === best.id),
+              bestItems.filter((i) => i.offerId === best.id),
+              whCategory
+            ),
             hasMonthly: monthly.has(best.id),
           }
         : null,
@@ -581,6 +636,13 @@ export function assertStageTransition(inp: ReadinessInput, from: LeadStage, to: 
     );
   }
   if (to === "przegrany") return;
+  // G11 (bughunt 2026-11): etap spoza lejka rodzaju szansy (odnowienie nie ma „Wizji”) — 400.
+  if (!stageOrder(inp.lead.kind).includes(to)) {
+    throw new GateError(400, `Etap „${STAGE_LABELS[to]}” nie występuje w lejku tego rodzaju szansy — wybierz inny etap`, {
+      code: "STAGE_NOT_IN_FLOW",
+      targetStage: to,
+    });
+  }
   let forward: boolean;
   if (isNew) forward = to !== "nowy"; // POST na „nowy” — klienta pilnuje zapis szansy
   else if (from === "przegrany") forward = true; // wznowienie = bramka etapu docelowego
@@ -689,15 +751,16 @@ export interface ServiceTarget {
    * ZDW = łączna kwota − OFI − GI. Bez nich przyrost idzie do jednej linii (jak dotąd).
    */
   lineTargets?: { monthlyOfi?: number | null; monthlyGi?: number | null };
+  /**
+   * G1 (bughunt 2026-11): kiedy `contractMonths` przestawia koniec umowy. `always` — odnowienie
+   * (nowa umowa jest sednem zmiany). `withAbonament` — zlecenie na istniejącym obiekcie: tylko gdy
+   * zmienia się abonament (linia ZDW/OFI/GI, dzierżawa) albo dochodzi usługa abonamentowa;
+   * sprzedaż jednorazowa (sprzęt bez zmiany abonamentu) końca umowy obiektu nie rusza.
+   * Domyślnie `always`.
+   */
+  endDatePolicy?: "always" | "withAbonament";
 }
 
-function addMonthsIso(dateIso: string, months: number): string | null {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateIso);
-  if (!m) return null;
-  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1 + months, Number(m[3])));
-  d.setUTCDate(d.getUTCDate() - 1);
-  return d.toISOString().slice(0, 10);
-}
 
 /**
  * Różnica „było → będzie”. Stan docelowy (szansa/oferta podają ŁĄCZNE wartości —
@@ -742,7 +805,7 @@ export function computeServiceChanges(before: ServiceState, t: ServiceTarget): S
     monthlyOfi: before.monthlyOfi,
     monthlyGi: before.monthlyGi,
     monthlyRental: t.monthlyRental ?? before.monthlyRental,
-    expectedEndDate: t.contractMonths ? addMonthsIso(t.effectiveDate, t.contractMonths) : before.expectedEndDate,
+    expectedEndDate: before.expectedEndDate,
   };
   const lt = t.lineTargets ?? {};
   const hasLineTargets = lt.monthlyGi != null || lt.monthlyOfi != null;
@@ -771,9 +834,20 @@ export function computeServiceChanges(before: ServiceState, t: ServiceTarget): S
     const key = line === "zdw" ? "monthlyZdw" : line === "ofi" ? "monthlyOfi" : "monthlyGi";
     after = { ...after, [key]: round2((before[key] ?? 0) + delta) };
   }
-  for (const k of ["monthlyZdw", "monthlyOfi", "monthlyGi", "monthlyRental", "expectedEndDate"] as const) {
+  for (const k of ["monthlyZdw", "monthlyOfi", "monthlyGi", "monthlyRental"] as const) {
     if (ov[k] !== undefined) (after as unknown as Record<string, unknown>)[k] = ov[k];
   }
+  // Koniec umowy (G3: jedna reguła `contractEndDate`; G1: przy zleceniu tylko ze zmianą abonamentu).
+  if (t.contractMonths) {
+    const abonamentChanged =
+      (["monthlyZdw", "monthlyOfi", "monthlyGi", "monthlyRental"] as const).some(
+        (k) => round2(before[k] ?? 0) !== round2(after[k] ?? 0)
+      ) || ops.some((o) => o.op === "add" && SERVICE_BY_KEY[o.service]?.subscription);
+    if ((t.endDatePolicy ?? "always") === "always" || abonamentChanged) {
+      after = { ...after, expectedEndDate: contractEndDate(t.effectiveDate, t.contractMonths) };
+    }
+  }
+  if (ov.expectedEndDate !== undefined) after = { ...after, expectedEndDate: ov.expectedEndDate };
   // W4-1 (R5): różnica łącznej kwoty dopisywana do jednej linii (gałąź „bez linii”) mogła zejść poniżej
   // zera (ZDW 400 → −99 przy łącznym 1 zł obok GI 100). Linia abonamentu nigdy nie jest ujemna.
   for (const k of ["monthlyZdw", "monthlyOfi", "monthlyGi", "monthlyRental"] as const) {

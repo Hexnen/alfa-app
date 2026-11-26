@@ -11,15 +11,25 @@
  *
  * Uprawnienia sprawdza WOŁAJĄCY (trasa) — tu nie ma żadnej kontroli dostępu.
  */
-import { and, desc, eq, inArray, isNull } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull } from "drizzle-orm";
 import { schema } from "../db/index.js";
 import type { LeadProjectRequest, MonitoringProject, User } from "../db/schema.js";
 import { logActivity, type DbOrTx } from "./activity-log.js";
 import { ApiError } from "./calendar-labels.js";
 import { GateError, leadReadiness, loadReadinessInput, missingMessage, type ReadinessItem } from "./lead-readiness.js";
-import { normalizeServiceKey } from "./service-registry.js";
+import { normalizeServiceKey, SERVICE_LABELS, type ServiceKey } from "./service-registry.js";
 import { parseGoogleMapsUrl } from "./maps-url.js";
 import { canSeeLead } from "./sales-scope.js";
+import {
+  expandPackage,
+  normalizeParams,
+  parsePackageParams,
+  pickSlotVariants,
+  qtyFor,
+  type ExpandResult,
+  type PriceSource,
+} from "./offer-packages.js";
+import type { OfferPackage, OfferPackageItem } from "../db/schema.js";
 
 type LeadRow = typeof schema.leads.$inferSelect;
 
@@ -519,4 +529,269 @@ export function projectLeadForOffer(
     .get();
   if (!lead || !canSeeLead(user, lead.id, dbx)) return null;
   return lead;
+}
+
+// ---------------------------------------------------------------------------
+// J4 (bughunt 2026-11): pakiet rozwijany wartościami z PROJEKTU — bez cichego ucinania
+// ---------------------------------------------------------------------------
+
+/**
+ * Rozwinięcie pakietu parametrami z projektu (karta szansy i `from-monitoring`).
+ *
+ * `expandPackage` przycina parametry do widełek pakietu (`min`/`max`) — dla sprzętu to
+ * celowe (pakiet „do 16 kamer” ma rejestrator 16-kanałowy i tyle portów), ale po cichu
+ * zaniżało też ABONAMENT (projekt 20 kamer → „Monitoring kamery / mies.” × 16). Tu:
+ *  - pozycje sprzętu/robocizny zostają policzone dla wartości przyciętej (jak dotąd),
+ *  - pozycje ABONAMENTOWE (`billing = monthly`) skalowane przyciętym parametrem dostają
+ *    ilość dla RZECZYWISTEJ wartości z projektu,
+ *  - każda wartość spoza widełek daje jawne ostrzeżenie w `warnings` (front je pokazuje).
+ * Wartości PONIŻEJ `min` (np. 0 kamer przy `min: 1`) wołający obsługuje sam — projekt bez
+ * kamer nie rozwija pakietu CCTV w ogóle.
+ */
+export function expandProjectPackage(
+  pkg: Pick<OfferPackage, "mode" | "params" | "name">,
+  items: OfferPackageItem[],
+  raw: Record<string, number>,
+  priceSource: PriceSource
+): ExpandResult & { warnings: string[] } {
+  const res = expandPackage(pkg, items, raw, priceSource);
+  if (pkg.mode === "fixed") return { ...res, warnings: [] };
+  const defs = parsePackageParams(pkg.params);
+  const clamped = normalizeParams(defs, raw);
+  const over = defs.filter((d) => Number.isFinite(raw[d.key]) && raw[d.key] !== clamped[d.key]);
+  if (over.length === 0) return { ...res, warnings: [] };
+
+  const warnings = over.map((d) => {
+    const range = d.min !== undefined && d.max !== undefined ? `${d.min}–${d.max}` : d.max !== undefined ? `maks. ${d.max}` : `min. ${d.min}`;
+    return `${d.label || d.key}: projekt ma ${raw[d.key]}, pakiet „${pkg.name}” obsługuje ${range} — sprzęt policzono dla ${clamped[d.key]}; dobierz pozycje na różnicę ręcznie albo wybierz większy pakiet`;
+  });
+
+  // Te same pozycje i ta sama kolejność, co w `expandPackage` (sloty po wartości
+  // przyciętej, pominięte ilości ≤ 0) — draft i jego pozycja pakietu idą parami.
+  const produced = pickSlotVariants(items, clamped, defs, pkg.mode).filter((it) => qtyFor(it, clamped) > 0);
+  if (produced.length === res.drafts.length) {
+    const actual = { ...clamped };
+    for (const d of over) actual[d.key] = raw[d.key];
+    let adjusted = false;
+    produced.forEach((it, i) => {
+      if (it.billing !== "monthly" || !it.paramKey || !over.some((d) => d.key === it.paramKey)) return;
+      const q = qtyFor(it, actual);
+      if (q > 0 && q !== res.drafts[i].qty) {
+        res.drafts[i] = { ...res.drafts[i], qty: q };
+        adjusted = true;
+      }
+    });
+    if (adjusted) warnings.push("Abonament policzono dla rzeczywistej liczby z projektu (ponad widełki pakietu)");
+  }
+  return { ...res, warnings };
+}
+
+// ---------------------------------------------------------------------------
+// J11 (bughunt 2026-11): prośba o projekt ↔ zadanie w kalendarzu technicznym
+// ---------------------------------------------------------------------------
+
+/**
+ * Uzgadnia prośby szansy z ich zadaniami `przygotowanie` w kalendarzu technicznym:
+ *  - prośba `pending`, której zadanie ANULOWANO albo USUNIĘTO (FK `event_id` → NULL albo
+ *    wiersz zniknął) → `cancelled` — inaczej wisiała „na zawsze”, a nowa prośba dostawała
+ *    409 `REQUEST_PENDING`, choć nikt jej nie zrobi,
+ *  - prośba `done` (technik założył/podpiął projekt), której zadanie dalej jest
+ *    zaplanowane → zadanie `done` (z wpisem w dzienniku wydarzenia).
+ *
+ * Wołane PRZY ODCZYCIE i PRZED nową prośbą (trasy karty szansy, src/routes/lead-projects.ts)
+ * — kod kalendarza (anulowanie/usunięcie zadania) i trasa technika (src/routes/monitoring.ts)
+ * są poza tym modułem, więc uzgodnienie jest leniwe. Zwraca id wydarzeń zamkniętych (do SSE
+ * po commicie).
+ */
+export function reconcileLeadProjectRequests(
+  tx: DbOrTx,
+  leadId: number,
+  user: User | null | undefined
+): { cancelledRequestIds: number[]; doneEventIds: number[] } {
+  const rows = tx
+    .select()
+    .from(schema.leadProjectRequests)
+    .where(and(eq(schema.leadProjectRequests.leadId, leadId), inArray(schema.leadProjectRequests.status, ["pending", "done"])))
+    .all();
+  const cancelledRequestIds: number[] = [];
+  const doneEventIds: number[] = [];
+  const now = new Date().toISOString();
+  for (const req of rows) {
+    const ev =
+      req.eventId != null
+        ? tx
+            .select({
+              id: schema.calendarEvents.id,
+              status: schema.calendarEvents.status,
+              objectId: schema.calendarEvents.objectId,
+              deletedAt: schema.calendarEvents.deletedAt,
+            })
+            .from(schema.calendarEvents)
+            .where(eq(schema.calendarEvents.id, req.eventId))
+            .get()
+        : undefined;
+    // R7 (ADV2B-5): kalendarz usuwa wydarzenie MIĘKKO (`deleted_at`) — to też „zadanie usunięte”.
+    const evGone = !ev || ev.deletedAt != null;
+    if (req.status === "pending") {
+      if (!evGone && ev!.status !== "cancelled") continue;
+      tx.update(schema.leadProjectRequests)
+        .set({ status: "cancelled", doneBy: null, doneAt: now })
+        .where(eq(schema.leadProjectRequests.id, req.id))
+        .run();
+      logActivity(tx, {
+        entityType: "lead",
+        entityId: leadId,
+        user: null,
+        action: "updated",
+        field: "project_request",
+        oldValue: "pending",
+        newValue: "cancelled",
+        summary: !evGone
+          ? "Prośba o projekt CCTV zamknięta — dział techniczny anulował zadanie"
+          : "Prośba o projekt CCTV zamknięta — zadanie usunięto z kalendarza technicznego",
+      });
+      cancelledRequestIds.push(req.id);
+      continue;
+    }
+    // done
+    if (evGone || ev!.status === "done" || ev!.status === "cancelled") continue;
+    // R7 (ADV2B-12): domykamy zadanie tylko RAZ po oznaczeniu prośby jako zrobionej. Jeśli po `doneAt`
+    // zadanie już raz przeszło w `done` (dziennik wydarzenia), a teraz jest otwarte — technik świadomie
+    // otworzył je ponownie (poprawki projektu); odczyt karty/listy nie może go zamykać na siłę.
+    const doneSince = (req.doneAt ?? "").replace("T", " ").slice(0, 19);
+    const closedOnce = tx
+      .select({ id: schema.activityLog.id })
+      .from(schema.activityLog)
+      .where(
+        and(
+          eq(schema.activityLog.entityType, "calendar_event"),
+          eq(schema.activityLog.entityId, ev!.id),
+          eq(schema.activityLog.field, "status"),
+          eq(schema.activityLog.newValue, "done"),
+          gte(schema.activityLog.createdAt, doneSince)
+        )
+      )
+      .get();
+    if (closedOnce) continue;
+    const evOpen = ev!;
+    tx.update(schema.calendarEvents)
+      .set({ status: "done", updatedBy: user?.id ?? null, updatedByLabel: null, updatedAt: now })
+      .where(eq(schema.calendarEvents.id, evOpen.id))
+      .run();
+    logActivity(tx, {
+      entityType: "calendar_event",
+      entityId: evOpen.id,
+      objectId: evOpen.objectId,
+      user: user ?? null,
+      action: "updated",
+      field: "status",
+      oldValue: evOpen.status,
+      newValue: "done",
+      summary: `Prośba o projekt zrealizowana (szansa #${leadId}) — zadanie wykonane`,
+    });
+    doneEventIds.push(evOpen.id);
+  }
+  return { cancelledRequestIds, doneEventIds };
+}
+
+/**
+ * Opis zadania „przygotowanie” prośby o projekt (kalendarz techniczny) — z bieżących danych
+ * szansy. Wspólny dla założenia prośby (`POST /leads/:id/project-request`) i dla J11 (c):
+ * odświeżenia zadania po zmianie szansy (`syncLeadProjectRequestEvents`).
+ */
+export function projectRequestDescription(dbx: DbOrTx, lead: LeadRow, requestId: number, note: string | null): string {
+  const b = leadBrief(dbx, lead);
+  const where = [b.address, b.city].filter(Boolean).join(", ");
+  const services = b.services.map((s) => SERVICE_LABELS[s as ServiceKey] ?? s).join(", ");
+  return [
+    `Prośba o projekt CCTV #${requestId} — szansa #${lead.id} „${lead.title}”.`,
+    b.clientName ? `Klient: ${b.clientName}${b.clientNip ? ` (NIP ${b.clientNip})` : ""}` : null,
+    b.objectName ? `Obiekt: ${b.objectName}` : null,
+    where ? `Adres: ${where}` : null,
+    b.mapsUrl ? `Mapa: ${b.mapsUrl}` : null,
+    services ? `Usługi: ${services}` : null,
+    b.cameraCount != null ? `Kamery (szacunek handlowca): ${b.cameraCount}` : null,
+    b.salespersonName ? `Handlowiec: ${b.salespersonName}` : null,
+    note ? `\nNotatka: ${note}` : null,
+    `\nProjekt zakłada się w Projektach CCTV → „Prośby o projekt”.`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
+/** Tytuł/lokalizacja zadania prośby — jedna reguła dla założenia i odświeżenia. */
+export function projectRequestEventFields(dbx: DbOrTx, lead: LeadRow): { title: string; location: string | null } {
+  const b = leadBrief(dbx, lead);
+  return {
+    title: `Projekt CCTV: ${lead.title}`.slice(0, 300),
+    location: [b.address, b.city].filter(Boolean).join(", ") || null,
+  };
+}
+
+/**
+ * J11 (c) (bughunt 2026-11, Ekipa A2): zmiana szansy (tytuł, adres/miasto, obiekt, klient,
+ * opiekun, usługi, kamery) po prośbie o projekt dociera do OTWARTEGO zadania technika — tytuł,
+ * lokalizacja, opis i obiekt zadania prośby `pending` liczone od nowa z bieżącej szansy.
+ * Zadanie zrobione/anulowane zostaje (historia). Wpis w dzienniku wydarzenia tylko przy realnej
+ * różnicy. Przegraną i kosz obsługuje `closeLeadProjectRequests` (anulowanie). Zwraca id
+ * zmienionych wydarzeń (do SSE po commicie).
+ */
+export function syncLeadProjectRequestEvents(
+  tx: DbOrTx,
+  leadId: number,
+  user: User | null | undefined,
+  /** Szansa SPRZED zapisu — z niej liczymy, co zadanie dostało poprzednio „z szansy” (R7, ADV2B-6). */
+  beforeLead: LeadRow
+): number[] {
+  const lead = tx.select().from(schema.leads).where(eq(schema.leads.id, leadId)).get();
+  if (!lead || lead.deletedAt) return [];
+  const pending = tx
+    .select()
+    .from(schema.leadProjectRequests)
+    .where(and(eq(schema.leadProjectRequests.leadId, leadId), eq(schema.leadProjectRequests.status, "pending")))
+    .all();
+  const out: number[] = [];
+  const now = new Date().toISOString();
+  for (const req of pending) {
+    if (req.eventId == null) continue;
+    const ev = tx.select().from(schema.calendarEvents).where(eq(schema.calendarEvents.id, req.eventId)).get();
+    if (!ev || ev.deletedAt != null || ev.status === "done" || ev.status === "cancelled") continue;
+    const gen = (l: LeadRow) => {
+      const f = projectRequestEventFields(tx, l);
+      return {
+        title: f.title,
+        location: f.location,
+        description: projectRequestDescription(tx, l, req.id, req.note ?? null),
+        objectId: l.objectId ?? null,
+      };
+    };
+    const next = gen(lead);
+    const prev = gen(beforeLead);
+    /*
+     * R7 (ADV2B-6): pole zadania aktualizujemy tylko wtedy, gdy (1) jego źródło w szansie się zmieniło
+     * (wartość wygenerowana przed i po zapisie się różni) i (2) zadanie nadal ma POPRZEDNIĄ wartość
+     * wygenerowaną — czyli technik go nie poprawiał. Ręczny tytuł/opis technika zostaje.
+     */
+    const changed = (Object.keys(next) as (keyof typeof next)[]).filter(
+      (k) => prev[k] !== next[k] && (ev[k] ?? null) === prev[k] && (ev[k] ?? null) !== next[k]
+    );
+    if (changed.length === 0) continue;
+    const patch = Object.fromEntries(changed.map((k) => [k, next[k]])) as Partial<typeof next>;
+    tx.update(schema.calendarEvents)
+      .set({ ...patch, updatedBy: user?.id ?? null, updatedByLabel: null, updatedAt: now })
+      .where(eq(schema.calendarEvents.id, ev.id))
+      .run();
+    logActivity(tx, {
+      entityType: "calendar_event",
+      entityId: ev.id,
+      objectId: changed.includes("objectId") ? next.objectId : ev.objectId,
+      user: user ?? null,
+      action: "updated",
+      summary: `Zadanie zaktualizowane po zmianie szansy #${leadId}${changed.includes("title") ? ` — „${next.title}”` : ""}${
+        changed.includes("location") ? ` (${next.location ?? "bez adresu"})` : ""
+      }`,
+    });
+    out.push(ev.id);
+  }
+  return out;
 }

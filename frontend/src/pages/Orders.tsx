@@ -71,12 +71,14 @@ import {
   getContractorCatalog,
   getSalespeopleCatalog,
   createOrder,
+  warningsOf,
   updateOrder,
   deleteOrder,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { usePerms } from "@/auth/permissions";
 import { ReadOnlyBanner } from "@/components/ReadOnlyBanner";
+import { WarningsList } from "@/components/ui/warnings-list";
 
 const orderStatuses = [
   { value: "all", label: "Wszystkie" },
@@ -146,6 +148,8 @@ export function Orders() {
   });
 
   const [isFormOpen, setIsFormOpen] = useState(false);
+  /** R9 (ADV3-3): ostrzeżenia z `POST /orders` — pasek nad listą, aż użytkownik go zamknie. */
+  const [createdWarnings, setCreatedWarnings] = useState<{ orderNumber: string; warnings: string[] } | null>(null);
   const [editingOrder, setEditingOrder] = useState<Order | null>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [orderToDelete, setOrderToDelete] = useState<Order | null>(null);
@@ -315,7 +319,9 @@ export function Orders() {
 
   const handleCreateOrder = async (data: OrderInput) => {
     if (!editable) return;
-    await createOrder(data);
+    const res = await createOrder(data);
+    const warns = warningsOf(res.data);
+    setCreatedWarnings(warns.length ? { orderNumber: res.data?.orderNumber ?? "", warnings: warns } : null);
     fetchOrders();
     setIsFormOpen(false);
   };
@@ -385,6 +391,14 @@ export function Orders() {
   return (
     <div className="space-y-3">
       {!editable && <ReadOnlyBanner className="mb-4" />}
+      {createdWarnings && (
+        <WarningsList
+          warnings={createdWarnings.warnings}
+          title={`Zlecenie ${createdWarnings.orderNumber} zapisane — sprawdź:`}
+          onDismiss={() => setCreatedWarnings(null)}
+          testId="order-created-warnings"
+        />
+      )}
 
       {activeTab === "formularz" ? (
         editable ? (

@@ -227,6 +227,40 @@ export function sanitizeProjectState(raw: unknown): Json {
   return o;
 }
 
+/**
+ * ADV2-D1/D7 (R8): pola czysto WIDOKOWE stanu designera — kadr mapy (`center`, `zoom`), podkład (`base`) i zwinięcia
+ * listy kamer (`camNoneCollapsed`, `camGroups[].collapsed`). Nie są treścią projektu: nie wchodzą do znacznika
+ * wersji (`dataVersion`), nie wyzwalają zapisu i nie powodują konfliktu. Designer ma lustrzaną listę (`srvKey`).
+ */
+export const VIEW_KEYS = ["center", "zoom", "base", "camNoneCollapsed"] as const;
+
+/** Stan bez pól widokowych (kopia płytka; wejście nie-obiekt → `{}`). */
+export function projectContent(state: unknown): Json {
+  if (!isObj(state)) return {};
+  const o: Json = { ...state };
+  for (const k of VIEW_KEYS) delete o[k];
+  if (Array.isArray(o.camGroups)) {
+    o.camGroups = o.camGroups.map((g) => {
+      if (!isObj(g)) return g;
+      const { collapsed: _c, ...rest } = g;
+      return rest;
+    });
+  }
+  return o;
+}
+
+/** Klucz treści zapisanego stanu (kolumna `data`); nieprawidłowy JSON → surowy tekst (wtedy każda zmiana to zmiana). */
+export function projectContentKey(dataJson: string | null | undefined): string {
+  const raw = dataJson ?? "";
+  if (!raw.trim()) return JSON.stringify({});
+  try {
+    const v = JSON.parse(raw);
+    return isObj(v) ? JSON.stringify(projectContent(v)) : raw;
+  } catch {
+    return raw;
+  }
+}
+
 /** Stan z JSON-a (string) → znormalizowany JSON-string; nieprawidłowy JSON → null. */
 export function sanitizeProjectStateJson(json: string): string | null {
   let v: unknown;

@@ -1181,6 +1181,8 @@ function main() {
             department: "technical",
             monthlyZdw: split.monthlyZdw,
             monthlyOfi: split.monthlyOfi,
+            // I12: linia GI z reguły „sama GI” (import nie ustawia hasGi — zabezpieczenie).
+            monthlyGi: split.monthlyGi ?? null,
             notes: plan.notes,
             latitude: plan.latitude,
             longitude: plan.longitude,

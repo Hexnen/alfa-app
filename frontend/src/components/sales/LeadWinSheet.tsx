@@ -79,11 +79,13 @@ import {
 } from "@/lib/api";
 import { INVOICE_ISSUERS, OBJECT_KINDS } from "@/lib/orderIntakeSteps";
 import { OFFER_STATUS_META } from "@/components/offers/offersShared";
-import { pillClass } from "@/lib/calendar-labels";
+import { camerasCount, pillClass } from "@/lib/calendar-labels";
 import { cn, formatCurrency, formatDate } from "@/lib/utils";
 import { SERVICE_BY_KEY, serviceLabel } from "@/lib/serviceRegistry";
-import { WIN_KEY_FROM_READINESS, endDateFor, monthlyTotalOf, targetFromWinValues } from "@/lib/leadReadiness";
+import { WIN_KEY_FROM_READINESS, endDateAfterChange, monthlyTotalOf, targetFromWinValues } from "@/lib/leadReadiness";
 import { ServiceChangesTable } from "./ServiceChangesTable";
+import { useBackToClose, useUnloadGuard } from "@/lib/useSheetGuards";
+import { firstOfNextMonth } from "@/lib/leadReadiness";
 
 type Key = keyof LeadWinValues;
 
@@ -100,6 +102,17 @@ const TERM_KEYS: ReadonlySet<Key> = new Set<Key>([
   "rentalAmount",
   "rentalLengthMonths",
 ]);
+
+/**
+ * R9 (ADV3-1): w trybie zlecenia (rozbudowa) długość umowy, której nie niesie ani oferta, ani
+ * szansa, wpisuje handlowiec w arkuszu (szybki wybór 12/24/36) — backend przyjmuje ją wtedy
+ * jako warunek zlecenia. Wartość z oferty/szansy dalej jest zablokowana; odnowienie bez zmian.
+ */
+const monthsOpenIn = (p: LeadWinPrefill | null | undefined): boolean =>
+  !!p && p.mode !== "renewal" && (p.values.contractLengthMonths == null || String(p.values.contractLengthMonths) === "");
+/** Czy warunek `k` jest przy tym prefillu tylko do odczytu (wartość z oferty). */
+const termLockedIn = (p: LeadWinPrefill | null | undefined, k: Key): boolean =>
+  !!p?.termsLocked && TERM_KEYS.has(k) && !(k === "contractLengthMonths" && monthsOpenIn(p));
 
 /** Etykiety pól — te same słowa, co w formularzu zlecenia biura. */
 const FIELD_LABEL: Partial<Record<Key, string>> = {
@@ -156,6 +169,9 @@ const numOrNull = (v: string): number | null => {
   const n = parseFloat(v.replace(",", "."));
   return Number.isFinite(n) ? n : null;
 };
+
+/** Typowe długości umowy — szybki wybór w arkuszu (nie wartość domyślna). */
+const CONTRACT_MONTH_CHIPS = [12, 24, 36] as const;
 
 /** Pole o wysokości przyjaznej dotykowi: 44 px na telefonie, 36 px od `sm`. */
 const FIELD_H = "h-11 sm:h-9";
@@ -227,6 +243,8 @@ export function LeadWinSheet({
   const [error, setError] = useState<string | null>(null);
   /** Braki zgłoszone przez backend (400 z `missing`) — doklejane do liczonych lokalnie. */
   const [serverMissing, setServerMissing] = useState<Key[]>([]);
+  /** H6: braki z prefillu (bramka wygranej liczona przez serwer przed pierwszą próbą). */
+  const [prefillMissing, setPrefillMissing] = useState<string[]>([]);
   const [attempted, setAttempted] = useState(false);
   const [result, setResult] = useState<LeadWinResult | null>(null);
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
@@ -246,6 +264,9 @@ export function LeadWinSheet({
   const [blockFromError, setBlockFromError] = useState<string | null>(null);
   /** [zm. R3] 403 `CHANGES_NEED_OBJECTS_EDIT` — ręczne poprawki tabelki ponad ofertę. */
   const [overrideRejected, setOverrideRejected] = useState(false);
+  /** 400 `RENEWAL_NO_EXPANSION` — proponujemy zmianę rodzaju na „Rozbudowa” jednym kliknięciem. */
+  const [kindFix, setKindFix] = useState(false);
+  const [kindFixBusy, setKindFixBusy] = useState(false);
   const bodyRef = useRef<HTMLDivElement>(null);
   const touchedRef = useRef(touched);
   touchedRef.current = touched;
@@ -268,7 +289,7 @@ export function LeadWinSheet({
           if (keepEdits && prev) {
             for (const k of touchedRef.current) {
               // [zm. R4] Warunki zablokowane — zawsze świeże z oferty, nie z wcześniejszej edycji.
-              if (data.termsLocked && TERM_KEYS.has(k)) continue;
+              if (termLockedIn(data, k)) continue;
               (next as Record<string, unknown>)[k] = prev[k];
             }
           }
@@ -285,12 +306,20 @@ export function LeadWinSheet({
             setChangesAfter(null);
           }
           setExternalItems((data.missingItems ?? []).filter((i) => !(i.key in data.values) && !WIN_KEY_FROM_READINESS[i.key]));
+          /*
+           * H6 (bughunt 2026-11): braki bramki wygranej liczone przez serwer na prefillu
+           * (np. rodzaj obiektu, pinezka, typ instalacji przy wygranej z wczesnego etapu)
+           * są wymagane OD RAZU — wcześniej arkusz pokazywał je jako „domyślnie”, a serwer
+           * odrzucał je dopiero po kliknięciu (druga runda). Ta sama reguła co po 400:
+           * pole jest brakiem, dopóki jest puste albo nie dotknięte ręcznie.
+           */
+          setPrefillMissing(data.missing ?? []);
           if (!keepEdits) {
             setOfferId(data.selectedOfferId);
             setNoOffer(data.offers.filter((o) => o.selectable).length === 0);
           }
           // Grupa z brakami otwiera się sama — nie trzeba szukać, czego chce zapis.
-          const miss = new Set(data.missing);
+          const miss = new Set([...data.missing, ...data.missing.flatMap((k) => WIN_KEY_FROM_READINESS[k] ?? [])]);
           setOpenGroups((g) => ({
             ...g,
             requester: g.requester || ["requesterName", "requesterPhone", "requesterEmail"].some((k) => miss.has(k as Key)),
@@ -373,6 +402,10 @@ export function LeadWinSheet({
   const officeOnly = prefill?.writeBlock?.code === "RENEWAL_NEEDS_OFFICE" || (!!blockFromError && /zatwierdza biuro/.test(blockFromError));
   /** [zm. R4, W3-3] Kwoty, kamery i długość umowy tylko z oferty — bez prawa edycji obiektów. */
   const termsLocked = !!prefill?.termsLocked && !canEditChanges;
+  /** Warunek tylko do odczytu w tym arkuszu (ADV3-1: długość umowy bez oferty/szansy — edytowalna). */
+  const isLockedTerm = (k: Key) => termsLocked && termLockedIn(prefill, k);
+  /** ADV3-1: długość umowy wpisywana w arkuszu, bo oferta i szansa jej nie podają. */
+  const monthsFromSheet = termsLocked && monthsOpenIn(prefill);
   /** [zm. R4] Odnowienie bez oferty zapisuje tylko biuro. */
   const earliestDate = prefill?.earliestChangeDate ?? null;
   /** Usługi docelowe (arkusz + tabelka) — pola linii GI/OFI pokazujemy tylko przy tych usługach. */
@@ -391,8 +424,24 @@ export function LeadWinSheet({
       effectiveDate: values.serviceStartDate || prefill.changes.effectiveDate,
       monthlyGi: values.monthlyGi ?? null,
       monthlyOfi: values.monthlyOfi ?? null,
+      endDatePolicy: prefill.mode === "renewal" ? "always" : "withAbonament",
     });
   }, [prefill, values, canEditChanges]);
+
+  /**
+   * R9 (ADV3-2, NISKA): odnowienie, które dopisuje usługę albo kamery, serwer i tak odrzuci
+   * (`RENEWAL_NO_EXPANSION`) — przycisk „Zmień rodzaj na Rozbudowa” pokazujemy od razu.
+   */
+  const renewalExpands = useMemo(() => {
+    if (!isRenewal || !prefill?.changes) return false;
+    const before = prefill.changes.before;
+    const after = canEditChanges ? changesAfter : readOnlyAfter ?? changesAfter;
+    if (!after) return false;
+    return (
+      after.services.some((s) => !before.services.includes(s)) ||
+      (before.cameraCount != null && after.cameraCount != null && after.cameraCount > before.cameraCount)
+    );
+  }, [isRenewal, prefill, canEditChanges, changesAfter, readOnlyAfter]);
 
   /** Wymagane: lista z backendu + przy „bez oferty” abonament (kwota musi skądś przyjść). */
   const required = useMemo(() => {
@@ -404,7 +453,8 @@ export function LeadWinSheet({
   }, [prefill, noOffer, hasCameras, changesViaTable, termsLocked]);
 
   const missing = useMemo(() => {
-    if (!values) return new Set<Key>();
+    // R9 (ADV3-8): arkusz zablokowany do zapisu (odnowienie z konta handlowca) to podgląd — bez czerwonych braków.
+    if (!values || writeBlockMessage) return new Set<Key>();
     const m = new Set<Key>();
     for (const k of required) if (isEmpty(values[k])) m.add(k);
     for (const raw of serverMissing) {
@@ -412,8 +462,16 @@ export function LeadWinSheet({
       const keys = (raw in values ? [raw] : WIN_KEY_FROM_READINESS[raw] ?? []) as Key[];
       for (const k of keys) if (isEmpty(values[k]) || !touched.has(k)) m.add(k);
     }
+    // H6: przed pierwszą próbą — brak, dopóki puste; typ instalacji serwer przyjmuje
+    // tylko wskazany jawnie (`explicit`), więc wartość domyślna z prefillu się nie liczy.
+    for (const raw of prefillMissing) {
+      const keys = (raw in values ? [raw] : WIN_KEY_FROM_READINESS[raw] ?? []) as Key[];
+      for (const k of keys) {
+        if (isEmpty(values[k]) || (k === "objectInstallationType" && !touched.has(k))) m.add(k);
+      }
+    }
     return m;
-  }, [values, required, serverMissing, touched]);
+  }, [values, required, serverMissing, prefillMissing, touched, writeBlockMessage]);
 
   const isMissing = (k: Key) => missing.has(k);
   const src = (k: Key): WinSource | undefined => (touched.has(k) ? undefined : prefill?.sources[k]);
@@ -496,11 +554,11 @@ export function LeadWinSheet({
         setValues((v) => {
           if (!v) return v;
           const next = { ...v };
-          for (const k of TERM_KEYS) (next as Record<string, unknown>)[k] = fromPrefill[k];
+          for (const k of TERM_KEYS) if (termLockedIn(prefill, k)) (next as Record<string, unknown>)[k] = fromPrefill[k];
           return next;
         });
-        setTouched((t) => new Set([...t].filter((k) => !TERM_KEYS.has(k))));
-        setEditing((s) => new Set([...s].filter((k) => !TERM_KEYS.has(k))));
+        setTouched((t) => new Set([...t].filter((k) => !termLockedIn(prefill, k))));
+        setEditing((s) => new Set([...s].filter((k) => !termLockedIn(prefill, k))));
         setError(
           `${e instanceof Error ? e.message : "Warunki inne niż w ofercie zatwierdza biuro."}. Pola wróciły do wartości z oferty — inne warunki: popraw ofertę albo poproś biuro.`
         );
@@ -510,6 +568,14 @@ export function LeadWinSheet({
         setNoChanges(true);
         setTimeout(() => document.querySelector("[data-testid='win-changes']")?.scrollIntoView({ block: "center", behavior: "smooth" }), 0);
       }
+      // G7 (ekipa A): odnowienie z nową usługą / kamerami to rozbudowa — jedno kliknięcie naprawy niżej.
+      setKindFix(code === "RENEWAL_NO_EXPANSION");
+      /*
+       * H16 (bughunt 2026-11): 409 bez kodu = stan zmienił się obok (np. druga karta
+       * utworzyła już zlecenie). Odświeżamy arkusz — pokaże „Szansa ma już zlecenie…”
+       * z linkiem zamiast wciąż aktywnego „Wygrana — utwórz zlecenie”.
+       */
+      if (apiErrorStatus(e) === 409 && !code) void load(noOffer ? null : offerId, true, noOffer);
       setError(e instanceof Error ? e.message : isRenewal ? "Nie udało się zapisać nowych warunków." : "Nie udało się utworzyć zlecenia.");
     } finally {
       setBusy(false);
@@ -565,22 +631,30 @@ export function LeadWinSheet({
    * (i lista zmian pod nią) liczy się od nowa, jak zrobi to serwer — dopóki nikt
    * nie wpisał końca ręcznie (QA D9: lista pokazywała koniec ze starej daty).
    */
+  /*
+   * R9 (ADV3-2): liczone ZAWSZE (także po ponownym prefillu — np. „Zmień rodzaj na Rozbudowa”
+   * przełącza odnowienie w tryb zlecenia, a serwer liczy prefill z wartości szansy, nie z arkusza)
+   * i tą samą regułą co serwer przy zapisie (`endDateAfterChange`: zlecenie — tylko ze zmianą
+   * abonamentu; odnowienie — zawsze). Wcześniej efekt nie ruszał po przeładowaniu i tabelka
+   * pokazywała stary koniec, a zapis wyliczał nowy.
+   */
   const startForEnd = values?.serviceStartDate ?? "";
   const monthsForEnd = values?.contractLengthMonths ?? null;
-  const endInputsTouched = touched.has("serviceStartDate") || touched.has("contractLengthMonths");
+  const endBefore = prefill?.changes?.before ?? null;
+  const endPolicy = prefill?.mode === "renewal" ? "always" : "withAbonament";
   useEffect(() => {
-    if (!canEditChanges || !endInputsTouched || changesTouched.has("expectedEndDate")) return;
-    const cur = changesAfterRef.current;
-    if (!cur || !startForEnd || !monthsForEnd) return;
-    const end = endDateFor(startForEnd, Number(monthsForEnd));
-    if (end && end !== cur.expectedEndDate) setChangesAfter({ ...cur, expectedEndDate: end });
-  }, [canEditChanges, endInputsTouched, changesTouched, startForEnd, monthsForEnd]);
+    if (!canEditChanges || changesTouched.has("expectedEndDate") || !endBefore) return;
+    const cur = changesAfter;
+    if (!cur || !startForEnd) return;
+    const end = endDateAfterChange(endBefore, cur, startForEnd, monthsForEnd ? Number(monthsForEnd) : null, endPolicy);
+    if (end !== cur.expectedEndDate) setChangesAfter({ ...cur, expectedEndDate: end });
+  }, [canEditChanges, changesTouched, startForEnd, monthsForEnd, changesAfter, endBefore, endPolicy]);
 
   // --------------------------------------------------------------------------
   // Klocki pól
   // --------------------------------------------------------------------------
   /** Props pola wspólne dla `WinField` — liczone tutaj, komponent stoi poza renderem (bez remountu inputów). */
-  const fp = (k: Key) => ({ k, miss: isMissing(k), source: src(k), req: required.has(k) });
+  const fp = (k: Key) => ({ k, miss: isMissing(k), source: src(k), req: required.has(k) || isMissing(k) });
 
   const text = (
     k: Key,
@@ -619,7 +693,7 @@ export function LeadWinSheet({
    */
   const keyValue = (k: Key, display: string, input: ReactNode) => {
     // [zm. R4, W3-3] Warunek zablokowany — sama wartość z oferty, bez ✎.
-    if (termsLocked && TERM_KEYS.has(k)) return lockedValue(k, display);
+    if (isLockedTerm(k)) return lockedValue(k, display);
     const fromOffer = src(k) === "offer" && !isMissing(k) && !editing.has(k);
     if (!fromOffer) return input;
     return (
@@ -647,7 +721,8 @@ export function LeadWinSheet({
       hint={
         isEmpty(values?.[k])
           ? "Brak w ofercie — uzupełnij w ofercie (albo na karcie szansy); inne warunki zatwierdza biuro."
-          : "Z oferty — inne warunki zatwierdza biuro."
+          : // R9 (ADV3-13): źródło wartości zgodne z etykietą (np. kamery z kartoteki obiektu, nie „z oferty”).
+            `${(SOURCE_LABEL[prefill?.sources[k] ?? "offer"] ?? "z oferty").replace(/^z/, "Z")} — inne warunki zatwierdza biuro.`
       }
     >
       <div
@@ -661,7 +736,7 @@ export function LeadWinSheet({
   );
   /** Pole liczbowe albo — przy zablokowanych warunkach — wartość tylko do odczytu. */
   const termNum = (k: Key, display: string, opts: Parameters<typeof num>[1] = {}) =>
-    termsLocked && TERM_KEYS.has(k) ? lockedValue(k, display) : num(k, opts);
+    isLockedTerm(k) ? lockedValue(k, display) : num(k, opts);
 
   const groupSummary = (keys: Key[]) => {
     if (!values) return "";
@@ -674,6 +749,59 @@ export function LeadWinSheet({
   };
 
   const toggle = (g: string) => setOpenGroups((s) => ({ ...s, [g]: !s[g] }));
+
+  const nextMonthStart = firstOfNextMonth();
+  /** Szybki wybór typowej wartości (raport H, „pola do automatu”) — nic nie wpisuje sam. */
+  const quickChips = <T extends string | number>(
+    opts: { label: string; value: T }[],
+    current: T | null | undefined,
+    pick: (v: T) => void,
+    testId: string
+  ) => (
+    <span className="mt-1 flex flex-wrap gap-1.5">
+      {opts.map((o) => (
+        <button
+          key={String(o.value)}
+          type="button"
+          aria-pressed={current === o.value}
+          onClick={() => pick(o.value)}
+          data-testid={`${testId}-${o.value}`}
+          className={cn(
+            "inline-flex min-h-[44px] items-center rounded-full border px-3 text-xs sm:min-h-[28px]",
+            current === o.value ? "border-primary bg-primary/10 font-medium text-primary" : "text-muted-foreground hover:bg-muted"
+          )}
+        >
+          {o.label}
+        </button>
+      ))}
+    </span>
+  );
+
+  const switchToExpansion = async () => {
+    setKindFixBusy(true);
+    try {
+      await leadsApi.update(leadId, { kind: "rozbudowa" });
+      setKindFix(false);
+      setError(null);
+      // Rodzaj „rozbudowa” = tryb zlecenia: prefill przelicza się od nowa, ręczne poprawki zostają.
+      await load(noOffer ? null : offerId, true, noOffer);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Nie udało się zmienić rodzaju szansy.");
+    } finally {
+      setKindFixBusy(false);
+    }
+  };
+
+  /*
+   * H3 (bughunt 2026-11): „wstecz” zamyka arkusz (a nie kartę szansy), a odświeżenie
+   * strony z wpisanymi zmianami pyta przeglądarka.
+   */
+  useBackToClose(open, () => {
+    if (busy) return true;
+    onClose();
+    return false;
+  });
+  useUnloadGuard(open && !result && (touched.size > 0 || changesTouched.size > 0));
 
   // --------------------------------------------------------------------------
   // Render
@@ -716,6 +844,8 @@ export function LeadWinSheet({
           <p className="text-sm text-muted-foreground">
             {[
               result.createdContractor ? "założono klienta w kartotece" : null,
+              // G5 (ekipa A): klient był w archiwum — wygrana przywróciła go do aktualnych.
+              result.reactivatedContractor ? "klient przywrócony z archiwum do aktualnych" : null,
               result.orderId == null ? null : result.createdObject ? "założono obiekt" : "obiekt z kartoteki",
               result.acceptedOfferId ? "oferta zaakceptowana" : null,
               result.closedOfferIds.length ? `pozostałe oferty zamknięte (${result.closedOfferIds.length})` : null,
@@ -752,13 +882,33 @@ export function LeadWinSheet({
           >
             <Lock className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
             <span>
-              <span className="block font-medium">{writeBlockMessage}</span>
+              {/* H5 (bughunt 2026-11): nie ma akcji „przekaż do zatwierdzenia” (proces akceptacji
+                  czeka na decyzję właściciela) — tekst mówi, co handlowiec może zrobić dziś. */}
+              <span className="block font-medium">
+                {officeOnly ? "Nowe warunki odnowienia zapisuje biuro — Twoje konto tego nie zapisze." : writeBlockMessage}
+              </span>
               <span className="block text-xs opacity-90">
                 {officeOnly
-                  ? "Możesz przejrzeć warunki niżej. Szansa zostaje na obecnym etapie — nowe warunki zapisze w kartotece biuro."
+                  ? "Co dziś: zostaw szansę na obecnym etapie i daj znać biuru (telefon, e-mail albo notatka na karcie szansy), żeby otworzyło tę szansę i kliknęło „Wygrana — zapisz nowe warunki”. Biuro widzi każdą szansę. Pól niżej nie zapiszesz — to podgląd; warunki najlepiej ustal w ofercie, biuro weźmie je stamtąd."
                   : "Możesz przejrzeć warunki niżej. Szansa zostaje na obecnym etapie — poproś opiekuna obiektu albo biuro o zapis nowych warunków."}
               </span>
             </span>
+          </div>
+        )}
+        {(kindFix || renewalExpands) && (
+          <div
+            className="flex flex-wrap items-center gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
+            role="alert"
+            data-testid="win-kind-fix"
+          >
+            <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden />
+            <span className="min-w-0 flex-1">
+              Nowa usługa albo więcej kamer to rozbudowa — wygrana utworzy wtedy zlecenie na montaż.
+            </span>
+            <Button className="h-11 sm:h-9" variant="outline" disabled={kindFixBusy} onClick={() => void switchToExpansion()} data-testid="win-kind-fix-btn">
+              {kindFixBusy && <Loader2 className="mr-1.5 h-4 w-4 animate-spin" />}
+              Zmień rodzaj na „Rozbudowa”
+            </Button>
           </div>
         )}
         {prefill.resume && (
@@ -867,11 +1017,36 @@ export function LeadWinSheet({
               onChange={(e) => set("serviceStartDate", e.target.value)}
               data-testid="win-start"
             />
+            {/* Pola do automatu (raport H): typowy start bez wpisywania daty — jedno dotknięcie. */}
+            {(!earliestDate || nextMonthStart >= earliestDate) &&
+              quickChips(
+                [{ label: `od 1. dnia przyszłego miesiąca (${formatDate(nextMonthStart)})`, value: nextMonthStart }],
+                values.serviceStartDate,
+                (d) => set("serviceStartDate", d),
+                "win-start-chip"
+              )}
           </WinField>
           {keyValue(
             "contractLengthMonths",
             values.contractLengthMonths ? `${values.contractLengthMonths} mies.` : "—",
-            num("contractLengthMonths")
+            num("contractLengthMonths", {
+              hint: (
+                <>
+                  {quickChips(
+                    CONTRACT_MONTH_CHIPS.map((m) => ({ label: `${m} mies.`, value: m })),
+                    values.contractLengthMonths,
+                    (m) => set("contractLengthMonths", m),
+                    "win-months-chip"
+                  )}
+                  {/* R9 (ADV3-1): oferta (już wysłana) i szansa nie podają długości — wpisuje się ją tutaj. */}
+                  {monthsFromSheet && (
+                    <span className="mt-1 block" data-testid="win-months-from-sheet">
+                      Oferta nie podaje długości umowy — wybierz ją tutaj, trafi do zlecenia.
+                    </span>
+                  )}
+                </>
+              ),
+            })
           )}
           {/* Istniejący obiekt z edytowalną tabelką: kwoty i kamery jako STAN DOCELOWY w tabelce niżej. */}
           {!changesViaTable &&
@@ -884,7 +1059,7 @@ export function LeadWinSheet({
             !changesViaTable &&
             keyValue(
               "cameraCount",
-              values.cameraCount != null ? `${values.cameraCount} kamer` : "—",
+              values.cameraCount != null ? camerasCount(values.cameraCount) : "—",
               num("cameraCount", { label: withChanges ? "Liczba kamer po zmianie — łącznie" : undefined })
             )}
           {/* [zm. R3] W2-4: osobne linie abonamentu — część łącznej kwoty. */}
@@ -935,6 +1110,11 @@ export function LeadWinSheet({
               contractMonths={values.contractLengthMonths}
               onChange={canEditChanges ? changeTable : undefined}
               emptyError={noChanges}
+              emptyText={
+                isRenewal
+                  ? undefined
+                  : "Warunki na obiekcie zostają bez zmian (np. sprzedaż jednorazowa) — zlecenie powstanie bez zmian w kartotece."
+              }
               testId="win-changes"
             />
           </section>
@@ -1070,11 +1250,13 @@ export function LeadWinSheet({
                         key={t}
                         type="button"
                         onClick={() => set("objectInstallationType", t)}
-                        aria-pressed={values.objectInstallationType === t}
+                        aria-pressed={values.objectInstallationType === t && !isMissing("objectInstallationType")}
                         className={cn(
                           "flex-1 rounded-md border px-2 text-sm",
                           FIELD_H,
-                          values.objectInstallationType === t && "border-primary bg-primary/10 font-medium text-primary"
+                          // H6: wartość domyślna z prefillu nie wygląda na wybraną, dopóki pole jest brakiem.
+                          values.objectInstallationType === t && !isMissing("objectInstallationType") && "border-primary bg-primary/10 font-medium text-primary",
+                          isMissing("objectInstallationType") && "border-destructive"
                         )}
                       >
                         {t === "new" ? "Nowa instalacja" : "Przejęcie"}

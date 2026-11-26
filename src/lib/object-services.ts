@@ -91,7 +91,9 @@ export function isServiceEnded(
 /**
  * Okres ZAPLANOWANY = start jeszcze przed nami. To NIE wyłącza usługi z flag
  * (patrz `flagsFromServices`) — literówka w roku nie może wyrzucić obiektu
- * z analityki; UI odróżnia „trwa" od „zaplanowana" badge'em.
+ * z analityki; UI odróżnia „trwa" od „zaplanowana" badge'em. Wyjątek (I6, bughunt
+ * 2026-11): cache `has_*`/`camera_count` obiektu, który ma już trwający okres,
+ * pomija okresy zaplanowane do dnia startu — `cacheFlagsFromServices`.
  */
 export function isServicePlanned(row: { startDate: string }, today = todayIso()): boolean {
   return row.startDate > today;
@@ -153,6 +155,35 @@ export function flagsFromServices(
   // „Aktywny na dziś" to przedział [dziś, +∞) — jedna definicja aktywności dla
   // listy, analityki i mianownika CMA.
   return flagsFromServicesInRange(rows, today, FAR_FUTURE_DATE);
+}
+
+/**
+ * Flagi CACHE obiektu (`objects.has_*`, `camera_count`) „na dziś” — I6 (bughunt 2026-11).
+ *
+ * Różnica wobec `flagsFromServices` (reguła D2: okres zaplanowany liczy się od razu):
+ * gdy obiekt ma JUŻ co najmniej jeden okres trwający dziś (zaczęty, niezakończony),
+ * okresy zaplanowane (start > dziś) NIE wchodzą do flag ani do liczby kamer — rozbudowa
+ * „od 1 marca” nie podnosi dziś wagi CMA ani liczby kamer, a nowa usługa nie zapala
+ * flagi przed startem. Zmiana „dojrzewa” sama: w dniu startu okres staje się trwającym
+ * i najbliższy sync (`syncAllObjectServiceFlags` — start backendu + co 24 h,
+ * src/lib/object-services-sync.ts; albo dowolny zapis okresów obiektu) przelicza cache.
+ *
+ * Obiekt BEZ żadnego trwającego okresu (nowy obiekt przed startem, literówka w roku)
+ * zostaje przy D2 — wszystkie niezakończone okresy liczą się od razu, więc nowy obiekt
+ * nie znika z listy i z filtrów do dnia startu.
+ *
+ * Podpięta pod `syncObjectServiceFlags` / `syncAllObjectServiceFlags` (Ekipa A2). Porównania
+ * „było → będzie” (wygrana, zlecenie, „Wprowadź do kartoteki”) czytają stan ZAKONTRAKTOWANY
+ * z okresów przez `withContractedServiceFlags` — inaczej po wprowadzeniu z wyprzedzeniem
+ * (`confirmEarly`) następne zlecenie dołożyłoby drugi okres tej samej usługi.
+ */
+export function cacheFlagsFromServices(
+  rows: readonly ServicePeriodLike[],
+  today = todayIso()
+): ComputedObjectFlags {
+  const notEnded = rows.filter((r) => !isServiceEnded(r, today));
+  const running = notEnded.filter((r) => !isServicePlanned(r, today));
+  return computeFlags(running.length > 0 ? running : notEnded);
 }
 
 /** Flagi z GOTOWEJ listy okresów aktywnych — wspólny rdzeń obu funkcji wyżej. */
@@ -276,6 +307,28 @@ export function readObjectServices(tx: ObjectServicesTx, objectId: number) {
 }
 
 /**
+ * I6 (bughunt 2026-11, Ekipa A2): obiekt z flagami i liczbą kamer STANU ZAKONTRAKTOWANEGO —
+ * policzonymi z OKRESÓW regułą D2 (`flagsFromServices`: okres zaplanowany już się liczy), a nie
+ * z cache `has_*`/`camera_count`, który od I6 opisuje stan „na dziś” (`cacheFlagsFromServices`).
+ *
+ * Do porównań „było → będzie” (wygrana, zlecenie biura, „Wprowadź do kartoteki”, przeliczenie
+ * zlecenia): po wprowadzeniu zmiany z przyszłą datą (`confirmEarly`) cache jeszcze jej nie
+ * pokazuje, ale okres już istnieje — następne zlecenie nie może dołożyć drugiego okresu tej
+ * samej usługi ani drugi raz przyrostu kamer. Obiekt BEZ wierszy okresów (skrypty, dane sprzed
+ * migracji 0084) zostaje przy cache — nie ma z czego liczyć.
+ */
+export function withContractedServiceFlags<T extends { id: number; cameraCount: number | null } & Partial<Record<ServiceFlagField, boolean | null>>>(
+  tx: ObjectServicesTx,
+  o: T,
+  today = todayIso()
+): T {
+  const rows = readObjectServices(tx, o.id);
+  if (rows.length === 0) return o;
+  const flags = flagsFromServices(rows, today);
+  return { ...o, ...flagFields(flags), cameraCount: flags.cameraCount };
+}
+
+/**
  * Przelicza cache obiektu (`has_*`, `camera_count`, @deprecated `type`) z jego
  * okresów. BEZWARUNKOWY — pusta lista okresów gasi wszystkie flagi, bo tak
  * wygląda obiekt, z którego usunięto ostatnią usługę.
@@ -289,7 +342,8 @@ export function syncObjectServiceFlags(
   today = todayIso()
 ): ComputedObjectFlags {
   const rows = readObjectServices(tx, objectId);
-  const flags = flagsFromServices(rows, today);
+  // I6 (bughunt 2026-11): cache = stan „na dziś” (okres zaplanowany obok trwającego czeka na start).
+  const flags = cacheFlagsFromServices(rows, today);
   tx.update(schema.objects)
     .set({
       ...flagFields(flags),
@@ -353,7 +407,8 @@ export function syncAllObjectServiceFlags(today = todayIso()): number {
   let changed = 0;
   db.transaction((tx) => {
     for (const o of current) {
-      const flags = flagsFromServices(byObject.get(o.id) ?? [], today);
+      // I6: stan „na dziś” — w dniu startu zaplanowanego okresu ten sync (start + co 24 h) go włącza.
+      const flags = cacheFlagsFromServices(byObject.get(o.id) ?? [], today);
       const type = legacyObjectType(flags);
       // Zapisujemy tylko realne różnice — bulk po całej kartotece nie ma
       // powodu dotykać `updated_at` obiektów, na których nic się nie zmieniło.
@@ -490,17 +545,25 @@ export function upsertServiceRowsFromFlags(
      * inaczej dzień uruchomienia importu wygląda na miesiąc rekordowej sprzedaży.
      */
     startEstimated?: boolean;
+    /**
+     * I11 (bughunt 2026-11): `true` = usługa z SAMYMI zakończonymi okresami też dostaje
+     * nowy okres (ścieżka flagowa `PUT /objects {hasX: true}` po wcześniejszym `false`).
+     * Domyślnie `false` — skrypty zostają przy „jakikolwiek wiersz = pomiń”.
+     */
+    ignoreEnded?: boolean;
   } = {}
 ): number {
   const wanted: ObjectServiceKind[] = SERVICE_REGISTRY.filter((d) => !!flags[d.flag]).map((d) => d.key);
   if (wanted.length === 0) return 0;
 
+  const today = todayIso();
   const existing = new Set(
     tx
-      .select({ service: schema.objectServices.service })
+      .select({ service: schema.objectServices.service, endDate: schema.objectServices.endDate })
       .from(schema.objectServices)
       .where(eq(schema.objectServices.objectId, objectId))
       .all()
+      .filter((r) => !opts.ignoreEnded || !isServiceEnded(r, today))
       .map((r) => r.service)
   );
 
@@ -521,4 +584,37 @@ export function upsertServiceRowsFromFlags(
     inserted++;
   }
   return inserted;
+}
+
+/**
+ * I11 (bughunt 2026-11): kończy NIEZAKOŃCZONE okresy podanych usług obiektu — ścieżka
+ * flagowa `PUT /objects {hasX: false}`. Okres zaczęty przed dziś dostaje koniec „wczoraj”
+ * (koniec „dziś” jeszcze się liczy — `isServiceEnded`, więc flaga by nie zgasła), okres
+ * zaczynający się dziś albo później jest usuwany (nie zdążył trwać). NIE woła synca.
+ *
+ * @returns liczba zmienionych wierszy
+ */
+export function endServicePeriods(
+  tx: ObjectServicesTx,
+  objectId: number,
+  services: readonly ObjectServiceKind[],
+  today = todayIso()
+): number {
+  if (services.length === 0) return 0;
+  const yesterday = isoPlusDays(today, -1);
+  const stamp = new Date().toISOString();
+  let changed = 0;
+  for (const r of readObjectServices(tx, objectId)) {
+    if (!services.includes(r.service) || isServiceEnded(r, today)) continue;
+    if (r.startDate >= today) {
+      tx.delete(schema.objectServices).where(eq(schema.objectServices.id, r.id)).run();
+    } else {
+      tx.update(schema.objectServices)
+        .set({ endDate: yesterday, updatedAt: stamp })
+        .where(eq(schema.objectServices.id, r.id))
+        .run();
+    }
+    changed++;
+  }
+  return changed;
 }

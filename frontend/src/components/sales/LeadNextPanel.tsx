@@ -13,7 +13,7 @@
  * brakami (ten sam co przy zmianie etapu), akcja w dolnym pasku karty.
  */
 import { useMemo, useState } from "react";
-import { ArrowRight, Check, ChevronDown, ChevronRight, Lightbulb, ListChecks, Trophy } from "lucide-react";
+import { ArrowRight, Check, ChevronDown, ChevronRight, FilePlus2, Lightbulb, ListChecks, Trophy } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import type { Lead, LeadDetail, LeadStage, ReadinessItem } from "@/lib/api";
@@ -90,8 +90,18 @@ export function LeadNextPanel({
       : null;
   const advanceTo = jump ?? next;
   const advanceLabel = jump ? `„${LEAD_STAGE_META[jump]?.label ?? jump}”` : nextLabel;
+  /*
+   * H8 (bughunt 2026-11): brakuje już tylko oferty — główną akcją jest „Zrób ofertę”,
+   * a nie nieaktywne „Przejdź do „Oferta””. Jedna główna akcja na etap (plan v2).
+   */
+  const onlyOfferMissing =
+    !complete && open.length > 0 && open.every((m) => m.key === "offer" || m.action?.kind === "createOffer");
   const mainAction = editable ? (
-    next === "wygrany" ? (
+    onlyOfferMissing ? (
+      <Button className="h-11 w-full md:h-9 md:w-auto" onClick={() => onAction("createOffer")} data-testid="lead-next-main">
+        <FilePlus2 className="mr-1.5 h-4 w-4" /> Zrób ofertę
+      </Button>
+    ) : next === "wygrany" ? (
       <Button className="h-11 w-full md:h-9 md:w-auto" disabled={!complete} onClick={onWin} data-testid="lead-next-main">
         <Trophy className="mr-1.5 h-4 w-4" /> {lead.kind === "odnowienie" ? "Wygrana — zmień warunki" : "Wygrana — utwórz zlecenie"}
       </Button>
@@ -122,7 +132,8 @@ export function LeadNextPanel({
 
         {complete ? (
           <p className="flex items-center gap-1.5 text-sm text-emerald-700 dark:text-emerald-400" data-testid="lead-next-complete">
-            <Check className="h-4 w-4" /> Komplet do {nextLabel}
+            {/* H10: napis i przycisk mówią o tym samym etapie (skok do `maxStage`). */}
+            <Check className="h-4 w-4" /> Komplet do {advanceLabel}
             {next !== "wygrany" ? " — możesz przejść dalej." : "."}
           </p>
         ) : (
@@ -142,7 +153,7 @@ export function LeadNextPanel({
                 </li>
               ))}
             </ul>
-            {editable && (
+            {editable && !onlyOfferMissing && (
               <Button variant="outline" className="h-11 w-full border-destructive/50" onClick={() => onOpenSheet(next, open)} data-testid="lead-next-fill">
                 Uzupełnij ({open.length})
               </Button>

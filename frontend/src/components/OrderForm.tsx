@@ -22,6 +22,7 @@ import {
   DialogContent,
   DialogHeader,
   DialogTitle,
+  DialogDescription,
   DialogFooter,
 } from "./ui/dialog";
 import {
@@ -564,6 +565,10 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
             </div>
             {order ? `Zlecenie ${order.orderNumber}` : "Nowe zlecenie montażu"}
           </DialogTitle>
+          {/* R9 (ADV3-14): opis dla czytników ekranu — bez niego Radix ostrzega „Missing Description”. */}
+          <DialogDescription className="sr-only">
+            {order ? "Edycja danych zlecenia montażu." : "Formularz nowego zlecenia montażu."}
+          </DialogDescription>
           {order && (
             <div className="flex items-center gap-2 mt-2">
               <Badge

@@ -64,7 +64,7 @@ export function Section({
             aria-expanded={open}
             aria-controls={`${id}-body`}
             onClick={onToggle}
-            className="-mx-1 flex min-w-0 flex-1 items-center justify-between rounded px-1 py-1 text-left hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="-mx-1 flex min-w-0 flex-1 items-center justify-between rounded px-1 py-1 text-left max-md:min-h-[44px] hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             {head}
             {open ? (

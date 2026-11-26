@@ -485,7 +485,9 @@ export function HandlowyLeady() {
       {!editable && <ReadOnlyBanner />}
       <SalesNoticeBar />
 
-      <KpiRow>
+      {/* H19 (bughunt 2026-11): na telefonie kafle w jednym przewijanym w bok pasku —
+          sześć kafli w siatce 2×3 spychało pierwszą kartę lejka ok. 500 px w dół. */}
+      <KpiRow className="max-md:-mx-3 max-md:flex max-md:snap-x max-md:overflow-x-auto max-md:px-3 max-md:pb-1 max-md:[&>*]:w-[44%] max-md:[&>*]:shrink-0 max-md:[&>*]:snap-start">
         <KpiTile
           label="Otwarte szanse"
           value={kpi.open?.count ?? 0}

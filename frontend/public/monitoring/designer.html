@@ -747,6 +747,22 @@ body.ro-mode #side input,body.ro-mode #side select,body.ro-mode #side textarea,b
 body.ro-mode #side input,body.ro-mode #side textarea,body.ro-mode #side .dd-btn,body.ro-mode #side .stepper{opacity:.75}
 body.ro-mode #histList{pointer-events:none}
 body.ro-mode .plan-overlay{pointer-events:none!important}
+.ro-off{opacity:.45;cursor:not-allowed!important}
+.ro-off:hover{background:none!important;color:inherit!important}
+/* bughunt 2026-11-J (ekipa D): stan zapisu, baner sesji, licznik opisu, błędy pól, plan niezapisany */
+.side-status.st-click{cursor:pointer}
+.save-banner{position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:5000;display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;
+  max-width:min(720px,94vw);padding:.5rem .8rem;border:1px solid rgba(248,113,113,.55);border-radius:var(--r-sm);background:rgba(40,12,16,.96);color:#fecaca;font-size:12.5px;box-shadow:var(--sh-2)}
+.save-banner .sb-msg{flex:1 1 260px}
+.save-banner .btn{font-size:12px}
+.info-count{margin-top:.3rem;font-family:var(--font-mono);font-size:10.5px;color:var(--muted);text-align:right}
+.info-count.over{color:#f87171}
+.field-invalid{border-color:#f87171!important;box-shadow:0 0 0 1px rgba(248,113,113,.45)!important}
+.field-err{margin-top:.3rem;font-size:11px;color:#f87171}
+.plan-unsaved{display:flex;align-items:center;gap:.45rem;margin:.1rem 0 .45rem;padding:.3rem .45rem;border:1px dashed rgba(251,191,36,.5);border-radius:var(--r-sm);font-size:11px;color:#fbbf24}
+.plan-unsaved.err{border-color:rgba(248,113,113,.6);color:#fca5a5}
+.plan-unsaved span{flex:1}
+.plan-unsaved .btn{padding:.15rem .45rem;font-size:11px}
 .access-block .modal-card{max-width:440px}
 body.tpl-ro .tpl-ro-note{display:flex;align-items:center;gap:.35rem}
 header h1 .brand-badge{position:relative;display:inline-flex;align-items:center;border-radius:6px;overflow:hidden}
@@ -1347,6 +1363,7 @@ select.dd-native{position:absolute!important;width:1px!important;height:1px!impo
           <div class="card">
             <div class="sec-head">Notatki z wizji</div>
             <textarea id="objInfo" style="min-height:320px;line-height:1.55;border-radius:var(--r-sm)" aria-label="Notatki z wizji lokalnej"></textarea>
+            <div class="info-count" id="objInfoCount" hidden></div>
           </div>
           <pre class="print-only" id="printNotes"></pre>
           <p class="hint">Tekst zapisuje się automatycznie i jest dołączany do eksportu / wydruku.</p>
@@ -1502,8 +1519,11 @@ const COMPANY_NAME = "Alfa Group sp. z o.o.";
    Do czasu odpowiedzi /me przyciski zapisu szablonów są schowane (lepiej pokazać je chwilę później niż dać 403). */
 if (PROJECT_ID) document.body.classList.add('tpl-ro');
 let READONLY=false;   // W6: konto bez prawa zapisu TEGO projektu — podgląd (ustawia init() po odczycie projektu i /me)
-const ME_P = PROJECT_ID ? fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>(d&&d.user)||null).catch(()=>null) : Promise.resolve(null);
-if (PROJECT_ID) ME_P
+let ME_P = Promise.resolve(null);
+/* J7: funkcja (nie stała) — „Spróbuj ponownie” po błędzie wczytania pyta /me jeszcze raz (inaczej zapamiętany błąd sieci = podgląd) */
+function loadMe(){
+  ME_P = fetch('/api/auth/me',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(d=>(d&&d.user)||null).catch(()=>null);
+  ME_P
   .then(u=>{
     AUTHOR_NAME=(u&&u.displayName||'').trim();
     const perms=(u&&u.permissions)||{};
@@ -1511,6 +1531,8 @@ if (PROJECT_ID) ME_P
     document.body.classList.toggle('tpl-ro',!tplEdit);
   })
   .catch(()=>{});
+}
+if (PROJECT_ID) loadMe();
 /* Powrót do aplikacji: `?back=/handlowy/leady/N` (karta szansy). Tylko ścieżka tej samej aplikacji — bez
    schematu i bez „//” (otwarte przekierowanie). Przycisk wstawia blok po definicji ikon (ico()). */
 const BACK_URL=(()=>{const b=new URLSearchParams(location.search).get('back')||'';return /^\/(?![\/\\])[A-Za-z0-9\/_\-?=&.%]*$/.test(b)?b:'';})();
@@ -1682,19 +1704,21 @@ if(BACK_URL){
   a.innerHTML=ico('arrowLeft')+' Szansa';
   a.addEventListener('click',async e=>{
     e.preventDefault();
+    // J1: wyjście dopiero po POTWIERDZONYM zapisie; nieudany → pytanie zamiast cichej utraty
+    let ok=true;
     try{
       if(SERVER&&READY&&!READONLY&&!_printing){   // D5-1: tylko podgląd = żadnego PUT
-        clearTimeout(srvTimer);
-        const body=JSON.stringify(serialize());
-        if(body!==lastSrv){
-          lastSrv=body;
-          await Promise.race([
-            fetch('/api/monitoring/'+PROJECT_ID+'/data',{method:'PUT',headers:{'Content-Type':'application/json'},body}),
-            new Promise(r=>setTimeout(r,3000)),
-          ]);
-        }
+        if(SRV.inflightP)await Promise.race([SRV.inflightP,new Promise(r=>setTimeout(r,3000))]);
+        ok=await Promise.race([srvFlush(true),new Promise(r=>setTimeout(()=>r(false),4000))]);
+        if(ok&&srvKey(serialize())!==lastSrv)ok=false;
+        if(ovUnsaved().length)ok=false;
       }
-    }catch(_){}
+    }catch(_){ ok=false; }
+    if(!ok){
+      const go=await uiConfirm('Ostatnie zmiany nie zostały zapisane'+(SRV.err?' ('+SRV.err.msg+')':'')+'. Jeśli wyjdziesz teraz, zostaną tylko w tej przeglądarce (zaproponuję ich przywrócenie przy następnym otwarciu).',
+        {title:'Niezapisane zmiany',okText:'Wyjdź mimo to',cancelText:'Zostań',danger:true});
+      if(!go)return;
+    }
     location.href=BACK_URL;
   });
   const h1=document.querySelector('header h1');
@@ -1924,11 +1948,11 @@ function uiModal(opts){
   ok.onclick=()=>close(opts.prompt?(input?input.value:''):true);
   actions.appendChild(ok);
   const onKey=e=>{
-   if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); close(opts.cancelValue); }
+   if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); if(!opts.noDismiss)close(opts.cancelValue); }
    else if(e.key==='Enter'){ if(input&&document.activeElement===input){ e.preventDefault(); close(input.value); } else if(document.activeElement!==input){ e.preventDefault(); close(opts.prompt?(input?input.value:''):true); } }
   };
   document.addEventListener('keydown',onKey,true);
-  overlay.addEventListener('mousedown',e=>{ if(e.target===overlay) close(opts.cancelValue); });
+  overlay.addEventListener('mousedown',e=>{ if(e.target===overlay&&!opts.noDismiss) close(opts.cancelValue); });   // noDismiss: wybór obowiązkowy (np. konflikt wersji — Esc nie może znaczyć „nadpisz”)
   overlay.appendChild(card); document.body.appendChild(overlay);
   requestAnimationFrame(()=>{ if(input){input.focus();input.select();} else ok.focus(); });
  });
@@ -3188,6 +3212,47 @@ function ovEffectiveDenom(ov){
   return ov.meta.mppImage*ov.meta.imgW*1000/ov.meta.sheetMM[0];
 }
 const parseOvMeta=s=>{try{const m=typeof s==='string'?JSON.parse(s):s;return sanitizeOvMeta(m);}catch(e){return null;}};   // K4-1: liczby rzutowane
+/* J12 + ADV2-D8 (R8): liczba z pola długości/skali po polsku. Reguła:
+   - spacja (zwykła, twarda, wąska) — TYLKO separator tysięcy w grupach po 3 cyfry: „1 200”, „1 200,5”; „12 5” → błąd;
+   - kropka i przecinek naraz — ostatni z nich to separator dziesiętny, drugi to separator tysięcy i MUSI tworzyć poprawne
+     grupy po 3 cyfry: „1.200,5”, „1,200.5”, „1.200.000,25”; „1,2.5”, „12,5.0”, „1.2.3,5”, „1.2,5.3” → błąd;
+   - kilka takich samych (bez drugiego znaku) — separator tysięcy w grupach po 3: „1.200.000”, „1,234,567”; „1.2.3” → błąd;
+   - jeden przecinek — dziesiętny: „12,5”, „1,234” (= 1,234 — polski zapis);
+   - jedna kropka — dziesiętna („12.5”), ALE „1.200” / „12.500” (kropka + dokładnie 3 cyfry, bez zera na początku) jest
+     niejednoznaczne (1,2 czy 1200?) → błąd z prośbą o zapis bez kropki (parseNumPLErr zwraca wtedy 'ambiguous');
+   - opcjonalne „m” na końcu; minus, wykładnik, cyfry spoza ASCII → błąd. Nigdy cicha „1” z parseFloat("1 200"). */
+function parseNumPLErr(v){
+  const raw=String(v==null?'':v).trim().replace(/\s*m$/i,'');
+  const SP='[\\s\\u00a0\\u202f\\u2009\\u2007]';
+  if(new RegExp('\\d'+SP+'+\\d').test(raw)&&!new RegExp('^\\d{1,3}('+SP+'\\d{3})+([.,]\\d+)?$').test(raw))return {n:NaN,err:'bad'};
+  let t=raw.replace(new RegExp(SP+'+','g'),'');
+  if(!/^\+?[0-9.,]+$/.test(t))return {n:NaN,err:'bad'};
+  t=t.replace(/^\+/,'');
+  const dots=(t.match(/\./g)||[]).length, commas=(t.match(/,/g)||[]).length;
+  if(dots&&commas){
+    const dec=t.lastIndexOf('.')>t.lastIndexOf(',')?'.':',', th=dec==='.'?',':'.';
+    if(!new RegExp('^\\d{1,3}(\\'+th+'\\d{3})+\\'+dec+'\\d+$').test(t))return {n:NaN,err:'bad'};
+    t=t.split(th).join('').replace(dec,'.');
+  }
+  else if(dots>1||commas>1){ const sep=dots>1?'.':','; if(!new RegExp('^\\d{1,3}(\\'+sep+'\\d{3})+$').test(t))return {n:NaN,err:'bad'}; t=t.split(sep).join(''); }
+  else if(dots===1&&/^[1-9]\d{0,2}\.\d{3}$/.test(t))return {n:NaN,err:'ambiguous'};
+  else t=t.replace(',','.');
+  if(!/^(\d+\.?\d*|\.\d+)$/.test(t))return {n:NaN,err:'bad'};
+  return {n:Number(t),err:null};
+}
+function parseNumPL(v){ return parseNumPLErr(v).n; }
+/* komunikat dla pola: niejednoznaczna kropka ma własną podpowiedź, reszta — komunikat pola */
+function numPLMsg(v,dflt){
+  if(parseNumPLErr(v).err!=='ambiguous')return dflt;
+  const t=String(v).trim().replace(/\s*m$/i,''), [a,b]=t.split('.');
+  return '„'+t+'” jest niejednoznaczne — wpisz '+a+b+' (tysiące) albo '+a+','+b.replace(/0+$/,'').replace(/^$/,'0')+' (ułamek)';
+}
+function numFieldErr(input,msg){
+  input.classList.toggle('field-invalid',!!msg); input.setAttribute('aria-invalid',msg?'true':'false');
+  let m=input.nextElementSibling&&input.nextElementSibling.classList.contains('field-err')?input.nextElementSibling:null;
+  if(msg){ if(!m){m=document.createElement('div');m.className='field-err';input.insertAdjacentElement('afterend',m);} m.textContent=msg; input.focus(); input.select&&input.select(); }
+  else if(m)m.remove();
+}
 /* lekki toast (komunikaty nieblokujące — np. wynik kalibracji) */
 let _toastEl=null,_toastTimer=null;
 function showToast(msg,ms){
@@ -3294,7 +3359,11 @@ function applyLock(ov){
   const el=ov.layer&&ov.layer.getElement(); if(!el)return;
   el.classList.toggle('plan-locked',!!ov.locked);
 }
+/* J13: przycisk „martwy” w podglądzie — wyszarzony, bez akcji, z dymkiem (aria-disabled, nie disabled: dymek #uiTip
+   potrzebuje zdarzeń myszy, których wyłączony <button> nie dostaje) */
+function roOff(b,tip){ b.classList.add('ro-off'); b.setAttribute('aria-disabled','true'); b.removeAttribute('title'); b.setAttribute('data-tip',tip); b.onclick=e=>{e.preventDefault();e.stopPropagation();}; }
 function toggleOverlayLock(ov){
+  if(READONLY)return;
   ov.locked=!ov.locked;
   applyLock(ov);
   if(ov.locked&&selectedOverlay===ov)clearPlanHandles();
@@ -3370,12 +3439,13 @@ function positionPlanHandles(ov){
   if(!planHandles){
     const corners=[0,1,2,3].map(()=>mkPlanHandle('p-size','Skaluj — złap róg'));
     corners.forEach(h=>{
+      h.on('dragstart',()=>{const o=selectedOverlay; if(o)planScaleBegin(o);});   // J8
       h.on('drag',e=>{                                   // złapany róg => nowa półprzekątna = jego odległość od środka
         const o=selectedOverlay; if(!o)return;
         const Cpt=map.latLngToContainerPoint(L.latLng(planCenter(o))), hp=map.latLngToContainerPoint(e.target.getLatLng());
         scaleOverlayTo(o,Math.hypot(hp.x-Cpt.x,hp.y-Cpt.y)); positionPlanHandles(o);
       });
-      h.on('dragend',()=>{const o=selectedOverlay; if(!o)return; initBaseSize(o); renderPlans(); persistOverlay(o,{geom:1});});
+      h.on('dragend',()=>{const o=selectedOverlay; if(!o)return; initBaseSize(o); renderPlans(); persistOverlay(o,{geom:1}); planScaleEnd(o);});
     });
     const rot=mkPlanHandle('p-rot','Obróć — złap punkt');
     rot.on('drag',e=>{
@@ -3399,6 +3469,98 @@ function clearPlanHandles(){if(planHandles){planHandles.corners.forEach(h=>map.r
 function selectOverlay(ov){selectedOverlay=ov;positionPlanHandles(ov);renderPlans();activateTab('plans');}
 function deselectOverlay(){if(!selectedOverlay)return;selectedOverlay=null;clearPlanHandles();renderPlans();}
 
+/* ══ J8: zmiana skali planu (kalibracja, suwak „Rozmiar”, uchwyty rogów) przy elementach już rozstawionych na rysunku ══
+   Plan skaluje się jednorodnie wokół środka, więc ten sam wzór p' = c1 + (p − c0)·k trzyma elementy w tych samych
+   miejscach RYSUNKU (także przy obróconym planie). Co leży „na planie” — wg obróconego prostokąta SPRZED zmiany.
+   Niejednoznaczne (kamery mogły być stawiane wg satelity), więc pytamy: przesunąć z planem / zostawić. Zasięgi kamer są
+   w metrach — po przesunięciu liczą się już w nowej skali; długości kabli i pola obszarów są przeliczane. */
+function planElemsInside(ov,sw,ne){
+  const c=[(sw[0]+ne[0])/2,(sw[1]+ne[1])/2];
+  const Cp=map.latLngToContainerPoint(L.latLng(c)), swP=map.latLngToContainerPoint(L.latLng(sw)), neP=map.latLngToContainerPoint(L.latLng(ne));
+  const hx=Math.abs(neP.x-swP.x)/2, hy=Math.abs(neP.y-swP.y)/2, rot=-(ov.rotation||0);
+  const inside=(lat,lng)=>{ const p=map.latLngToContainerPoint(L.latLng(lat,lng)), q=rotPt(p.x,p.y,Cp.x,Cp.y,rot); return Math.abs(q.x-Cp.x)<=hx+0.5&&Math.abs(q.y-Cp.y)<=hy+0.5; };
+  return {c,inside,
+    cams:cameras.filter(x=>inside(x.lat,x.lng)), pts:points.filter(x=>inside(x.lat,x.lng)),
+    cabs:cables.filter(x=>(x.pts||[]).some(q=>inside(q[0],q[1]))), zones:zones.filter(z=>(z.pts||[]).some(q=>inside(q[0],q[1])))};
+}
+/* ADV2-D4 (R8): geometria planu (granice + skala w meta + rozmiar suwaka) — do wspólnego kroku cofania z elementami */
+function ovGeo(ov){ return {sw:ov.sw.slice(),ne:ov.ne.slice(),meta:ov.meta?JSON.parse(JSON.stringify(ov.meta)):null,bhLat:ov.baseHalfLat,bhLng:ov.baseHalfLng,sizePct:ov.sizePct}; }
+const ovGeoSame=(a,b)=>!!a&&!!b&&[0,1].every(i=>Math.abs(a.sw[i]-b.sw[i])<1e-9&&Math.abs(a.ne[i]-b.ne[i])<1e-9);   // granice (meta z API bywa znormalizowana)
+function ovGeoApply(ov,g){
+  ov.sw=g.sw.slice(); ov.ne=g.ne.slice(); ov.meta=g.meta?JSON.parse(JSON.stringify(g.meta)):null;
+  if(g.bhLat!=null){ ov.baseHalfLat=g.bhLat; ov.baseHalfLng=g.bhLng; ov.sizePct=g.sizePct||100; } else initBaseSize(ov);
+  updateOverlayBounds(ov);
+  if(selectedOverlay===ov)positionPlanHandles(ov);
+  persistOverlay(ov,{geom:1});   // SERVER: PUT /overlays; lokalnie: plan i tak jest w stanie (overlaysForState)
+}
+/* plan, którego dotyczy wpis historii: ten sam obiekt, a po przeładowaniu (lokalnie Ctrl+Z odtwarza obiekty) — po dbId albo obrazie */
+function planOpTarget(op){ return overlays.includes(op.ov)?op.ov:overlays.find(o=>op.dbId!=null?o.dbId===op.dbId:o.data===op.data)||null; }
+/* przejście w historii from → to: przy cofaniu przez wpis z planOp plan wraca do `before`, przy ponawianiu — do `after` */
+function histPlanOps(from,to){
+  let n=0;
+  const run=(op,g)=>{ const ov=planOpTarget(op); if(!ov)return; ovGeoApply(ov,g); op.ov=ov; n++; };
+  if(to<from){ for(let j=from;j>to;j--){ const op=histStack[j]&&histStack[j].planOp; if(op)run(op,op.before); } }
+  else{ for(let j=from+1;j<=to;j++){ const op=histStack[j]&&histStack[j].planOp; if(op)run(op,op.after); } }
+  if(n)renderPlans();
+}
+/* ADV2-D11 (R8): po „Wczytaj jego wersję” — plan przeskalowany w tej sesji „z elementami” nie pasuje do wczytanych elementów
+   (te są sprzed przesunięcia, a skala planu poszła osobnym PUT /overlays). Proponujemy cofnięcie skali; decyzja trafia do
+   historii jako jeden krok (Ctrl+Z wraca do mojej wersji razem ze skalą). */
+async function planOpsAfterReload(){
+  if(READONLY)return;
+  const ops=histStack.slice(0,histPos).map(h=>h.planOp).filter(Boolean);
+  const seen=new Set(), todo=[];
+  for(let j=ops.length-1;j>=0;j--){
+    const op=ops[j], ov=planOpTarget(op); if(!ov||seen.has(ov))continue; seen.add(ov);
+    if(ovGeoSame(ovGeo(ov),op.after))todo.push({ov,op});
+  }
+  if(!todo.length)return;
+  const ok=await uiConfirm('W tej sesji plan'+(todo.length>1?'y ':' ')+todo.map(t=>'„'+t.ov.name+'”').join(', ')+' przeskalowano razem z elementami („Przesuń z planem”). '
+    +'Wczytana wersja ma elementy sprzed tego przesunięcia, a skala planu została nowa — kamery mogą nie trafiać w rysunek. Przywrócić skalę planu sprzed przesunięcia?',
+    {title:'Skala planu a wczytana wersja',okText:'Przywróć skalę planu',cancelText:'Zostaw nową skalę'});
+  if(!ok)return;
+  const top=histStack[histPos], canRec=top&&!top.planOp&&todo.length===1;   // wpis historii niesie jedną operację planu
+  todo.forEach(({ov,op})=>{ const cur=ovGeo(ov); ovGeoApply(ov,op.before); if(canRec)top.planOp={ov,dbId:ov.dbId,data:ov.data,before:cur,after:ovGeo(ov)}; });
+  renderPlans();
+  showToast('Przywrócono skalę planu sprzed przesunięcia.',5000);
+}
+function planScaleBegin(ov){ if(!ov._scale0)ov._scale0=ovGeo(ov); clearTimeout(ov._scaleT); }
+function planScaleEnd(ov){
+  clearTimeout(ov._scaleT);
+  ov._scaleT=setTimeout(()=>{ const s0=ov._scale0; ov._scale0=null; if(s0)askMoveWithPlan(ov,s0); },700);   // stepper/kółko = seria zmian → jedno pytanie
+}
+async function askMoveWithPlan(ov,s0){
+  if(READONLY)return;
+  const k=(ov.ne[0]-ov.sw[0])/((s0.ne[0]-s0.sw[0])||1);
+  if(!(k>0)||Math.abs(k-1)<1e-4)return;
+  const sel=planElemsInside(ov,s0.sw,s0.ne);
+  const parts=[[sel.cams.length,'kamer'],[sel.pts.length,'punktów'],[sel.cabs.length,'kabli'],[sel.zones.length,'obszarów']].filter(x=>x[0]).map(x=>x[1]+': '+x[0]);
+  if(!parts.length)return;
+  const ok=await uiConfirm('Skala planu „'+ov.name+'” zmieniła się ×'+k.toLocaleString('pl-PL',{maximumFractionDigits:2})+'. Na planie leżą elementy ('+parts.join(', ')+'). '
+    +'Przesunąć je razem z rysunkiem, żeby zostały w tych samych miejscach budynku? Zasięgi kamer w metrach policzą się w nowej skali.',
+    {title:'Elementy na planie',okText:'Przesuń z planem',cancelText:'Zostaw na miejscu'});
+  if(ok)applyPlanTransform(sel,planCenter(ov),k,ov,s0);
+}
+function applyPlanTransform(sel,c1,k,ov,s0){
+  const c0=sel.c, tf=(lat,lng)=>[c1[0]+(lat-c0[0])*k, c1[1]+(lng-c0[1])*k];
+  sel.cams.forEach(x=>{ [x.lat,x.lng]=tf(x.lat,x.lng); drawCam(x); if(selected===x)positionHandles(x); });
+  sel.pts.forEach(x=>{ [x.lat,x.lng]=tf(x.lat,x.lng); if(x.marker)x.marker.setLatLng([x.lat,x.lng]); });
+  sel.cabs.forEach(x=>{
+    x.pts=x.pts.map(q=>sel.inside(q[0],q[1])?tf(q[0],q[1]):q);   // koniec poza planem (np. słup) zostaje — kabel dalej do niego dochodzi
+    let len=0; for(let i=1;i<x.pts.length;i++)len+=dist(x.pts[i-1],x.pts[i]); x.len=Math.round(len);
+    if(x.line){ x.line.setLatLngs(x.pts); x.line.setTooltipContent(esc(x.label)+' — '+esc(x.len)+' m'); }
+  });
+  sel.zones.forEach(z=>{ z.pts=z.pts.map(q=>sel.inside(q[0],q[1])?tf(q[0],q[1]):q); z.area=polygonArea(z.pts); drawZone(z); if(!catVisible.zones&&z.poly)map.removeLayer(z.poly); });
+  if(selectedZone&&sel.zones.includes(selectedZone))refreshZoneEdit();
+  refreshList(); refreshPoints(); refreshCable(); refreshZones(); restackCameras(); applyLayerToggles();
+  // ADV2-D4 (R8): osobny wpis historii z geometrią planu przed/po — Ctrl+Z cofa skalę i przesunięcie RAZEM (nigdy połowicznie)
+  const prevTop=histStack[histPos];
+  histLastPush=0;
+  save();
+  const top=histStack[histPos];
+  if(ov&&s0&&top&&top!==prevTop)top.planOp={ov,dbId:ov.dbId,data:ov.data,before:s0,after:ovGeo(ov)};
+  showToast('Przesunięto elementy razem z planem (Ctrl+Z cofa przesunięcie razem ze skalą planu).',5000);
+}
 function setOverlayOpacity(ov,o){ov.opacity=o;if(ov.layer)ov.layer.setOpacity(o);}
 function setOverlayRotation(ov,d){ov.rotation=d;applyRot(ov);}
 function setPlanSize(ov,pct){
@@ -3413,13 +3575,21 @@ function toggleOverlayVisible(ov){
   if(!ov.visible&&selectedOverlay===ov)deselectOverlay(); else renderPlans();
   persistOverlay(ov,{visible:1});
 }
-function deleteOverlay(ov){
+async function deleteOverlay(ov){
   if(READONLY)return;   // D5-1: obrona w głąb (przyciski i tak ukryte)
-  if(SERVER&&ov.dbId) fetch('/api/monitoring/overlays/'+ov.dbId,{method:'DELETE'}).then(r=>markStatus(r.ok)).catch(()=>markStatus(false));
+  if(SERVER&&ov.dbId){   // J6: plan znika dopiero, gdy serwer potwierdzi (403 PROJECT_NOT_OWN itp. → komunikat, plan zostaje)
+    let r=null,j={};
+    try{ r=await fetch('/api/monitoring/overlays/'+ov.dbId,{method:'DELETE'}); j=await r.json().catch(()=>({})); }catch(e){}
+    if(!r||!r.ok){
+      if(r&&r.status===401){ SRV.err=SRV.err||{kind:'auth',msg:'sesja wygasła — zaloguj się w nowej karcie'}; showSaveBanner('auth'); refreshSaveStatus(); }
+      uiAlert('Nie udało się usunąć planu „'+ov.name+'”: '+ovErrMsg(r,j)+'. Plan zostaje w projekcie.',{title:'Plan nie został usunięty'});
+      return;
+    }
+  }
   if(ov.layer)map.removeLayer(ov.layer);
   overlays=overlays.filter(x=>x!==ov);
   if(selectedOverlay===ov){selectedOverlay=null;clearPlanHandles();}
-  renderPlans(); if(!SERVER)save();
+  renderPlans(); if(!SERVER)save(); else refreshSaveStatus();
 }
 
 /* pole z suwakiem w stylu panelu bocznego (label + .val + .slider) */
@@ -3455,8 +3625,14 @@ function renderPlans(){
     const del=document.createElement('button'); del.className='icon-btn del-x'; del.innerHTML=ICON.close; del.title='Usuń plan';
     del.onclick=()=>{uiConfirm('Usunąć plan: '+ov.name+'?',{danger:true}).then(ok=>{if(ok)deleteOverlay(ov);});};
     head.appendChild(nm); head.appendChild(lck); head.appendChild(vis); head.appendChild(del); row.appendChild(head);
+    if(SERVER&&(ov._saveErr||ov._creating||!ov.dbId)){   // J6: plan bez potwierdzenia serwera — widać to i da się ponowić
+      const st=document.createElement('div'); st.className='plan-unsaved'+(ov._saveErr?' err':'');
+      const tx=document.createElement('span'); tx.textContent=ov._saveErr?'Niezapisany: '+ov._saveErr:'Zapisywanie planu…'; st.appendChild(tx);
+      if(ov._saveErr&&!READONLY){ const rb=document.createElement('button'); rb.className='btn'; rb.innerHTML=ico('save')+' Ponów'; rb.title='Wyślij plan na serwer jeszcze raz'; rb.onclick=()=>retryOverlay(ov); st.appendChild(rb); }
+      row.appendChild(st);
+    }
     row.appendChild(planSliderField('Przezroczystość',Math.round(ov.opacity*100),0,100,' %',v=>setOverlayOpacity(ov,v/100),()=>persistOverlay(ov,{opacity:1}),true));
-    const fSize=planSliderField('Rozmiar',Math.round(ov.sizePct||100),20,400,' %',v=>setPlanSize(ov,v),()=>persistOverlay(ov,{geom:1}),true);
+    const fSize=planSliderField('Rozmiar',Math.round(ov.sizePct||100),20,400,' %',v=>{planScaleBegin(ov);setPlanSize(ov,v);},()=>{persistOverlay(ov,{geom:1});planScaleEnd(ov);},true);
     const fRot=planSliderField('Obrót',Math.round(ov.rotation||0),0,359,'°',v=>setOverlayRotation(ov,v),()=>persistOverlay(ov,{rotation:1}),true);
     if(ov.locked){[fSize,fRot].forEach(f=>{f.querySelectorAll('input,button').forEach(i=>i.disabled=true);f.style.opacity='.55';f.title='Plan zablokowany — odblokuj kłódką, aby zmieniać';});}
     row.appendChild(fSize); row.appendChild(fRot);
@@ -3473,6 +3649,12 @@ function renderPlans(){
     kbtn.title=ov.locked?'Odblokuj plan, aby kalibrować':'Kliknij 2 punkty na planie (np. końce koty wymiarowej) i podaj rzeczywistą odległość w metrach';
     kbtn.disabled=!!ov.locked;
     kbtn.onclick=()=>startCalibration(ov);
+    if(READONLY){   // J13: podgląd — narzędzia zmieniające plan wyłączone (oko zostaje: to tylko widok w tej karcie)
+      roOff(lck,'Tylko podgląd — blokady planu zmienia osoba z prawem edycji projektu');
+      roOff(kbtn,'Tylko podgląd — kalibracja zmienia projekt, a ten jest otwarty tylko do odczytu');
+      nm.disabled=true;
+      row.querySelectorAll('.field input,.field button').forEach(i=>i.disabled=true);
+    }
     const cbtn=document.createElement('button'); cbtn.className='btn'; cbtn.style.flex='1'; cbtn.innerHTML=ico('target')+' Wyśrodkuj';
     cbtn.title='Wyśrodkuj plan na mapie';
     cbtn.onclick=()=>map.fitBounds(L.latLngBounds(ov.sw,ov.ne).pad(.1));
@@ -3702,8 +3884,8 @@ function uiImagePlanDialog(info){
     const actions=card.querySelector('.modal-actions');
     let done=false;
     const close=v=>{if(done)return;done=true;document.removeEventListener('keydown',onKey,true);overlay.remove();resolve(v);};
-    const readW=()=>{const t=String(input.value||'').trim().replace(',','.'); if(!t)return {w:null}; const w=parseFloat(t);
-      if(!(w>0&&w<100000)){input.focus();input.select();return null;} return {w};};
+    const readW=()=>{const t=String(input.value||'').trim(); if(!t)return {w:null}; const w=parseNumPL(t);   // J12
+      if(!(w>0&&w<100000)){numFieldErr(input,numPLMsg(t,'Nieprawidłowa szerokość — podaj metry, np. 120, 85,5 albo 1 200'));return null;} numFieldErr(input,null); return {w};};
     const asMap=document.createElement('button'); asMap.className='btn primary'; asMap.style.cssText='width:100%;margin-top:.6rem';
     asMap.innerHTML=ico('map')+' Użyj jako mapy (tryb samodzielny)';
     asMap.title='Wyłącz podkład satelitarny — pracujesz na samym planie';
@@ -3827,14 +4009,15 @@ function uiPdfScaleDialog(detected,sheetMM){
       +'<div class="modal-msg">'+(detected?'Wykryto skalę <b>1:'+esc(detected)+'</b>':'Nie wykryto skali w treści PDF')
       +' (arkusz ~'+mm+'). Umieścić plan na mapie w skali rzeczywistej?</div></div></div>'
       +'<label style="display:block;margin-top:.7rem;font-size:11px;color:var(--muted)">Mianownik skali (1 : …)</label>'
-      +'<input class="modal-input" type="number" min="1" max="20000" step="1" style="margin-top:.25rem">'
+      +'<input class="modal-input" type="text" inputmode="numeric" style="margin-top:.25rem">'
       +'<div style="margin-top:.55rem;font-size:11px;color:var(--muted);line-height:1.45">Uwaga: wydruki „dopasuj do strony” potrafią przekłamać skalę arkusza — po umieszczeniu możesz ją doprecyzować przyciskiem „Kalibruj skalę” (2 punkty + rzeczywista odległość).</div>'
       +'<div class="modal-actions" style="flex-wrap:wrap"></div>';
     const input=card.querySelector('.modal-input'); input.value=detected||500;
     const actions=card.querySelector('.modal-actions');
     let done=false;
     const close=v=>{if(done)return;done=true;document.removeEventListener('keydown',onKey,true);overlay.remove();resolve(v);};
-    const readDenom=()=>{const d=parseInt(input.value,10); if(!(d>0)){input.focus();return null;} return d;};
+    const readDenom=()=>{const d=parseNumPL(input.value);   // J12: „1 000” = 1000; „1,5” / śmieci → błąd pola, nie cicha liczba
+      if(!(d>=1&&d<=20000&&Number.isInteger(d))){numFieldErr(input,numPLMsg(input.value,'Podaj mianownik skali jako liczbę całkowitą 1–20 000, np. 500 albo 1 000'));return null;} numFieldErr(input,null); return d;};
     // „Użyj jako mapy”: umieszczenie w skali + przełączenie na tryb samodzielny (plan JEST mapą, bez kafelków)
     const asMap=document.createElement('button'); asMap.className='btn'; asMap.style.cssText='width:100%;margin-top:.6rem';
     asMap.innerHTML=ico('map')+' Użyj jako mapy (tryb samodzielny)';
@@ -3984,7 +4167,7 @@ function uiDwgScaleDialog(m){
       +'<div class="modal-htext"><h4>Wymiary planu (DWG)</h4>'
       +'<div class="modal-msg">'+desc+'</div></div></div>'
       +'<label style="display:block;margin-top:.7rem;font-size:11px;color:var(--muted)">Szerokość obrazu planu [m]</label>'
-      +'<input class="modal-input" type="number" min="1" max="100000" step="0.1" style="margin-top:.25rem">'
+      +'<input class="modal-input" type="text" inputmode="decimal" style="margin-top:.25rem">'
       +'<div style="margin-top:.55rem;font-size:11px;color:var(--muted);line-height:1.45">'
       +(m.confidence==='low'
         ?'<b style="color:#f59e0b">Pewność wykrycia jest niska</b> — zweryfikuj szerokość albo po umieszczeniu doprecyzuj przyciskiem „Kalibruj skalę” (2 punkty + rzeczywista odległość).'
@@ -3994,7 +4177,7 @@ function uiDwgScaleDialog(m){
     const actions=card.querySelector('.modal-actions');
     let done=false;
     const close=v=>{if(done)return;done=true;document.removeEventListener('keydown',onKey,true);overlay.remove();resolve(v);};
-    const readW=()=>{const w=parseFloat(String(input.value).replace(',','.')); if(!(w>0)){input.focus();return null;} return w;};
+    const readW=()=>{const w=parseNumPL(input.value); if(!(w>0&&w<100000)){numFieldErr(input,numPLMsg(input.value,'Nieprawidłowa szerokość — podaj metry, np. 120, 85,5 albo 1 200'));return null;} numFieldErr(input,null); return w;};   // J12
     const asMap=document.createElement('button'); asMap.className='btn'; asMap.style.cssText='width:100%;margin-top:.6rem';
     asMap.innerHTML=ico('map')+' Użyj jako mapy (tryb samodzielny)';
     asMap.title='Umieść plan w skali rzeczywistej i wyłącz podkład satelitarny — pracujesz na samym planie';
@@ -4097,6 +4280,7 @@ function loadPlanFile(f,atLL){
 /* ====== KALIBRACJA DWUPUNKTOWA skali planu: 2 kliknięcia na podkładzie + rzeczywista odległość [m] ====== */
 let calib=null;   // {ov, pts:[latlng], line} — aktywna kalibracja (mode==='calib')
 function startCalibration(ov){
+  if(READONLY)return;   // J13
   if(ov.locked){showToast('Plan jest zablokowany — odblokuj go kłódką, aby kalibrować skalę.');return;}
   selectOverlay(ov);
   if(!ov.visible){uiAlert('Plan jest ukryty — włącz jego widoczność przed kalibracją.');return;}
@@ -4117,10 +4301,11 @@ function calibClick(latlng){
   const ov=calib.ov, mapM=map.distance(calib.pts[0],calib.pts[1]);
   endCalib(); setMode(null);
   if(!(mapM>0.01)){uiAlert('Punkty kalibracji są zbyt blisko siebie — spróbuj ponownie.');return;}
-  uiPrompt('Rzeczywista odległość między punktami [m]:','',{title:'Kalibracja skali',okText:'Przelicz',placeholder:'np. 25'}).then(v=>{
+  uiPrompt('Rzeczywista odległość między punktami [m]:','',{title:'Kalibracja skali',okText:'Przelicz',placeholder:'np. 25 albo 1 250,5'}).then(v=>{
     if(v==null)return;
-    const realM=parseFloat(String(v).replace(',','.'));
-    if(!(realM>0)){uiAlert('Podaj dodatnią odległość w metrach.');return;}
+    const realM=parseNumPL(v);   // J12: „1 250” = 1250 m, nie 1 m; śmieci → komunikat zamiast cichej liczby
+    if(!(realM>0)){uiAlert(numPLMsg(v,'Nie rozumiem odległości „'+String(v).trim()+'” — podaj liczbę metrów, np. 25, 12,5 albo 1 250')+'.');return;}
+    const s0=ovGeo(ov);   // J8; ADV2-D4: pełna geometria (z meta) do wspólnego cofania
     const f=realM/mapM, c=planCenter(ov);
     const hLat=(ov.ne[0]-c[0])*f, hLng=(ov.ne[1]-c[1])*f;     // skalowanie bounds wokół środka (jak scaleOverlayTo)
     ov.sw=[c[0]-hLat,c[1]-hLng]; ov.ne=[c[0]+hLat,c[1]+hLng];
@@ -4129,6 +4314,7 @@ function calibClick(latlng){
     if(ov.meta)ov.meta.calibrated=true;
     if(selectedOverlay===ov)positionPlanHandles(ov);
     renderPlans(); persistOverlay(ov,{geom:1});
+    askMoveWithPlan(ov,s0);
     const den=ovEffectiveDenom(ov);
     showToast('Skala skalibrowana'+(den?' — efektywnie ≈1:'+Math.round(den):'')
       +(ov.meta&&ov.meta.mppImage?' ('+ov.meta.mppImage.toFixed(3)+' m/px obrazu)':''),6000);
@@ -4158,14 +4344,33 @@ el('planInput').onchange=e=>{const f=e.target.files[0]; e.target.value=''; loadP
 })();
 
 /* ====== PERSYSTENCJA planów: SERWER (REST) vs LOKALNIE (save) ====== */
-function debouncePut(ov,body){
+/* J6: czytelny powód błędu zapisu planu (komunikat serwera, 413, brak sieci) */
+function ovErrMsg(r,j){
+  if(!r)return 'brak połączenia z serwerem';
+  if(r.status===413)return 'plik planu jest za duży (limit 30 MB na żądanie, obraz po kompresji maks. 8 MB) — zmniejsz rozdzielczość';
+  if(r.status===401)return 'sesja wygasła — zaloguj się w nowej karcie';
+  return (j&&j.error)?String(j.error):'błąd serwera (HTTP '+r.status+')';
+}
+function ovFail(ov,r,j,what){
+  ov._saveErr=ovErrMsg(r,j);
+  if(r&&r.status===401){ showSaveBanner('auth'); }
+  renderPlans(); refreshSaveStatus();
+  const msg='Nie udało się '+what+' planu „'+ov.name+'”: '+ov._saveErr+'.';
+  if(ov._lastAlert!==msg){ ov._lastAlert=msg; uiAlert(msg+' Plan jest oznaczony jako niezapisany — ponów w zakładce Plany.',{title:'Plan nie jest zapisany'}); }
+}
+function debouncePut(ov,body,now){
   ov._pending=Object.assign(ov._pending||{},body);
   clearTimeout(ov._putTimer);
   ov._putTimer=setTimeout(()=>{
-    const b=ov._pending; ov._pending=null;
+    const b=ov._pending; ov._pending=null; if(!b||!ov.dbId)return;
     fetch('/api/monitoring/overlays/'+ov.dbId,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)})
-      .then(r=>markStatus(r.ok)).catch(()=>markStatus(false));
-  },400);
+      .then(r=>r.json().catch(()=>({})).then(j=>({r,j})),()=>({r:null,j:{}}))
+      .then(({r,j})=>{
+        if(r&&r.ok){ ov._saveErr=null; ov._lastAlert=''; renderPlans(); refreshSaveStatus(); return; }
+        ov._pending=Object.assign(b,ov._pending||{});   // niewysłane pola wracają do kolejki (ponowienie wyśle je razem z nowymi)
+        ovFail(ov,r,j,'zapisać zmian');
+      });
+  },now?0:400);
 }
 function persistOverlay(ov,fields){
   if(READONLY)return;   // W6: podgląd niczego nie zapisuje
@@ -4185,24 +4390,43 @@ function persistOverlay(ov,fields){
 function createOverlayRecord(ov){
   if(READONLY)return;
   if(!SERVER){save();return;}
+  if(ov._creating)return;
+  ov._creating=true; ov._saveErr=null; renderPlans(); refreshSaveStatus();
   fetch('/api/monitoring/'+PROJECT_ID+'/overlays',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({name:ov.name,data:ov.data,swLat:ov.sw[0],swLng:ov.sw[1],neLat:ov.ne[0],neLng:ov.ne[1],rotation:ov.rotation,opacity:ov.opacity,meta:ov.meta?JSON.stringify(ov.meta):null})})
-    .then(r=>r.ok?r.json():Promise.reject()).then(j=>{
-      ov.dbId=j.data.id; markStatus(true);
+    .then(r=>r.json().catch(()=>({})).then(j=>({r,j})),()=>({r:null,j:{}}))
+    .then(({r,j})=>{
+      ov._creating=false;
+      if(!(r&&r.ok&&j&&j.data&&j.data.id!=null)){ ovFail(ov,r,j,'zapisać'); return; }   // J6: plan zostaje „niezapisany” z „Ponów”
+      ov.dbId=j.data.id; ov._saveErr=null; ov._lastAlert='';
+      renderPlans(); refreshSaveStatus();
       // dosynchronizuj ewentualne zmiany sprzed powrotu POST
       persistOverlay(ov,{name:1,opacity:1,rotation:1,visible:1,locked:1,geom:1});
-    }).catch(()=>markStatus(false));
+    });
 }
-function loadOverlays(){
+/* ADV2-D5 (R8): „Wczytaj jego wersję” — plany potwierdzone przez serwer odświeżamy z API (mogły się zmienić u drugiej osoby),
+   a niepotwierdzone (bez dbId, z błędem zapisu, POST/PUT w locie) zostają w karcie z „Ponów” i czerwoną ikoną. */
+function reloadServerOverlays(){
   if(!SERVER)return;
-  fetch('/api/monitoring/'+PROJECT_ID+'/overlays',{cache:'no-store'}).then(r=>r.ok?r.json():Promise.reject())
+  const keep=o=>!o.dbId||o._saveErr||o._creating||o._pending;
+  overlays.filter(o=>!keep(o)).forEach(o=>{ if(o.layer)map.removeLayer(o.layer); });
+  overlays=overlays.filter(keep);
+  if(selectedOverlay&&!overlays.includes(selectedOverlay)){ selectedOverlay=null; clearPlanHandles(); }
+  renderPlans(); return loadOverlays();
+}
+/* „Ponów” przy niezapisanym planie: brak rekordu → POST, rekord jest → dosłanie zaległych pól */
+function retryOverlay(ov){ if(!ov.dbId)createOverlayRecord(ov); else debouncePut(ov,{},true); }
+function loadOverlays(){
+  if(!SERVER)return Promise.resolve();
+  return fetch('/api/monitoring/'+PROJECT_ID+'/overlays',{cache:'no-store'}).then(r=>r.ok?r.json():Promise.reject())
     .then(j=>{(j.data||[]).forEach(o=>{
+      if(overlays.some(x=>x.dbId!=null&&x.dbId===o.id))return;   // ADV2-D5: plan już jest (np. z niewysłanymi zmianami) — nie dubluj
       const sw=safeLatLng([o.swLat,o.swLng]), ne=safeLatLng([o.neLat,o.neLng]);
       if(!sw||!ne||typeof o.data!=='string'||!/^data:image\//i.test(o.data))return;   // K4-1: tylko obraz data: i liczby
       const ov={dbId:o.id,name:strOr(o.name,'Plan',300),data:o.data,sw,ne,
         rotation:numOr(o.rotation,0,-360,360),opacity:numOr(o.opacity,0.7,0,1),visible:o.visible!==false,locked:o.locked===true,layer:null,meta:parseOvMeta(o.meta)};
       initBaseSize(ov); overlays.push(ov); drawOverlay(ov);
-    }); renderPlans();}).catch(()=>{});
+    }); renderPlans();}).catch(()=>{ MISC_ERR='Nie udało się wczytać planów projektu — odśwież stronę'; refreshSaveStatus(); showToast('Nie udało się wczytać planów projektu — odśwież stronę, zanim zaczniesz je zmieniać.',8000); });
 }
 
 /* ============ TRYBY ============ */
@@ -4408,7 +4632,16 @@ document.querySelectorAll('.zsub').forEach(b=>{
   b.ondragleave=()=>b.classList.remove('drop-into');
   b.ondrop=e=>{e.preventDefault();b.classList.remove('drop-into');if(draggedZone)changeZoneKind(draggedZone,b.dataset.kind);};
 });
-el('objInfo').addEventListener('input',save);
+el('objInfo').addEventListener('input',()=>{updateInfoCount();save();});
+/* J14: licznik znaków opisu — widoczny od 90% limitu; ponad limit pole czerwone, a zapis na serwer wstrzymany z komunikatem (bez cichego cięcia) */
+function updateInfoCount(){
+  const n=el('objInfo').value.length, c=el('objInfoCount'); if(!c)return;
+  const over=n>INFO_MAX;
+  c.hidden=n<INFO_MAX*0.9;
+  c.classList.toggle('over',over);
+  el('objInfo').classList.toggle('field-invalid',over);
+  c.textContent=n.toLocaleString('pl-PL')+' / '+INFO_MAX.toLocaleString('pl-PL')+' znaków'+(over?' — za długi opis: skróć o '+(n-INFO_MAX).toLocaleString('pl-PL')+(SERVER?', inaczej projekt się nie zapisze':'')+'.':'');
+}
 
 /* ============ ZAPIS / ODCZYT ============ */
 function serialize(){
@@ -4430,47 +4663,385 @@ function serialize(){
     perim:{...(savedPerim?{tpl:'',zone:'',overlap:'0',mode:'overlap',...savedPerim}:perimSel)}
   };
   // W trybie SERVER plany trzyma osobna tabela (REST) — nie pakujemy obrazów do auto-zapisu stanu.
-  if(!SERVER) o.overlays=overlays.map(v=>({name:v.name,data:v.data,sw:v.sw,ne:v.ne,rotation:v.rotation,opacity:v.opacity,visible:v.visible,locked:!!v.locked,meta:v.meta||null}));
+  if(!SERVER) o.overlays=overlaysForState();
   return o;
+}
+/* J9: plany w kształcie stanu — także dla Ctrl+Z i przywracania wersji (wcześniej bez locked/meta → plan tracił skalę i kłódkę) */
+function overlaysForState(){ return overlays.map(v=>({name:v.name,data:v.data,sw:v.sw,ne:v.ne,rotation:v.rotation,opacity:v.opacity,visible:v.visible,locked:!!v.locked,meta:v.meta||null})); }
+/* J10: tryb lokalny — obrazy planów w IndexedDB (setki MB), w localStorage tylko odnośnik „idb:<klucz>”.
+   localStorage ma ~5 MB na całą domenę; jeden plan z obrazu to do ~4 M znaków, drugi przepełniał zapis i dalsza praca
+   przepadała po cichu. Bez IndexedDB (np. tryb prywatny starszych przeglądarek) — obrazy inline jak dawniej + ostrzeżenie. */
+const PLAN_IDB=(()=>{
+  let dbp=null;
+  const open=()=>dbp||(dbp=new Promise((res,rej)=>{
+    try{ const rq=indexedDB.open('monitoring_designer_plans',1);
+      rq.onupgradeneeded=()=>rq.result.createObjectStore('plans');
+      rq.onsuccess=()=>res(rq.result); rq.onerror=()=>rej(rq.error); }
+    catch(e){ rej(e); }
+  }));
+  const tx=(mode,fn)=>open().then(db=>new Promise((res,rej)=>{
+    const t=db.transaction('plans',mode), rq=fn(t.objectStore('plans'));
+    t.oncomplete=()=>res(rq&&rq.result); t.onerror=()=>rej(t.error); t.onabort=()=>rej(t.error||new Error('abort'));
+  }));
+  return {put:(k,v)=>tx('readwrite',st=>st.put(v,k)), get:k=>tx('readonly',st=>st.get(k)), keys:()=>tx('readonly',st=>st.getAllKeys()), del:k=>tx('readwrite',st=>st.delete(k))};
+})();
+let planIdbOk=false;   // ADV2-D9 (R8): getter window.indexedDB potrafi RZUCIĆ (Firefox z zablokowanymi danymi witryny) — wtedy tryb bez IndexedDB, nie martwy designer
+try{ planIdbOk=typeof window.indexedDB!=='undefined'&&!!window.indexedDB; }catch(e){ planIdbOk=false; }
+const planPkByData=new Map();          // data-URL → klucz w IndexedDB (ten sam obraz po Ctrl+Z / przywróceniu wersji nie zapisuje się drugi raz)
+const planIdbState=new Map();          // klucz → 'pending' | 'saved'
+let planIdbGcKey='';
+function planIdbEnsure(ov){
+  let pk=planPkByData.get(ov.data);
+  if(!pk){ pk=STORAGE_KEY+':plan:'+Date.now().toString(36)+Math.random().toString(36).slice(2,8); planPkByData.set(ov.data,pk); }
+  if(!planIdbState.has(pk)){
+    planIdbState.set(pk,'pending');
+    PLAN_IDB.put(pk,ov.data).then(()=>{ planIdbState.set(pk,'saved'); save(); })
+      .catch(()=>{ planIdbState.delete(pk); planPkByData.delete(ov.data); planIdbOk=false; save(); });
+  }
+  return planIdbState.get(pk)==='saved'?pk:null;
+}
+function localQuotaWarn(e){
+  const quota=e&&(e.name==='QuotaExceededError'||e.code===22||e.code===1014);
+  const msg=quota?'Brak miejsca w pamięci przeglądarki — zmiany NIE są zapisywane':'Zapis w przeglądarce nie działa — zmiany NIE są zapisywane';
+  const first=!LOCAL_ERR; LOCAL_ERR=msg; refreshSaveStatus();
+  if(first)uiAlert(msg+'. Żeby nie stracić pracy: pobierz projekt jako plik (Plik → „Zapisz projekt (JSON)”) albo usuń duże plany. '
+    +'Projekt założony w alfa-app (Projekty → nowy projekt) zapisuje się na serwerze bez tego limitu.',{title:'Projekt lokalny się nie zapisuje'});
+}
+function localSave(){
+  const o=serialize();
+  if(!SERVER&&o.overlays&&o.overlays.length&&planIdbOk){
+    const keep=[];
+    o.overlays=o.overlays.map((v,i)=>{
+      const pk=planIdbEnsure(overlays[i]);
+      if(pk){ keep.push(pk); return {...v,data:'idb:'+pk}; }
+      return null;                     // obraz jeszcze się zapisuje — w localStorage zostanie po zakończeniu (save() z then)
+    }).filter(Boolean);
+    planIdbGc(keep);
+  }
+  try{ localStorage.setItem(STORAGE_KEY,JSON.stringify(o)); if(LOCAL_ERR){LOCAL_ERR=null;refreshSaveStatus();} }
+  catch(e){ if(!SERVER)localQuotaWarn(e); }   // tryb serwerowy: localStorage to tylko kopia pomocnicza
+}
+/* sprzątanie obrazów usuniętych planów (tylko klucze tego projektu lokalnego) */
+function planIdbGc(keep){
+  const key=keep.slice().sort().join('|'); if(key===planIdbGcKey)return; planIdbGcKey=key;
+  const live=new Set(keep);
+  PLAN_IDB.keys().then(ks=>ks.forEach(k=>{ if(typeof k==='string'&&k.startsWith(STORAGE_KEY+':plan:')&&!live.has(k)&&planIdbState.get(k)!=='pending'){ planIdbState.delete(k); PLAN_IDB.del(k).catch(()=>{}); } })).catch(()=>{});
+}
+/* odczyt projektu lokalnego: odnośniki „idb:” → obrazy (przed loadState — sanitizeState przepuszcza tylko data:image) */
+async function localResolvePlans(d){
+  if(!d||!Array.isArray(d.overlays))return {d,missing:0};
+  let missing=0;
+  const out=[];
+  for(const v of d.overlays){
+    if(v&&typeof v.data==='string'&&v.data.startsWith('idb:')){
+      const pk=v.data.slice(4);
+      let data=null; try{ data=await PLAN_IDB.get(pk); }catch(e){}
+      if(typeof data==='string'){ planPkByData.set(data,pk); planIdbState.set(pk,'saved'); out.push({...v,data}); } else missing++;
+    }else out.push(v);
+  }
+  return {d:{...d,overlays:out},missing};
 }
 /* tryb aplikacji: otwarty z alfa-app (?id=N) => auto-zapis do bazy przez API */
 const SERVER = !!PROJECT_ID;
-let srvTimer=null, lastSrv='';
-function markStatus(ok){
+let srvTimer=null, lastSrv='';   // lastSrv = KLUCZ TREŚCI (srvKey) ostatniego stanu POTWIERDZONEGO przez serwer (J1: ustawiany dopiero po 2xx)
+/* ADV2-D1/D7 (R8): pola czysto WIDOKOWE — kadr mapy, podkład, zwinięcia listy kamer. Nie są zmianą projektu: nie wyzwalają
+   autozapisu ani konfliktu i nie wchodzą do znacznika wersji. LUSTRO `VIEW_KEYS`/`projectContent` w src/lib/monitoring-state.ts
+   (serwer liczy dataVersion z tej samej treści). Widok idzie na serwer przy okazji prawdziwej zmiany, a lokalnie jest
+   pamiętany per projekt (VIEW_KEY) — powrót do projektu otwiera ten sam kadr. */
+const VIEW_KEYS=['center','zoom','base','camNoneCollapsed'];
+function srvKey(o){
+  const c={...o}; VIEW_KEYS.forEach(k=>delete c[k]);
+  if(Array.isArray(c.camGroups))c.camGroups=c.camGroups.map(g=>{ if(!g||typeof g!=='object')return g; const {collapsed,...r}=g; return r; });
+  return JSON.stringify(c);
+}
+const srvKeyOfBody=body=>{ try{ return srvKey(JSON.parse(body)); }catch(e){ return null; } };
+const VIEW_KEY=STORAGE_KEY+':view';
+let viewReady=false, viewLast='';
+function viewSnapshot(){
+  return {center:[map.getCenter().lat,map.getCenter().lng],zoom:map.getZoom(),base:baseSel.value,camNoneCollapsed:!!camNoneCollapsed,
+    collapsed:camGroups.filter(g=>g.collapsed).map(g=>String(g.id)).slice(0,500)};
+}
+function viewSave(){
+  if(!SERVER||!viewReady||_printing)return;   // wydruk przestawia mapę na dziesiątki sekund — taki kadr nie jest „widokiem użytkownika”
+  try{ const v=JSON.stringify(viewSnapshot()); if(v!==viewLast){ localStorage.setItem(VIEW_KEY,v); viewLast=v; } }catch(e){}
+}
+/* odtworzenie zapamiętanego lokalnie widoku po wczytaniu projektu z serwera (bez animacji — ADV2-D7) */
+function viewRestore(){
+  let v=null; try{ v=JSON.parse(localStorage.getItem(VIEW_KEY)||'null'); }catch(e){}
+  if(!v||typeof v!=='object')return;
+  const c=safeLatLng(v.center);
+  if(c)map.setView(c,numOr(v.zoom,map.getZoom(),1,22),{animate:false});
+  if(typeof v.base==='string')setBase(v.base);   // setBase sam odrzuca nieznane klucze (D5-2)
+  if(typeof v.camNoneCollapsed==='boolean')camNoneCollapsed=v.camNoneCollapsed;
+  if(Array.isArray(v.collapsed)){ const set=new Set(v.collapsed.map(String)); camGroups.forEach(g=>{g.collapsed=set.has(String(g.id));}); }
+  refreshList();
+}
+map.on('moveend',()=>viewSave());   // kadr pamiętany lokalnie od razu, bez PUT (ADV2-D1)
+/* J1/J2/J6 (bughunt 2026-11-J): stan autozapisu.
+   ver      — znacznik wersji stanu z serwera (dataVersion z GET/PUT), wysyłany jako ?base= → 409 przy rozjeździe;
+   inflight — body właśnie wysyłanego PUT (jeden naraz), again — w trakcie przyszła nowa zmiana;
+   err      — {kind:'retry'|'auth'|'perm', msg}; retryN/retryAt — narastający odstęp ponowień;
+   failedBody — stan odrzucony trwale (400/403/413) — nie ponawiamy go w kółko, dopiero po zmianie albo kliknięciu. */
+const SRV={ver:null,inflight:null,inflightP:null,again:false,dirty:false,err:null,retryN:0,retryAt:0,retryTimer:null,failedBody:null,conflict:false,lastAlert:'',unloadSent:null};
+const INFO_MAX=50000;            // J14: = TEXT_LIMITS.info na serwerze (src/lib/monitoring-state.ts)
+const KEEPALIVE_MAX=60000;       // J1: fetch keepalive ma limit 64 KiB na wszystkie żądania w locie — w BAJTACH (ADV2-D3), z zapasem na nagłówki
+const utf8Len=s=>{ try{ return new TextEncoder().encode(s).length; }catch(e){ return s.length*3; } };   // ADV2-D3 (R8): „ą” = 2 B, emoji = 4 B
+/* J1: niepotwierdzony stan — do odzyskania po zamknięciu karty/odświeżeniu.
+   ADV2-D10 (R8): klucz z id KONTA (z /me) i termin ważności — cudza albo starsza niż PENDING_TTL kopia nie jest proponowana i jest usuwana. */
+const PENDING_PREFIX=STORAGE_KEY+':unsaved', PENDING_TTL=14*24*3600*1000;
+let ME_ID=null;
+const pendKey=()=>ME_ID!=null?PENDING_PREFIX+':u'+ME_ID:null;
+let MISC_ERR=null, LOCAL_ERR=null;
+const ST_ICO={
+  ok:'<span class="ico" style="color:#4ade80"><svg viewBox="0 0 24 24"><path d="M21.801 10A10 10 0 1 1 17 3.335"/><path d="m9 11 3 3L22 4"/></svg></span>',
+  err:'<span class="ico" style="color:#f87171"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg></span>',
+  dirty:'<span class="ico" style="color:#fbbf24"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg></span>',
+  local:'<span class="ico" style="color:#22d3ee"><svg viewBox="0 0 24 24"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></svg></span>'
+};
+const ovUnsaved=()=>SERVER?overlays.filter(o=>!o.dbId||o._saveErr):[];
+/* jedno miejsce, które decyduje o ikonie zapisu — zielona TYLKO, gdy stan i plany są potwierdzone przez serwer */
+function refreshSaveStatus(){
   const s=document.getElementById('saveStatus'); if(!s)return;
-  const ICO_OK='<span class="ico" style="color:#4ade80"><svg viewBox="0 0 24 24"><path d="M21.801 10A10 10 0 1 1 17 3.335"/><path d="m9 11 3 3L22 4"/></svg></span>';
-  const ICO_ERR='<span class="ico" style="color:#f87171"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><line x1="12" x2="12" y1="8" y2="12"/><line x1="12" x2="12.01" y1="16" y2="16"/></svg></span>';
-  const ICO_LOCAL='<span class="ico" style="color:#22d3ee"><svg viewBox="0 0 24 24"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></svg></span>';
-  const info = SERVER ? (ok?[ICO_OK,'Auto-zapis w alfa-app']:[ICO_ERR,'Błąd zapisu']) : [ICO_LOCAL,'Zapis w przeglądarce'];
-  s.innerHTML = info[0];
-  s.classList.remove('flash'); void s.offsetWidth; s.classList.add('flash');
-  s.title = info[1];
+  let kind='ok', msg='Auto-zapis w alfa-app';
+  if(!SERVER){ kind=LOCAL_ERR?'err':'local'; msg=LOCAL_ERR||'Zapis w przeglądarce'; }
+  else if(SRV.conflict){ kind='err'; msg='Konflikt wersji — projekt zmienił ktoś inny; wybierz, którą wersję zachować'; }
+  else if(SRV.err){
+    kind='err';
+    const sec=SRV.retryAt>Date.now()?Math.ceil((SRV.retryAt-Date.now())/1000):0;
+    msg='Niezapisane zmiany — '+SRV.err.msg+(SRV.err.kind!=='perm'&&sec?' (ponowię za '+sec+' s)':'')+'. Kliknij, aby spróbować teraz.';
+  }
+  else if(MISC_ERR){ kind='err'; msg=MISC_ERR; }
+  else{
+    const bad=ovUnsaved().filter(o=>o._saveErr);
+    if(bad.length){ kind='err'; msg='Plan „'+bad[0].name+'” nie jest zapisany — '+bad[0]._saveErr+'. Ponów w zakładce Plany.'; }
+    else if(SRV.inflight||SRV.dirty||ovUnsaved().length){ kind='dirty'; msg=SRV.inflight?'Zapisywanie…':'Niezapisane zmiany — zapis za chwilę'; }
+  }
+  if(READONLY&&SERVER&&kind!=='err'){ kind='ok'; msg='Tylko podgląd — zmiany nie są zapisywane'; }
+  if(s.dataset.state!==kind){ s.innerHTML=ST_ICO[kind]; s.classList.remove('flash'); void s.offsetWidth; s.classList.add('flash'); }
+  s.dataset.state=kind;
+  s.removeAttribute('title'); s.setAttribute('data-tip',msg); s.setAttribute('aria-label',msg);
+  s.classList.toggle('st-click',kind==='err'&&SERVER&&!SRV.conflict);
+}
+/* zgodność z dotychczasowymi wywołaniami: false = ogólny błąd (np. wczytania), true = kasuje go */
+function markStatus(ok){ MISC_ERR=ok?null:(MISC_ERR||'Błąd zapisu'); refreshSaveStatus(); }
+el('saveStatus').addEventListener('click',()=>{ if(SERVER&&(SRV.err||SRV.failedBody)&&!SRV.conflict){ SRV.failedBody=null; SRV.retryAt=0; srvFlush(true); } });
+/* baner nad mapą: sesja wygasła / brak połączenia — nie blokuje pracy (praca zostaje w karcie i w pamięci przeglądarki) */
+function showSaveBanner(kind){
+  let b=document.getElementById('saveBanner');
+  if(!kind){ if(b)b.remove(); return; }
+  if(!b){ b=document.createElement('div'); b.id='saveBanner'; b.className='save-banner no-print'; b.setAttribute('role','alert'); document.body.appendChild(b); }
+  if(b.dataset.kind===kind)return;
+  b.dataset.kind=kind; b.innerHTML='';
+  const ic=document.createElement('span'); ic.innerHTML=ico(kind==='auth'?'lock':'alertTri'); b.appendChild(ic);
+  const t=document.createElement('span'); t.className='sb-msg';
+  t.textContent=kind==='auth'
+    ?'Sesja wygasła — zaloguj się w nowej karcie, praca jest zachowana. Zapis wznowi się sam po zalogowaniu.'
+    :'Brak połączenia z serwerem — zmiany czekają w tej karcie i zostaną wysłane automatycznie.';
+  b.appendChild(t);
+  if(kind==='auth'){
+    const a=document.createElement('a'); a.className='btn primary'; a.href='/'; a.target='_blank'; a.rel='noopener'; a.textContent='Zaloguj (nowa karta)';
+    b.appendChild(a);
+  }
+  const r=document.createElement('button'); r.className='btn'; r.textContent='Spróbuj teraz';
+  r.onclick=()=>{ SRV.retryAt=0; srvFlush(true); };
+  b.appendChild(r);
+}
+/* sent=true: stan poszedł keepalive przy zamykaniu karty — wynik nieznany (then nie zdąży się wykonać); przy następnym
+   otwarciu porównujemy go z serwerem (ADV2-D2). */
+function srvPendingStore(body,sent){ const k=pendKey(); if(!k)return; try{localStorage.setItem(k,JSON.stringify({base:SRV.ver,t:Date.now(),uid:ME_ID,sent:!!sent,body}));}catch(e){} }
+function srvPendingClear(){ const k=pendKey(); if(!k)return; try{localStorage.removeItem(k);}catch(e){} }
+/* ADV2-D10: sprzątanie kopii — tego projektu: stara (bez konta), cudza i przeterminowana; innych projektów: przeterminowane */
+function srvPendingSweep(){
+  try{
+    const now=Date.now(), mine=pendKey(), drop=[];
+    for(let i=0;i<localStorage.length;i++){
+      const k=localStorage.key(i); if(!k||!/^monitoring_project_.+_v1:unsaved/.test(k))continue;
+      if(k===mine)continue;
+      if(k.startsWith(PENDING_PREFIX)){ drop.push(k); continue; }   // ten projekt, inne konto albo format bez konta
+      let t=0; try{ t=+(JSON.parse(localStorage.getItem(k)||'null')||{}).t||0; }catch(e){}
+      if(!(now-t<PENDING_TTL))drop.push(k);
+    }
+    drop.forEach(k=>{ try{localStorage.removeItem(k);}catch(e){} });
+  }catch(e){}
+}
+function srvScheduleRetry(){
+  const steps=[2,4,8,15,30,60];
+  const d=steps[Math.min(SRV.retryN,steps.length-1)]*1000;
+  SRV.retryN++; SRV.retryAt=Date.now()+d;
+  clearTimeout(SRV.retryTimer); SRV.retryTimer=setTimeout(()=>srvFlush(true),d);
+  refreshSaveStatus();
 }
 let READY=false; // zapis do API dopiero po wczytaniu projektu w init() — inaczej pusty stan nadpisałby projekt
 function serverSave(){
   if(!READY||READONLY)return;
+  const dirty=srvKey(serialize())!==lastSrv;   // save() co 4 s bez zmian nie może migać „niezapisane”; sam widok to nie zmiana (ADV2-D1)
+  if(dirty!==SRV.dirty){ SRV.dirty=dirty; refreshSaveStatus(); }
+  if(!dirty&&!SRV.err)return;
   clearTimeout(srvTimer);
-  srvTimer=setTimeout(()=>{
-    const body=JSON.stringify(serialize());
-    if(body===lastSrv)return; lastSrv=body;
-    fetch('/api/monitoring/'+PROJECT_ID+'/data',{method:'PUT',headers:{'Content-Type':'application/json'},body}).then(r=>markStatus(r.ok)).catch(()=>markStatus(false));
-  },600);
+  srvTimer=setTimeout(()=>srvFlush(false),600);
+}
+/* J1: właściwy zapis stanu. force=true: ponowienie/klik/wyjście (omija odstęp backoffu i blokadę trwałego błędu).
+   keepalive=true: zamykanie karty — żądanie przeżyje stronę (tylko do KEEPALIVE_MAX bajtów). Zwraca true po 2xx. */
+function srvFlush(force,keepalive){
+  if(!SERVER||!READY||READONLY||_printing||SRV.conflict)return Promise.resolve(false);
+  clearTimeout(srvTimer);
+  const o=serialize(), body=JSON.stringify(o), key=srvKey(o);   // body = pełny stan (z widokiem), key = sama treść
+  if(key===lastSrv){   // nic do wysłania (np. zmiana cofnięta, sam ruch mapy) — znika też ewentualny błąd i baner
+    SRV.dirty=false;
+    if(!SRV.inflight){ srvPendingClear(); SRV.err=null; SRV.failedBody=null; SRV.retryN=0; SRV.retryAt=0; clearTimeout(SRV.retryTimer); showSaveBanner(null); }
+    refreshSaveStatus(); return Promise.resolve(true);
+  }
+  SRV.dirty=true;
+  const kaOk=!!keepalive&&utf8Len(body)<=KEEPALIVE_MAX;   // ADV2-D3: bajty, nie znaki
+  srvPendingStore(body,kaOk);
+  if(SRV.inflight){ if(SRV.inflight!==key)SRV.again=true; refreshSaveStatus(); return SRV.inflightP.then(()=>false); }
+  if(!force&&SRV.retryAt>Date.now()){ refreshSaveStatus(); return Promise.resolve(false); }   // czekamy na zaplanowane ponowienie
+  if(!force&&SRV.failedBody===key){ refreshSaveStatus(); return Promise.resolve(false); }   // ten sam stan i tak nie przejdzie
+  const infoLen=el('objInfo').value.length;
+  if(infoLen>INFO_MAX){   // J14: nie wysyłaj — serwer i tak odrzuci (400 INFO_TOO_LONG), a niczego nie obcinamy po cichu
+    SRV.err={kind:'perm',msg:'opis obiektu ma '+infoLen.toLocaleString('pl-PL')+' znaków, limit to '+INFO_MAX.toLocaleString('pl-PL')+' — skróć opis'};
+    refreshSaveStatus(); return Promise.resolve(false);
+  }
+  const url='/api/monitoring/'+PROJECT_ID+'/data'+(SRV.ver?'?base='+encodeURIComponent(SRV.ver):'');
+  SRV.inflight=key; refreshSaveStatus();
+  let req;
+  try{ req=fetch(url,{method:'PUT',headers:{'Content-Type':'application/json'},body,keepalive:kaOk}); }
+  catch(e){ req=Promise.reject(e); }
+  SRV.inflightP=req.then(r=>r.json().catch(()=>({})).then(j=>({r,j})),()=>({r:null,j:{}})).then(({r,j})=>{
+    SRV.inflight=null;
+    if(r&&r.ok&&j.success!==false){
+      lastSrv=key; if(j.dataVersion)SRV.ver=j.dataVersion;
+      SRV.retryN=0; SRV.retryAt=0; clearTimeout(SRV.retryTimer); SRV.err=null; SRV.failedBody=null; SRV.lastAlert='';
+      showSaveBanner(null);
+      const again=SRV.again; SRV.again=false;
+      if(again||srvKey(serialize())!==lastSrv){ serverSave(); } else { SRV.dirty=false; srvPendingClear(); }
+      refreshSaveStatus();
+      return true;
+    }
+    SRV.again=false;
+    const st=r?r.status:0;
+    if(st===409&&j.code==='VERSION_CONFLICT'){ srvConflict(j); return false; }
+    if(st===401){ SRV.err={kind:'auth',msg:'sesja wygasła — zaloguj się w nowej karcie'}; showSaveBanner('auth'); srvScheduleRetry(); return false; }
+    if(!r||st>=500||st===408||st===429){
+      SRV.err={kind:'retry',msg:r?'serwer odpowiedział błędem '+st:'brak połączenia z serwerem'};
+      if(!r&&SRV.retryN>=1)showSaveBanner('net');
+      srvScheduleRetry(); return false;
+    }
+    // 400/403/404/413 — trwałe: komunikat po polsku, bez pętli ponowień
+    SRV.failedBody=key;
+    const msg=st===413?'projekt jest za duży do zapisu (limit 30 MB) — usuń zbędne zdjęcia lub plany albo pobierz projekt jako JSON (Plik)'
+      :(j.error?String(j.error):'błąd zapisu (HTTP '+st+')');
+    SRV.err={kind:'perm',msg};
+    refreshSaveStatus();
+    if(SRV.lastAlert!==msg){ SRV.lastAlert=msg; uiAlert('Nie udało się zapisać projektu: '+msg+'. Zmiany zostają w tej karcie.',{title:'Zapis nie powiódł się'}); }
+    return false;
+  });
+  return SRV.inflightP;
+}
+/* J2: serwer ma nowszą wersję niż ta, na której pracujemy — nigdy cichego nadpisania */
+async function srvConflict(j){
+  if(SRV.conflict)return;
+  SRV.conflict=true; refreshSaveStatus();
+  let when='';
+  if(j.updatedAt){ const d=new Date(j.updatedAt); if(!isNaN(d))when=' ('+d.toLocaleDateString('pl-PL')+' '+d.toLocaleTimeString('pl-PL',{hour12:false,hour:'2-digit',minute:'2-digit'})+')'; }
+  const choice=await uiModal({title:'Projekt zmienił ktoś inny',
+    message:'Ten projekt zapisano w innej karcie albo zrobiła to inna osoba'+when+', już po tym, jak go otworzyłeś — Twoje ostatnie zmiany nie zostały zapisane. '
+      +'„Wczytaj jego wersję” pokaże zapisany projekt (Twoją wersję odłożę w zakładce „Wersje”). „Nadpisz moją” zapisze Twój stan w miejsce tamtego.',
+    okText:'Wczytaj jego wersję',cancelText:'Nadpisz moją',cancelValue:'mine',noDismiss:true});
+  if(choice===true){ await srvReloadTheirs(); return; }
+  // ADV2-D6 (R8): zanim nadpiszemy, wersja drugiej osoby trafia do „Wersji” (symetria z „Wczytaj jego wersję”)
+  let theirs=null, kept=false, why='';
+  try{
+    const r=await fetch('/api/monitoring/'+PROJECT_ID,{cache:'no-store'});
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    theirs=(await r.json()).data;
+    if(!theirs||typeof theirs!=='object')throw new Error('pusta odpowiedź');
+    if(!(typeof theirs.data==='string'&&theirs.data.trim()))kept=true;   // na serwerze nie ma jeszcze stanu — nie ma czego odkładać
+    else{
+      const stamp=new Date().toLocaleString('pl-PL',{hour12:false});
+      const rec=await snapApi('/'+PROJECT_ID+'/snapshots',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'Wersja innej osoby sprzed nadpisania ('+stamp+')',data:theirs.data})});
+      snaps.unshift({id:rec.id,name:rec.name,createdAt:rec.createdAt||new Date().toISOString()}); renderSnaps(); kept=true;
+    }
+  }catch(e){ why=String(e&&e.message||e); }
+  if(!kept){
+    const go=await uiModal({title:'Nie udało się odłożyć tamtej wersji',
+      message:'Nie udało się zapisać wersji drugiej osoby w zakładce „Wersje” ('+why+'). Jeśli nadpiszesz teraz, jej zmiany przepadną bez kopii.',
+      okText:'Nadpisz mimo to',cancelText:'Wczytaj jego wersję',cancelValue:false,danger:true,noDismiss:true});
+    if(go!==true){ await srvReloadTheirs(); return; }
+  }
+  SRV.ver=(theirs&&theirs.dataVersion)||j.dataVersion||null; SRV.conflict=false; SRV.retryAt=0;
+  const ok=await srvFlush(true);
+  if(ok&&kept)showToast('Zapisano Twoją wersję. Poprzednia (drugiej osoby) jest w zakładce „Wersje”.',7000);
+}
+async function srvReloadTheirs(){
+  let kept=false;
+  try{
+    const o=serialize(); delete o.overlays;
+    const stamp=new Date().toLocaleString('pl-PL',{hour12:false});
+    const rec=await snapApi('/'+PROJECT_ID+'/snapshots',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'Moja wersja przed wczytaniem cudzej ('+stamp+')',data:JSON.stringify(o)})});
+    snaps.unshift({id:rec.id,name:rec.name,createdAt:rec.createdAt||new Date().toISOString()}); renderSnaps(); kept=true;
+  }catch(e){}
+  try{
+    const r=await fetch('/api/monitoring/'+PROJECT_ID,{cache:'no-store'});
+    if(!r.ok)throw new Error('HTTP '+r.status);
+    const p=(await r.json()).data;
+    loadState(p.data&&p.data.trim()?JSON.parse(p.data):{});
+    // ADV2-D5 (R8): plany niepotwierdzone przez serwer (POST/PUT z błędem, „Ponów”) ZOSTAJĄ; potwierdzone odświeżamy z API
+    await reloadServerOverlays();
+    updateCounts();
+    SRV.ver=p.dataVersion||null; lastSrv=srvKey(serialize());
+    SRV.conflict=false; SRV.err=null; SRV.failedBody=null; SRV.dirty=false; SRV.retryAt=0; srvPendingClear();
+    histLastPush=0; histRecord(); refreshSaveStatus();
+    planOpsAfterReload();   // ADV2-D11: plan przeskalowany „z elementami” w tej sesji, a wczytane elementy są sprzed przesunięcia
+    showToast(kept?'Wczytano zapisaną wersję. Twoja jest w zakładce „Wersje” (Ctrl+Z też ją przywraca).':'Wczytano zapisaną wersję (Ctrl+Z przywraca Twoją).',7000);
+  }catch(e){
+    SRV.conflict=false; SRV.err={kind:'retry',msg:'nie udało się wczytać aktualnej wersji'}; refreshSaveStatus();
+    uiAlert('Nie udało się wczytać aktualnej wersji projektu ('+(e&&e.message||e)+'). Twoje zmiany zostają w tej karcie — spróbuj ponownie za chwilę.');
+  }
+}
+/* zamykanie/ukrywanie karty: wyślij od razu (keepalive), bez 600 ms zwłoki. false = nie dało się wysłać (za duży stan / inny zapis w locie). */
+function srvUnloadFlush(){
+  viewSave();
+  if(!SERVER||!READY||READONLY||SRV.conflict||_printing)return true;
+  const o=serialize(), body=JSON.stringify(o), key=srvKey(o);
+  if(key===lastSrv)return true;
+  if(SRV.inflight===key||SRV.unloadSent===key)return true;   // kopia już zapisana (z flagą sent) — kolejne pagehide/visibilitychange jej nie nadpisują
+  const big=utf8Len(body)>KEEPALIVE_MAX;
+  srvPendingStore(body,!SRV.inflight&&!big);   // kopia PRZED wysyłką — strona może zniknąć w trakcie
+  if(SRV.inflight||big)return false;   // ADV2-D3: za duży na keepalive → przeglądarka zapyta „opuścić stronę?”
+  SRV.unloadSent=key;
+  srvFlush(true,true);
+  return true;
 }
 let _printing=false;   // trwa przygotowanie wydruku — zrzuty przestawiają mapę na dziesiątki sekund, taki widok nie może trafić do zapisu
-function save(){if(READONLY){updateCounts();return;} if(_printing)return;updateCounts();try{localStorage.setItem(STORAGE_KEY,JSON.stringify(serialize()));}catch(e){} if(SERVER)serverSave(); histRecord();}
+function save(){viewSave(); if(READONLY){updateCounts();return;} if(_printing)return;updateCounts();localSave(); if(SERVER)serverSave(); histRecord();}
 /* autozapis na żywo: przy każdej zmianie (save()), dodatkowo co 4 s i przy zamknięciu karty */
-window.addEventListener('beforeunload',save);
-setInterval(save,4000);
+window.addEventListener('beforeunload',e=>{
+  if(READONLY||_printing)return;
+  if(!SERVER){ save(); if(LOCAL_ERR){e.preventDefault();e.returnValue='';} return; }
+  const sent=srvUnloadFlush();
+  if(!sent||SRV.conflict||SRV.err||ovUnsaved().length){ e.preventDefault(); e.returnValue=''; }   // przeglądarka zapyta „opuścić stronę?”
+});
+window.addEventListener('pagehide',()=>{ if(!READONLY)srvUnloadFlush(); });
+document.addEventListener('visibilitychange',()=>{
+  if(document.visibilityState==='hidden'){ if(!READONLY)srvUnloadFlush(); }
+  else if(SRV.err&&SRV.err.kind!=='perm'){ SRV.retryAt=0; srvFlush(true); }   // powrót do karty (np. po zalogowaniu w innej) — ponów od razu
+});
+window.addEventListener('online',()=>{ if(SRV.err&&SRV.err.kind==='retry'){ SRV.retryAt=0; srvFlush(true); } });
+window.addEventListener('focus',()=>{ if(SRV.err&&SRV.err.kind==='auth'){ SRV.retryAt=0; srvFlush(true); } });
+setInterval(()=>{ save(); if(SRV.err)refreshSaveStatus(); },4000);
 function loadState(raw){
   const d=sanitizeState(raw);   // K4-1: typy i zakresy, zanim cokolwiek trafi do DOM
   cameras.forEach(c=>{map.removeLayer(c.marker);if(c.cover)map.removeLayer(c.cover);if(c.coverVis)map.removeLayer(c.coverVis);});
   points.forEach(p=>map.removeLayer(p.marker));
   cables.forEach(c=>map.removeLayer(c.line));
   zones.forEach(z=>{if(z.poly)map.removeLayer(z.poly);});
-  overlays.forEach(o=>{if(o.layer)map.removeLayer(o.layer);});
-  cameras=[];points=[];cables=[];zones=[];overlays=[];camGroups=[];dragCams=[];dragGrp=null;clearHandles();clearPlanHandles();clearZoneHandles();selected=null;selectedOverlay=null;selectedZone=null;startArea();
+  // ADV2-D5 (R8): w trybie serwerowym plany NIE są częścią stanu (osobna tabela, REST) — loadState ich nie rusza, więc
+  // Ctrl+Z / przywrócenie wersji / kopii nie gubi planu „Niezapisany … Ponów”. Lokalnie plany są w stanie i wczytują się z niego.
+  if(!SERVER){ overlays.forEach(o=>{if(o.layer)map.removeLayer(o.layer);}); overlays=[]; }
+  cameras=[];points=[];cables=[];zones=[];camGroups=[];dragCams=[];dragGrp=null;clearHandles();clearPlanHandles();clearZoneHandles();selected=null;selectedOverlay=null;selectedZone=null;startArea();
   if(d.base)setBase(d.base);   // sanitizeState przepuszcza tylko własne klucze `bases` albo BASE_NONE
-  if(d.center)map.setView(d.center,d.zoom||DEFAULT_ZOOM);
+  if(d.center)map.setView(d.center,d.zoom||DEFAULT_ZOOM,{animate:false});   // ADV2-D7 (R8): bez animacji — kadr gotowy od razu
   camSeq=d.seq?.cam||0; ptSeq=d.seq?.pt||{}; zoneSeq=d.seq?.zone||0;
   camGroups=d.camGroups;
   camGroupSeq=d.seq?.grp??camGroups.length; camNoneCollapsed=!!d.camNoneCollapsed;
@@ -4503,6 +5074,7 @@ function loadState(raw){
   if(typeof applyPerimSel==='function')applyPerimSel();
   document.getElementById('camEmpty').style.display='block';
   document.getElementById('camEdit').style.display='none';
+  updateInfoCount();
 }
 document.getElementById('btnSave').onclick=()=>{
   const blob=new Blob([JSON.stringify(serialize(),null,2)],{type:'application/json'});
@@ -4541,6 +5113,7 @@ function histRecord(){
   const now=Date.now(); s.t=now;
   if(cur&&histPos===histStack.length-1&&now-histLastPush<1000){
     s.label=histLabel(histStack[histPos-1],s);          // seria save() (suwak/drag) — podmień ostatni wpis
+    if(cur.planOp)s.planOp=cur.planOp;                   // ADV2-D4: geometria planu zostaje przy wpisie (Ctrl+Z cofa ją razem z elementami)
     histStack[histPos]=s;
   }else{
     histStack.length=histPos+1;                          // nowy wpis ucina ogon redo
@@ -4554,13 +5127,14 @@ function histRecord(){
 function histApply(i){
   if(READONLY)return;
   if(histApplying||i<0||i>=histStack.length||i===histPos)return;
+  const from=histPos;
   histPos=i; histApplying=true;
   try{
     const d=JSON.parse(histStack[i].json);
     delete d.center; delete d.zoom; delete d.base;      // widok mapy i podkład zostają jak są
-    if(!SERVER)d.overlays=overlays.map(v=>({name:v.name,data:v.data,sw:v.sw,ne:v.ne,rotation:v.rotation,opacity:v.opacity,visible:v.visible}));
-    loadState(d);
-    if(SERVER)loadOverlays();                            // loadState czyści plany — w SERVER odtwórz z API
+    histPlanOps(from,i);                                 // ADV2-D4 (R8): „Przesuń z planem” = skala planu + elementy w JEDNYM kroku
+    if(!SERVER)d.overlays=overlaysForState();           // J9: z kłódką i meta (skala), jak w serialize()
+    loadState(d);                                        // SERVER: plany zostają (ADV2-D5), lokalnie wracają z overlaysForState
     save();                                              // utrwal przywrócony stan (histApplying blokuje nowy wpis)
   }finally{histApplying=false;}
   renderHistory();
@@ -4662,9 +5236,8 @@ async function snapRestore(s){
   try{
     const d=JSON.parse(json);
     delete d.center; delete d.zoom; delete d.base;        // widok mapy i podkład zostają jak są
-    if(!SERVER)d.overlays=overlays.map(v=>({name:v.name,data:v.data,sw:v.sw,ne:v.ne,rotation:v.rotation,opacity:v.opacity,visible:v.visible}));
-    loadState(d);
-    if(SERVER)loadOverlays();                             // loadState czyści plany — w SERVER odtwórz z API
+    if(!SERVER)d.overlays=overlaysForState();           // J9: z kłódką i meta (skala), jak w serialize()
+    loadState(d);                                         // SERVER: plany zostają jak są (ADV2-D5)
     save();                                               // zwykły save() → przywrócenie trafia do historii undo
   }catch(e){uiAlert('Nie udało się przywrócić wersji: '+(e&&e.message||e));}
 }
@@ -5421,7 +5994,7 @@ function toggleLabels(){
 }
 document.getElementById('btnLabels').onclick=toggleLabels;
 (function initLabelsPref(){                                                   // odtwórz zapamiętany stan podpisów
-  const hidden=localStorage.getItem(LABELS_KEY)==='1';
+  let hidden=false; try{ hidden=localStorage.getItem(LABELS_KEY)==='1'; }catch(e){}   // ADV2-D9 (R8): zablokowany magazyn nie zatrzymuje startu
   document.getElementById('map').classList.toggle('hide-labels',hidden);
   document.getElementById('btnLabels').classList.toggle('active',!hidden);
 })();
@@ -5569,6 +6142,7 @@ function enableReadOnly(){
   document.addEventListener('beforeinput',e=>{if(e.target.closest&&e.target.closest('#side')){e.preventDefault();}},true);
   document.addEventListener('click',e=>{const t=e.target; if(t&&t.matches&&t.matches('#side input[type=checkbox],#side input[type=color]')){e.preventDefault();e.stopPropagation();}},true);
   document.addEventListener('keydown',e=>{const t=e.target; if(t&&t.closest&&t.closest('#side')&&/^(INPUT|SELECT)$/.test(t.tagName)&&/^(Arrow|Page|Home|End)/.test(e.key)){e.preventDefault();e.stopPropagation();}},true);
+  renderPlans(); refreshSaveStatus();   // J13: wiersze planów już narysowane — przełącz ich narzędzia na „tylko podgląd”
 }
 function showAccessBlock(status){
   READONLY=true; READY=false;
@@ -5587,39 +6161,111 @@ function showAccessBlock(status){
   overlay.appendChild(card); document.body.appendChild(overlay);
 }
 
+/* J7: błąd wczytania projektu z ?id= (brak sieci, 5xx) — ekran z „Spróbuj ponownie”, NIGDY ciche przejście w „Projekt lokalny”
+   (stara kopia z przeglądarki + zielony status, a edycje nie trafiały na serwer). */
+function showLoadError(detail){
+  READY=false;
+  document.getElementById('projName').textContent='⚠️ Nie udało się wczytać projektu #'+PROJECT_ID;
+  const overlay=document.createElement('div'); overlay.className='modal-overlay access-block'; overlay.id='loadError';
+  const card=document.createElement('div'); card.className='modal-card'; card.setAttribute('role','alertdialog');
+  card.innerHTML='<div class="modal-hero"><span class="modal-ico" data-kind="alert">'+ico('alertTri')+'</span>'
+    +'<div class="modal-htext"><h4>Nie udało się wczytać projektu</h4><div class="modal-msg"></div></div></div><div class="modal-actions"></div>';
+  card.querySelector('.modal-msg').textContent='Brak połączenia z alfa-app albo serwer chwilowo nie odpowiada ('+detail+'). '
+    +'Nic nie zostało zmienione — sprawdź połączenie i spróbuj ponownie.';
+  const acts=card.querySelector('.modal-actions');
+  if(BACK_URL){ const back=document.createElement('a'); back.className='btn'; back.style.textDecoration='none'; back.href=BACK_URL; back.innerHTML=ico('arrowLeft')+' Wróć do szansy'; acts.appendChild(back); }
+  const retry=document.createElement('button'); retry.className='btn primary'; retry.id='btnLoadRetry'; retry.textContent='Spróbuj ponownie';
+  retry.onclick=()=>{ overlay.remove(); MISC_ERR=null; loadMe(); initProject(); };
+  acts.appendChild(retry);
+  overlay.appendChild(card); document.body.appendChild(overlay);
+  MISC_ERR='Projekt nie został wczytany'; refreshSaveStatus();
+}
+/* J1: niepotwierdzony stan z poprzedniej sesji (zamknięta karta / odświeżenie przy błędzie zapisu) — zapytaj, czy przywrócić.
+   ADV2-D2/D10 (R8):
+   - kopia jest kluczowana kontem (ME_ID) i ważna PENDING_TTL — cudzej/przeterminowanej nie proponujemy (srvPendingSweep ją usuwa);
+   - porównanie z serwerem po TREŚCI (srvKey, bez widoku): serwer ma już ten stan (np. keepalive przy zamknięciu karty dotarł) → kopia
+     znika bez pytania;
+   - przywrócenie NIE zastępuje cudzej pracy po cichu: zapis idzie z `base` = wersja, na której kopia powstała; jeśli serwer od tego
+     czasu zmienił ktoś inny, przychodzi zwykłe 409 i okno „Wczytaj jego wersję / Nadpisz moją” (ta druga odkłada tamtą wersję — D6). */
+async function offerPendingRestore(p){
+  if(READONLY)return;
+  srvPendingSweep();
+  const k=pendKey(); if(!k)return;
+  let pend=null; try{ pend=JSON.parse(localStorage.getItem(k)||'null'); }catch(e){}
+  if(!pend||typeof pend.body!=='string'){ if(pend)srvPendingClear(); return; }
+  if(pend.uid!==ME_ID||!(Date.now()-(+pend.t||0)<PENDING_TTL)){ srvPendingClear(); return; }
+  const pk=srvKeyOfBody(pend.body);
+  if(pk==null){ srvPendingClear(); return; }
+  if(pk===lastSrv){ srvPendingClear(); return; }   // serwer ma już ten stan
+  let d; try{ d=JSON.parse(pend.body); }catch(e){ srvPendingClear(); return; }
+  const fmt=x=>{ const t=new Date(x); return isNaN(t)?'':t.toLocaleDateString('pl-PL')+' '+t.toLocaleTimeString('pl-PL',{hour12:false,hour:'2-digit',minute:'2-digit'}); };
+  const when=pend.t?' z '+fmt(pend.t):'';
+  const moved=!pend.base||!p.dataVersion||pend.base!==p.dataVersion;
+  const srvWhen=p.updatedAt?fmt(p.updatedAt):'';
+  let msg='W tej przeglądarce jest kopia Twoich zmian tego projektu'+when+', która różni się od wersji na serwerze. ';
+  if(!moved)msg+='Serwer nie potwierdził jej zapisu (np. karta zamknięta bez połączenia albo po wygaśnięciu sesji). Przywrócić te zmiany?';
+  else msg+=(pend.sent?'Karta była zamykana w trakcie zapisu — zmiany mogły dotrzeć na serwer, ale projekt':'Projekt')
+    +' na serwerze został od tego czasu zmieniony'+(srvWhen?' ('+srvWhen+')':'')+'. Jeśli przywrócisz kopię, przed zapisem zapytam, którą wersję zachować — nic nie zostanie nadpisane bez Twojej decyzji.';
+  const ok=await uiConfirm(msg,{title:'Niezapisane zmiany w tej przeglądarce',okText:'Przywróć moje zmiany',cancelText:'Odrzuć kopię'});
+  if(!ok){ srvPendingClear(); return; }
+  delete d.overlays;                      // SERVER: plany żyją w osobnej tabeli
+  loadState(d);                            // plany w karcie zostają (ADV2-D5)
+  if(moved)SRV.ver=pend.base||'0000000000000000';   // wersja bazowa KOPII → serwer odpowie 409, jeśli ktoś zmienił projekt
+  save();
+}
+
 /* ============ START ============ */
-(async function init(){
+async function initProject(){
   if(SERVER){                                   // tryb aplikacji — wczytaj projekt z alfa-app
-    try{
-      const r=await fetch('/api/monitoring/'+PROJECT_ID,{cache:'no-store'});
-      if(r.status===401){document.getElementById('projName').textContent='⛔ Wymagane logowanie w alfa-app';showAccessBlock(401);markStatus(false);return;}
-      if(r.ok){
-        const p=(await r.json()).data;
-        const me=await ME_P;
-        if(!me||!projectCanEdit(me,p))enableReadOnly();   // D5-1: brak /me = fail-closed   // W6: przed rysowaniem (markery bez przeciągania)
-        PROJECT_NAME=p.name;
-        document.title='Projekt monitoringu — '+p.name;
-        document.getElementById('projName').textContent=p.name+(p.address?' — '+p.address:'');
-        if(p.data&&p.data.trim()){loadState(JSON.parse(p.data));updateCounts();markStatus(true);READY=true;loadOverlays();histInit();return;}
+    let r;
+    try{ r=await fetch('/api/monitoring/'+PROJECT_ID,{cache:'no-store'}); }
+    catch(e){ showLoadError('błąd sieci'); return; }
+    if(r.status===401){document.getElementById('projName').textContent='⛔ Wymagane logowanie w alfa-app';showAccessBlock(401);markStatus(false);return;}
+    if(r.status>=500||r.status===408||r.status===429){ showLoadError('HTTP '+r.status); return; }
+    if(r.ok){
+      let p;
+      try{ p=(await r.json()).data; }catch(e){ showLoadError('niepełna odpowiedź serwera'); return; }
+      const me=await ME_P;
+      ME_ID=me&&me.id!=null?String(me.id):null;   // ADV2-D10: kopia „niezapisane” per konto
+      if(!me||!projectCanEdit(me,p))enableReadOnly();   // D5-1: brak /me = fail-closed   // W6: przed rysowaniem (markery bez przeciągania)
+      PROJECT_NAME=p.name;
+      document.title='Projekt monitoringu — '+p.name;
+      document.getElementById('projName').textContent=p.name+(p.address?' — '+p.address:'');
+      if(p.data&&p.data.trim()){loadState(JSON.parse(p.data));}
+      else{
         el('objInfo').value=(p.notes&&p.notes.trim())?p.notes:DEFAULT_INFO;
-        refreshList();refreshPoints();refreshCable();refreshZones();renderPlans();updateCounts();markStatus(true);
-        READY=true;
-        loadOverlays();
-        histInit();
-        return;
+        refreshList();refreshPoints();refreshCable();refreshZones();renderPlans();
       }
-      document.getElementById('projName').textContent='⚠️ Nie znaleziono projektu #'+PROJECT_ID;
-      showAccessBlock(r.status);   // W6: ekran „brak dostępu” zamiast edytowalnej pustej mapy
-      markStatus(false);return;
-    }catch(e){markStatus(false);}
+      updateCounts(); updateInfoCount();
+      // J3: wczytany (i znormalizowany przez loadState) stan = punkt odniesienia — samo otwarcie niczego nie zapisuje
+      viewRestore(); viewReady=true;   // ADV2-D1: zapamiętany lokalnie kadr/podkład tego projektu (bez animacji, bez PUT)
+      SRV.ver=p.dataVersion||null; lastSrv=srvKey(serialize()); SRV.dirty=false;
+      READY=true; markStatus(true);
+      loadOverlays();
+      histInit();
+      offerPendingRestore(p);
+      return;
+    }
+    document.getElementById('projName').textContent='⚠️ Nie znaleziono projektu #'+PROJECT_ID;
+    showAccessBlock(r.status);   // W6: ekran „brak dostępu” zamiast edytowalnej pustej mapy
+    markStatus(false);return;
   }
+  // tryb lokalny — tylko gdy designer otwarto świadomie BEZ ?id=
   document.getElementById('projName').textContent='Projekt lokalny';
-  const raw=localStorage.getItem(STORAGE_KEY);
-  if(raw){try{loadState(JSON.parse(raw));updateCounts();markStatus(true);histInit();return;}catch(e){}}
+  let raw=null; try{ raw=localStorage.getItem(STORAGE_KEY); }catch(e){}
+  if(raw){
+    try{
+      const {d,missing}=await localResolvePlans(JSON.parse(raw));
+      loadState(d);updateCounts();updateInfoCount();markStatus(true);histInit();
+      if(missing)uiAlert('Nie znaleziono '+missing+' plan(ów) w pamięci przeglądarki (wyczyszczone dane witryny?). Reszta projektu jest wczytana.');
+      return;
+    }catch(e){}
+  }
   el('objInfo').value=DEFAULT_INFO;
-  refreshList(); refreshPoints(); refreshCable(); refreshZones(); renderPlans(); updateCounts(); markStatus(true);
+  refreshList(); refreshPoints(); refreshCable(); refreshZones(); renderPlans(); updateCounts(); updateInfoCount(); markStatus(true);
   histInit();
-})();
+}
+initProject();
 
 /* ============ SZABLONY KAMER — biblioteka /api/camera-models ============ */
 /* Globalna (niezależna od projektu) lista standardowych modeli kamer.

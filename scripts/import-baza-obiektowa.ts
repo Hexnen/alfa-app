@@ -891,7 +891,8 @@ if (apply) {
                 notes: p.notes,
                 priceFromCma: p.origin === "cma",
               });
-              return { monthlyZdw: split.monthlyZdw, monthlyOfi: split.monthlyOfi };
+              // I12: linia GI z reguły „sama GI” (dziś import nie ustawia hasGi — zabezpieczenie).
+              return { monthlyZdw: split.monthlyZdw, monthlyOfi: split.monthlyOfi, monthlyGi: split.monthlyGi ?? null };
             })(),
             notes: p.notes,
             latitude: p.latitude,
@@ -1009,7 +1010,7 @@ const withCameras = afterObjects.filter((o) => o.hasCameras).length;
 const withOfi = afterObjects.filter((o) => o.hasOfi).length;
 const withSswin = afterObjects.filter((o) => o.hasSswin).length;
 const withCompany = afterObjects.filter((o) => o.companyId !== null).length;
-const withoutPrice = afterObjects.filter((o) => o.monthlyZdw === null && o.monthlyOfi === null);
+const withoutPrice = afterObjects.filter((o) => o.monthlyZdw === null && o.monthlyOfi === null && o.monthlyGi === null);
 const withoutCoords = afterObjects.filter((o) => o.latitude === null || o.longitude === null);
 const linkedMonitored = afterMonitored.filter((m) => m.objectId !== null).length;
 const linkedHr = afterHr.filter((h) => h.objectId !== null).length;
@@ -1036,7 +1037,7 @@ md.push(`| — z kamerami | ${withCameras} |`);
 md.push(`| — z OFI | ${withOfi} |`);
 md.push(`| — z SSWiN | ${withSswin} |`);
 md.push(`| — ze spółką fakturującą | ${withCompany} |`);
-md.push(`| — bez abonamentu (monthly_zdw i monthly_ofi NULL) | ${withoutPrice.length} |`);
+md.push(`| — bez abonamentu (monthly_zdw, monthly_ofi i monthly_gi NULL) | ${withoutPrice.length} |`);
 md.push(`| — bez współrzędnych | ${withoutCoords.length} |`);
 md.push(`| monitored_objects powiązane z kartoteką | ${linkedMonitored} / ${afterMonitored.length} |`);
 md.push(`| hr_objects powiązane z kartoteką | ${linkedHr} / ${afterHr.length} |`);

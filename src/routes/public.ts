@@ -9,7 +9,8 @@ import { lookupCompanyByNip, isMfError } from "../lib/mf-whitelist.js";
 import { createRateLimiter, clientIp } from "../lib/rate-limit.js";
 import { isValidationError } from "../lib/validate.js";
 import { parseAllowedMapsUrl } from "../lib/maps-url.js";
-import { flagsFromServices, legacyObjectType, todayIso } from "../lib/object-services.js";
+import { flagsFromServices, isoPlusDays, legacyObjectType, todayIso } from "../lib/object-services.js";
+import { maxStartDate } from "../lib/term-limits.js";
 
 const app = new Hono();
 
@@ -69,6 +70,46 @@ const PUBLIC_INTAKE_FIELDS = [
   "installationStartDate",
   "notes",
 ] as const;
+
+/**
+ * I10 (bughunt 2026-11): usługi, o które formularz publiczny PYTA (montaż kamer z liczbą,
+ * wideorecepcja). Reszta słownika (SSWiN, OFI, GI, KD, wideoweryfikacja) to decyzja
+ * biura po weryfikacji, nie anonimowego zgłoszenia — inaczej obiekt `pending` dostawał
+ * GI/OFI z kwotą w złej linii.
+ */
+const PUBLIC_SERVICE_KEYS = new Set(["kamery", "wideorecepcja"]);
+
+/**
+ * I10: najdalej tyle dni WSTECZ może sięgać data startu w zgłoszeniu publicznym. Klient
+ * zgłaszający usługę „od tygodnia” (montaż już był, papiery idą po fakcie) to normalna
+ * sytuacja; start sprzed miesiąca i więcej to literówka albo nadużycie — 400.
+ */
+const PUBLIC_START_MAX_DAYS_BACK = 30;
+
+/** I10: walidacja dat i usług zgłoszenia publicznego — komunikat błędu z kodem albo null. */
+function publicIntakeError(input: OrderInput, today = todayIso()): { error: string; code: string } | null {
+  const minStart = isoPlusDays(today, -PUBLIC_START_MAX_DAYS_BACK);
+  const maxStart = maxStartDate(today);
+  const dateErr = (v: string | null | undefined, label: string) => {
+    if (!v) return null;
+    if (v < minStart) {
+      return { error: `${label}: najwcześniej ${minStart} (maks. ${PUBLIC_START_MAX_DAYS_BACK} dni wstecz)`, code: "PUBLIC_DATE_OUT_OF_RANGE" };
+    }
+    if (v > maxStart) return { error: `${label}: najpóźniej ${maxStart}`, code: "PUBLIC_DATE_OUT_OF_RANGE" };
+    return null;
+  };
+  const head = dateErr(input.serviceStartDate, "Data rozpoczęcia usługi") ?? dateErr(input.installationStartDate, "Data rozpoczęcia montażu");
+  if (head) return head;
+  for (const p of input.objectServices ?? []) {
+    if (!PUBLIC_SERVICE_KEYS.has(p.service)) {
+      return { error: "Formularz przyjmuje wyłącznie usługi: kamery i wideorecepcja — resztę ustala biuro", code: "PUBLIC_SERVICE_NOT_ALLOWED" };
+    }
+    if (p.endDate) return { error: "Okres usługi w zgłoszeniu nie może mieć daty końca", code: "PUBLIC_DATE_OUT_OF_RANGE" };
+    const e = dateErr(p.startDate, "Start usługi");
+    if (e) return e;
+  }
+  return null;
+}
 
 // ---------------------------------------------------------------------------
 // Wyszukiwarka firm dla formularza publicznego
@@ -235,6 +276,11 @@ app.post("/order-intake", async (c) => {
         return c.json<ApiResponse<null>>({ success: false, error: err.message }, 400);
       }
       throw err;
+    }
+
+    const intakeErr = publicIntakeError(input);
+    if (intakeErr) {
+      return c.json({ success: false, error: intakeErr.error, code: intakeErr.code }, 400);
     }
 
     /*

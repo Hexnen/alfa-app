@@ -20,6 +20,11 @@
  * [zm. R4, D3-9] 409 `REDUCTIONS_NEED_CONFIRM`: różnica OBNIŻA warunki (niższy
  * abonament, mniej kamer, usunięta usługa, krótsza umowa) — lista na czerwono
  * i drugi, świadomy klik „Potwierdzam obniżki” (`confirmReductions: true`).
+ *
+ * I6 (bughunt 2026-11, ekipa A): 409 `APPLY_BEFORE_EFFECTIVE` — zmiana obowiązuje od
+ * daty w przyszłości, a kwoty obiektu nie są okresowe (wprowadzenie dziś zmieniłoby
+ * je od razu). Pokazujemy datę i świadome „Wprowadź mimo to” (`confirmEarly: true`);
+ * łączy się z potwierdzeniem obniżek i nowej różnicy.
  */
 import { useState } from "react";
 import { Link } from "react-router-dom";
@@ -46,7 +51,7 @@ import {
   type OrderApplyStale,
 } from "@/lib/api";
 import { fmtTimestamp } from "@/lib/calendar-labels";
-import { formatDate, humanizeIsoInText } from "@/lib/utils";
+import { formatDate, humanizeIsoInText, todayIsoLocal } from "@/lib/utils";
 
 export function OrderApplyToObject({ order, onApplied }: { order: Order; onApplied: () => void }) {
   const { canEdit, isAdmin } = usePerms();
@@ -57,6 +62,8 @@ export function OrderApplyToObject({ order, onApplied }: { order: Order; onAppli
   const [stale, setStale] = useState<OrderApplyStale | null>(null);
   /** [zm. R4] 409 REDUCTIONS_NEED_CONFIRM — obniżki do jawnego potwierdzenia. */
   const [reductions, setReductions] = useState<OrderApplyReductions | null>(null);
+  /** I6: 409 APPLY_BEFORE_EFFECTIVE — data, od której obowiązuje zmiana (do świadomego potwierdzenia). */
+  const [early, setEarly] = useState<string | null>(null);
   const changes = order.serviceChanges ?? null;
   if (order.kind !== "zmiana" || !changes) return null;
 
@@ -70,12 +77,20 @@ export function OrderApplyToObject({ order, onApplied }: { order: Order; onAppli
       await applyOrderToObject(order.id, {
         ...(stale ? { confirmCurrent: true as const, stateToken: stale.stateToken } : {}),
         ...(reductions ? { confirmReductions: true as const } : {}),
+        ...(early ? { confirmEarly: true as const } : {}),
       });
       setOpen(false);
       setStale(null);
       setReductions(null);
+      setEarly(null);
       onApplied();
     } catch (e) {
+      if (apiErrorStatus(e) === 409 && apiErrorCode(e) === "APPLY_BEFORE_EFFECTIVE") {
+        const body = apiErrorBody(e);
+        setError(null);
+        setEarly(typeof body?.effectiveDate === "string" ? body.effectiveDate : changes.effectiveDate);
+        return;
+      }
       if (apiErrorStatus(e) === 409 && apiErrorCode(e) === "REDUCTIONS_NEED_CONFIRM") {
         const body = apiErrorBody(e) as unknown as OrderApplyReductions | null;
         if (body?.reductions?.length) {
@@ -133,7 +148,10 @@ export function OrderApplyToObject({ order, onApplied }: { order: Order; onAppli
           <p className="text-sm text-muted-foreground">Zlecenie nie zmienia usług obiektu — nie ma czego wprowadzać.</p>
         ) : (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200">
-            <span>Kartoteka obiektu pokazuje jeszcze stan „było”. Zmiany wejdą od {formatDate(changes.effectiveDate)}.</span>
+            <span>
+              Kartoteka obiektu pokazuje jeszcze stan „było”. Zmiany wejdą od {formatDate(changes.effectiveDate)}.
+              {changes.effectiveDate > todayIsoLocal() && " Najlepiej wprowadzić je w tym dniu."}
+            </span>
             {canApply ? (
               <Button className="h-11 md:h-9" onClick={() => setOpen(true)} data-testid="order-apply-open">
                 <DatabaseZap className="mr-1.5 h-4 w-4" /> Wprowadź do kartoteki
@@ -153,6 +171,7 @@ export function OrderApplyToObject({ order, onApplied }: { order: Order; onAppli
           if (!o) {
             setStale(null);
             setReductions(null);
+            setEarly(null);
             setError(null);
           }
         }}
@@ -203,6 +222,19 @@ export function OrderApplyToObject({ order, onApplied }: { order: Order; onAppli
               </ul>
             </div>
           )}
+          {early && (
+            <div
+              className="space-y-1 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
+              role="alert"
+              data-testid="order-apply-early"
+            >
+              <p className="font-medium">Zmiana obowiązuje dopiero od {formatDate(early)}.</p>
+              <p>
+                Wprowadzenie dziś zmieni kwoty i usługi obiektu już teraz — przed terminem (także w analityce i
+                abonamencie). Zwykle wprowadza się ją w dniu zmiany albo później.
+              </p>
+            </div>
+          )}
           {error && (
             <p className="flex items-start gap-1.5 text-sm text-destructive" role="alert">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" /> {error}
@@ -214,14 +246,18 @@ export function OrderApplyToObject({ order, onApplied }: { order: Order; onAppli
             </Button>
             <Button
               className="h-11 sm:h-9"
-              variant={reductions ? "destructive" : "default"}
+              variant={reductions || early ? "destructive" : "default"}
               onClick={() => void apply()}
               disabled={busy}
               data-testid="order-apply-confirm"
             >
               {busy ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <DatabaseZap className="mr-1.5 h-4 w-4" />}
               {reductions
-                ? "Potwierdzam obniżki — wprowadź"
+                ? early
+                  ? "Potwierdzam obniżki — wprowadź mimo to"
+                  : "Potwierdzam obniżki — wprowadź"
+                : early
+                  ? "Wprowadź mimo to"
                 : stale
                   ? stale.changes.empty
                     ? "Oznacz jako wprowadzone"

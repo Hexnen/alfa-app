@@ -1289,6 +1289,9 @@ export function pluralPl(n: number, one: string, few: string, many: string): str
 /** „1 wydarzenie” / „3 wydarzenia” / „13 wydarzeń”. */
 export const eventsCount = (n: number): string => pluralPl(n, "wydarzenie", "wydarzenia", "wydarzeń");
 
+/** „1 kamera” / „4 kamery” / „5 kamer” (H11, bughunt 2026-11). */
+export const camerasCount = (n: number): string => pluralPl(n, "kamera", "kamery", "kamer");
+
 /** „2 dni” / „1 dzień”. */
 export const daysCount = (n: number): string => pluralPl(n, "dzień", "dni", "dni");
 

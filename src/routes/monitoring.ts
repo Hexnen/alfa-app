@@ -14,6 +14,7 @@ import {
   getDwgJob,
 } from "../services/dwg-import.js";
 import { readFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { bodyLimit } from "hono/body-limit";
 import { getUser } from "../middleware/auth.js";
 import { ApiError } from "../lib/calendar-labels.js";
@@ -34,8 +35,10 @@ import {
   projectStats,
   requestJsons,
   liveLead,
+  reconcileLeadProjectRequests,
 } from "../lib/lead-projects.js";
-import { sanitizeProjectState, sanitizeProjectStateJson, TEXT_LIMITS } from "../lib/monitoring-state.js";
+import { publishCalendarChange } from "../lib/calendar-live.js";
+import { projectContent, projectContentKey, sanitizeProjectState, sanitizeProjectStateJson, TEXT_LIMITS } from "../lib/monitoring-state.js";
 import { DEFAULT_OFFER } from "../lib/monitoring-offer.js";
 
 const app = new Hono();
@@ -360,9 +363,37 @@ function requestBrief(r: typeof schema.leadProjectRequests.$inferSelect) {
   };
 }
 
+/**
+ * J11 (bughunt 2026-11, Ekipa A2): uzgodnienie prośby z zadaniem technika PRZED odczytem listy —
+ * prośba `pending`, której zadanie anulowano/usunięto, przechodzi w `cancelled` (technik nie widzi
+ * jej jako „do zrobienia”), a prośba `done` zamyka wiszące zadanie. Tylko szanse z rozjazdem
+ * (jedno zapytanie), sygnał SSE dla zamkniętych zadań po commicie.
+ */
+function reconcileRequests(c: Context, leadIds?: number[]): void {
+  const ids =
+    leadIds ??
+    db
+      .all<{ leadId: number }>(
+        sql`SELECT DISTINCT r.lead_id AS leadId
+              FROM lead_project_requests r
+              JOIN leads l ON l.id = r.lead_id AND l.deleted_at IS NULL
+              LEFT JOIN calendar_events e ON e.id = r.event_id
+             WHERE (r.status = 'pending' AND (e.id IS NULL OR e.status = 'cancelled'))
+                OR (r.status = 'done' AND e.id IS NOT NULL AND e.status NOT IN ('done', 'cancelled'))`
+      )
+      .map((r) => r.leadId);
+  if (ids.length === 0) return;
+  const user = getUser(c);
+  const doneEventIds = db.transaction((tx) => ids.flatMap((id) => reconcileLeadProjectRequests(tx, id, user).doneEventIds));
+  if (doneEventIds.length) {
+    publishCalendarChange({ department: "technical", kind: "updated", eventIds: doneEventIds, actorUserId: user?.id ?? null });
+  }
+}
+
 app.get("/lead-requests", async (c) => {
   try {
     requireTechnical(c, "view");
+    reconcileRequests(c);
     const status = c.req.query("status") ?? "pending";
     if (!["pending", "all"].includes(status)) throw new ApiError(400, "Parametr status: pending albo all");
     const conds: SQL[] = [];
@@ -402,8 +433,10 @@ function requestRow(c: Context) {
 app.get("/lead-requests/:rid{[0-9]+}", async (c) => {
   try {
     requireTechnical(c, "view");
-    const r = requestRow(c);
-    liveLead(db, r.leadId); // szansa w koszu = 404
+    const r0 = requestRow(c);
+    liveLead(db, r0.leadId); // szansa w koszu = 404
+    reconcileRequests(c, [r0.leadId]); // J11: stan prośby/zadania uzgodniony przed odczytem
+    const r = db.select().from(schema.leadProjectRequests).where(eq(schema.leadProjectRequests.id, r0.id)).get() ?? r0;
     return c.json({ success: true, data: requestBrief(r) });
   } catch (error) {
     return fail(c, error);
@@ -490,8 +523,13 @@ app.post("/lead-requests/:rid{[0-9]+}/project", async (c) => {
         .set({ status: "done", projectId, doneBy: user.id, doneAt: new Date().toISOString() })
         .where(eq(schema.leadProjectRequests.id, r.id))
         .run();
-      return { projectId, changed: true };
+      // J11 (a): zrealizowana prośba od razu zamyka zadanie „przygotowanie” w kalendarzu technicznym.
+      const { doneEventIds } = reconcileLeadProjectRequests(tx, lead.id, user);
+      return { projectId, changed: true, doneEventIds };
     });
+    if ("doneEventIds" in result && result.doneEventIds?.length) {
+      publishCalendarChange({ department: "technical", kind: "updated", eventIds: result.doneEventIds, actorUserId: user.id });
+    }
     const r = db.select().from(schema.leadProjectRequests).where(eq(schema.leadProjectRequests.id, r0.id)).get()!;
     return c.json(
       { success: true, data: { project: projectSummaryById(db, result.projectId), request: requestJsons(db, [r])[0] } },
@@ -554,11 +592,32 @@ app.get("/:id{[0-9]+}", async (c) => {
     if (!row) {
       return c.json({ success: false, error: "Projekt nie istnieje" }, 404);
     }
-    return c.json({ success: true, data: { ...row.project, object: joinedObject(row.object) } });
+    return c.json({
+      success: true,
+      data: { ...row.project, object: joinedObject(row.object), dataVersion: stateVersion(row.project.data) },
+    });
   } catch (error) {
     return fail(c, error);
   }
 });
+
+/**
+ * J2 (bughunt 2026-11-J): znacznik wersji STANU projektu (kolumna `data`) do optymistycznej kontroli
+ * współbieżności autozapisu — bez migracji: skrót treści, a nie `updated_at` (ten zmienia też edycja nazwy/
+ * adresu w PUT /:id, która nie koliduje ze stanem designera). Ten sam stan = ten sam znacznik.
+ */
+function stateVersion(data: string | null | undefined): string {
+  // ADV2-D1 (R8): skrót TREŚCI — bez pól widokowych (kadr mapy, podkład, zwinięcia listy; `projectContent`).
+  // Samo przesunięcie mapy nie zmienia wersji, więc nie wywołuje konfliktu u drugiej osoby.
+  return contentVersion(projectContentKey(data));
+}
+function contentVersion(contentKey: string): string {
+  return createHash("sha1").update(contentKey).digest("hex").slice(0, 16);
+}
+/** Znacznik sprzed R8 (sha1 całej kolumny) — karty otwarte przed wdrożeniem wysyłają jeszcze taki `base`. */
+function legacyStateVersion(data: string | null | undefined): string {
+  return createHash("sha1").update(data ?? "").digest("hex").slice(0, 16);
+}
 
 // Edycja metadanych (nazwa / adres / notatki)
 app.put("/:id{[0-9]+}", async (c) => {
@@ -631,6 +690,15 @@ app.put("/:id{[0-9]+}", async (c) => {
 });
 
 // Autozapis stanu z designera — body to pełny obiekt stanu (JSON)
+//
+// J2: `?base=<dataVersion>` (z GET /:id albo poprzedniej odpowiedzi PUT) = wersja, na której designer pracował.
+// Rozjazd z bieżącą → 409 `VERSION_CONFLICT` z aktualnym znacznikiem (designer pyta: wczytaj / nadpisz).
+// Brak `base` (stare karty sprzed poprawki, skrypty) → przyjęte jak dotąd (zgodność wsteczna).
+// J3: stan identyczny z zapisanym (po normalizacji) → 200 bez zapisu i bez ruszania `updated_at`.
+// ADV2-D1 (R8): „identyczny” = ta sama TREŚĆ (bez pól widokowych) — PUT różniący się tylko kadrem/podkładem
+// nic nie zapisuje (ani `updated_at`, ani `dataVersion`) i nigdy nie daje 409. Widok trafia do bazy przy okazji
+// prawdziwej zmiany (designer pamięta go też lokalnie per projekt).
+// J14: `info` ponad limit → 400 `INFO_TOO_LONG` zamiast cichego obcięcia przez sanitizer.
 app.put("/:id{[0-9]+}/data", stateBodyLimit, async (c) => {
   try {
     const { id } = projectFrom(c);
@@ -643,18 +711,63 @@ app.put("/:id{[0-9]+}/data", stateBodyLimit, async (c) => {
     if (typeof state !== "object" || state === null || Array.isArray(state)) {
       return c.json({ success: false, error: "Nieprawidłowy stan projektu" }, 400);
     }
+    const info = (state as Record<string, unknown>).info;
+    if (typeof info === "string" && info.length > TEXT_LIMITS.info) {
+      return c.json(
+        {
+          success: false,
+          code: "INFO_TOO_LONG",
+          limit: TEXT_LIMITS.info,
+          error: `Opis obiektu: maksymalnie ${TEXT_LIMITS.info.toLocaleString("pl-PL")} znaków (jest ${info.length.toLocaleString("pl-PL")}) — skróć opis`,
+        },
+        400
+      );
+    }
+    const baseRaw = c.req.query("base") ?? c.req.header("x-data-version");
+    const base = typeof baseRaw === "string" && /^[0-9a-f]{16}$/.test(baseRaw) ? baseRaw : null;
     // K4-1 (R5): typy pól (liczby, id, kolory, znane klucze) normalizowane na serwerze — każde konto, każdy tryb.
-    const dataJson = JSON.stringify(sanitizeProjectState(state));
-    assertProjectVolume(id, dataJson.length, { replacingData: true });
-    const [project] = await db
-      .update(schema.monitoringProjects)
-      .set({ data: dataJson, updatedAt: new Date().toISOString() })
+    const clean = sanitizeProjectState(state);
+    const dataJson = JSON.stringify(clean);
+    const newKey = JSON.stringify(projectContent(clean));
+    // Odczyt bieżącej wersji i zapis bez `await` pomiędzy — better-sqlite3 jest synchroniczny, więc dwa
+    // równoległe PUT-y nie przeplotą się między sprawdzeniem a zapisem.
+    const cur = db
+      .select({ data: schema.monitoringProjects.data, updatedAt: schema.monitoringProjects.updatedAt })
+      .from(schema.monitoringProjects)
       .where(eq(schema.monitoringProjects.id, id))
-      .returning({ id: schema.monitoringProjects.id });
+      .get();
+    if (!cur) {
+      return c.json({ success: false, error: "Projekt nie istnieje" }, 404);
+    }
+    const curKey = projectContentKey(cur.data);
+    const curVersion = contentVersion(curKey);
+    if (cur.data === dataJson || curKey === newKey) {
+      return c.json({ success: true, dataVersion: curVersion, updatedAt: cur.updatedAt, unchanged: true });
+    }
+    if (base && base !== curVersion && base !== legacyStateVersion(cur.data)) {
+      return c.json(
+        {
+          success: false,
+          code: "VERSION_CONFLICT",
+          error: "Projekt został w międzyczasie zmieniony w innej karcie albo przez inną osobę",
+          dataVersion: curVersion,
+          updatedAt: cur.updatedAt,
+        },
+        409
+      );
+    }
+    assertProjectVolume(id, dataJson.length, { replacingData: true });
+    const updatedAt = new Date().toISOString();
+    const project = db
+      .update(schema.monitoringProjects)
+      .set({ data: dataJson, updatedAt })
+      .where(eq(schema.monitoringProjects.id, id))
+      .returning({ id: schema.monitoringProjects.id })
+      .get();
     if (!project) {
       return c.json({ success: false, error: "Projekt nie istnieje" }, 404);
     }
-    return c.json({ success: true });
+    return c.json({ success: true, dataVersion: contentVersion(newKey), updatedAt });
   } catch (error) {
     return fail(c, error);
   }

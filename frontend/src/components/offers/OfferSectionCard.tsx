@@ -196,7 +196,7 @@ export function OfferSectionCard({
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 onBlur={() => title !== section.title && run(() => onUpdateSection({ title }))}
-                className="h-8 max-w-xs font-medium"
+                className="h-8 max-w-xs font-medium max-md:h-11"
                 aria-label="Tytuł sekcji"
               />
             ) : (
@@ -230,7 +230,7 @@ export function OfferSectionCard({
                       <Input
                         type="number"
                         min="0"
-                        className="h-7 w-16 text-right tabular-nums"
+                        className="h-10 md:h-7 w-16 text-right tabular-nums"
                         value={paramDraft[k] ?? 0}
                         disabled={busy}
                         onChange={(e) =>
@@ -242,7 +242,7 @@ export function OfferSectionCard({
                   <Button
                     size="sm"
                     variant="outline"
-                    className="h-7"
+                    className="h-10 md:h-7"
                     disabled={busy}
                     onClick={() => {
                       if (
@@ -294,7 +294,7 @@ export function OfferSectionCard({
                 <Button
                   size="sm"
                   variant="outline"
-                  className="h-7"
+                  className="h-10 md:h-7"
                   disabled={busy}
                   onClick={() => run(() => onUpdateSection({ variantSelected: true }))}
                 >
@@ -307,7 +307,7 @@ export function OfferSectionCard({
                   <Button
                     size="sm"
                     variant="ghost"
-                    className="h-7"
+                    className="h-10 md:h-7"
                     disabled={busy || items.length === 0}
                     onClick={() => run(onSaveAsPackage)}
                     {...tip("Zapisz tę sekcję jako pakiet wielokrotnego użytku")}
@@ -340,10 +340,14 @@ export function OfferSectionCard({
             </div>
           )}
 
-          {/* --- Pozycje --- */}
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="border-b text-left text-[11px] uppercase tracking-wide text-muted-foreground [&_th]:whitespace-nowrap">
+          {/* --- Pozycje ---
+              H2 (bughunt 2026-11): na telefonie (< md) wiersz tabeli staje się kartą —
+              nazwa w pełnej szerokości (zawijana), pod nią rodzaj / ilość / cena / wartość
+              z podpisami. Tabela z `w-full` + `truncate` dawała kolumnie „Pozycja” 0 px,
+              a cenę i wartość wypychała za prawą krawędź. Desktop bez zmian. */}
+          <div className="overflow-x-auto max-md:overflow-x-visible">
+            <table className="w-full text-sm max-md:block">
+              <thead className="border-b text-left text-[11px] uppercase tracking-wide text-muted-foreground max-md:hidden [&_th]:whitespace-nowrap">
                 <tr>
                   <th className="w-full py-1 pr-2 font-medium">Pozycja</th>
                   <th className="px-2 py-1 font-medium">Rodzaj</th>
@@ -356,10 +360,10 @@ export function OfferSectionCard({
                   {editable && <th className="w-8" />}
                 </tr>
               </thead>
-              <tbody>
+              <tbody className="max-md:block">
                 {items.length === 0 ? (
                   <tr>
-                    <td colSpan={colSpan} className="py-4 text-center text-muted-foreground">
+                    <td colSpan={colSpan} className="py-4 text-center text-muted-foreground max-md:block">
                       Sekcja jest pusta — dodaj pozycję poniżej.
                     </td>
                   </tr>
@@ -374,15 +378,19 @@ export function OfferSectionCard({
                         ? priceAgeWarning(item.priceUpdatedAt, ageKind)
                         : null;
                     return (
-                      <tr key={item.id} className="border-b last:border-0 hover:bg-muted/30">
+                      <tr
+                        key={item.id}
+                        className="border-b last:border-0 hover:bg-muted/30 max-md:flex max-md:flex-wrap max-md:items-center max-md:gap-x-3 max-md:gap-y-1 max-md:py-2"
+                        data-testid="offer-item-row"
+                      >
                         {/* Nazwa i jej metryczki w JEDNEJ linii — druga linia pod
                             każdą pozycją podwajała wysokość sekcji, a „na stanie 72"
                             to informacja poboczna. */}
-                        <td className="max-w-0 py-1 pr-2">
-                          <div className="flex items-center gap-1.5">
+                        <td className="max-w-0 py-1 pr-2 max-md:w-full max-md:max-w-full max-md:basis-full max-md:pr-0">
+                          <div className="flex items-center gap-1.5 max-md:flex-wrap">
                             <span
                               className={cn(
-                                "truncate",
+                                "md:truncate max-md:break-words max-md:font-medium",
                                 item.isOptional && "italic text-muted-foreground"
                               )}
                               title={item.name}
@@ -428,7 +436,7 @@ export function OfferSectionCard({
                             )}
                           </div>
                         </td>
-                        <td className="whitespace-nowrap px-2 py-1 text-xs text-muted-foreground">
+                        <td className="whitespace-nowrap px-2 py-1 text-xs text-muted-foreground max-md:px-0">
                           {editable && item.kind !== "material" ? (
                             /* Cykl pozycji jednym wyborem (QA W1): usługa albo pozycja
                                ręczna może być abonamentem miesięcznym — bez pakietu
@@ -456,7 +464,8 @@ export function OfferSectionCard({
                             OFFER_ITEM_KIND_LABEL[item.kind]
                           )}
                         </td>
-                        <td className="px-2 py-1 text-right">
+                        <td className="px-2 py-1 text-right max-md:px-0">
+                          <span className="mr-1 text-[11px] text-muted-foreground md:hidden">Ilość</span>
                           {editable ? (
                             <Input
                               /* `key` z wartością serwerową: pole jest niekontrolowane
@@ -482,13 +491,15 @@ export function OfferSectionCard({
                             <span className="tabular-nums">{fmtQty(item.qty)}</span>
                           )}
                         </td>
-                        <td className="px-2 py-1 text-xs text-muted-foreground">{item.unit}</td>
+                        <td className="px-2 py-1 text-xs text-muted-foreground max-md:px-0">{item.unit}</td>
                         {showCosts && (
-                          <td className="px-2 py-1 text-right tabular-nums text-muted-foreground">
+                          <td className="px-2 py-1 text-right tabular-nums text-muted-foreground max-md:px-0">
+                            <span className="mr-1 text-[11px] md:hidden">Koszt</span>
                             {fmtPlnOrDash(item.unitCost)}
                           </td>
                         )}
-                        <td className="px-2 py-1 text-right">
+                        <td className="px-2 py-1 text-right max-md:px-0">
+                          <span className="mr-1 text-[11px] text-muted-foreground md:hidden">Cena</span>
                           {editable ? (
                             <Input
                               key={`price-${item.id}-${item.unitPrice}`}
@@ -513,7 +524,7 @@ export function OfferSectionCard({
                         {showCosts && (
                           <td
                             className={cn(
-                              "px-2 py-1 text-right tabular-nums",
+                              "px-2 py-1 text-right tabular-nums max-md:px-0",
                               low ? "font-semibold text-red-600" : "text-muted-foreground"
                             )}
                             title={
@@ -524,15 +535,17 @@ export function OfferSectionCard({
                                   : undefined
                             }
                           >
+                            <span className="mr-1 text-[11px] font-normal text-muted-foreground md:hidden">Marża</span>
                             {low && <AlertTriangle className="mr-1 inline h-3 w-3" />}
                             {fmtPct(margin)}
                           </td>
                         )}
-                        <td className="px-2 py-1 text-right font-medium tabular-nums">
+                        <td className="px-2 py-1 text-right font-medium tabular-nums max-md:ml-auto max-md:px-0">
+                          <span className="mr-1 text-[11px] font-normal text-muted-foreground md:hidden">Wartość</span>
                           {fmtPln(item.lineTotal)}
                         </td>
                         {editable && (
-                          <td className="px-1 py-1">
+                          <td className="px-1 py-1 max-md:px-0">
                             <Button
                               variant="ghost"
                               size="sm"

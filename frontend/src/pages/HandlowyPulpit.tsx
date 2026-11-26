@@ -283,7 +283,7 @@ export function HandlowyPulpit() {
             </CardTitle>
             <Link
               to="/handlowy/aktywnosci"
-              className="text-sm font-medium text-primary hover:underline"
+              className="text-sm font-medium text-primary hover:underline max-md:inline-flex max-md:min-h-[44px] max-md:items-center"
               data-testid="pulpit-agenda-more"
             >
               Wszystkie aktywności
@@ -322,7 +322,7 @@ export function HandlowyPulpit() {
             </CardTitle>
             <Link
               to="/handlowy/leady"
-              className="text-sm font-medium text-primary hover:underline"
+              className="text-sm font-medium text-primary hover:underline max-md:inline-flex max-md:min-h-[44px] max-md:items-center"
               data-testid="pulpit-attention-more"
             >
               Wszystkie szanse
@@ -345,7 +345,7 @@ export function HandlowyPulpit() {
                     <div className="min-w-0 flex-1">
                       <Link
                         to={leadHref(lead.id)}
-                        className="block truncate text-sm font-medium hover:underline"
+                        className="block truncate text-sm font-medium hover:underline max-md:py-3"
                       >
                         {lead.title}
                       </Link>
@@ -369,6 +369,7 @@ export function HandlowyPulpit() {
                       <Button
                         variant="outline"
                         size="sm"
+                        className="max-md:h-11"
                         data-testid={`pulpit-attention-plan-${lead.id}`}
                         {...tip("Zaplanuj następny krok dla tej szansy")}
                         onClick={() =>

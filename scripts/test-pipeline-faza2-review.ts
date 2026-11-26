@@ -189,6 +189,15 @@ function objectWith(
   return db.select().from(schema.objects).where(eq(schema.objects.id, o.id)).get()!;
 }
 const objRow = (id: number) => db.select().from(schema.objects).where(eq(schema.objects.id, id)).get()!;
+/**
+ * bughunt-11 I6 (Ekipa A2): cache flag (`has_*`, `camera_count`) to stan „na dziś” — zmiana od
+ * 2027-01-01 wprowadzona wcześniej (`confirmEarly`) wchodzi do cache w dniu startu (sync dzienny).
+ * `objAt` = obiekt po syncu z tego dnia (zmiana „dojrzała”).
+ */
+const objAt = (id: number, day = "2027-01-01") => {
+  syncObjectServiceFlags(db, id, day);
+  return objRow(id);
+};
 const leadDb = (id: number) => db.select().from(schema.leads).where(eq(schema.leads.id, id)).get()!;
 const periodsOf = (id: number) => db.select().from(schema.objectServices).where(eq(schema.objectServices.objectId, id)).all();
 const histOf = (id: number) => db.select().from(schema.objectHistory).where(eq(schema.objectHistory.objectId, id)).all();
@@ -289,7 +298,7 @@ try {
   const rozW = await A("POST", `/leads/${roz.data.id}/win`, { noOffer: true, serviceStartDate: "2027-01-01", cameraCount: 4, monthlyAmount: 100, contractLengthMonths: 12 });
   ok("K2-1p: rozbudowa u klienta B → 201 (zlecenie), kartoteka obiektu bez zmian", rozW.status === 201 && rozW.data.mode === "order" && objRow(oB2.id).cameraCount === 2, rozW);
   ok("K2-1q: kontakty szansy nie przepięte do klienta B", db.select().from(schema.contacts).where(eq(schema.contacts.leadId, roz.data.id)).all().every((c) => c.contractorId === null && c.objectId === null));
-  ok("K2-1r: handlowiec nie wprowadza do kartoteki (apply-to-object) → 403", (await A("POST", `/orders/${rozW.data.orderId}/apply-to-object`)).status === 403);
+  ok("K2-1r: handlowiec nie wprowadza do kartoteki (apply-to-object) → 403", (await A("POST", `/orders/${rozW.data.orderId}/apply-to-object`, { confirmEarly: true } /* bughunt-11 I6 */)).status === 403);
 
   // =========================================================================
   // D-1. Pinezka
@@ -307,13 +316,14 @@ try {
   // =========================================================================
   const oR = objectWith(cA.id, "Obiekt wyścig", spA.id, [{ service: "kamery", cameraCount: 8 }], { monthlyZdw: 400 });
   const race = await A("POST", "/leads", { title: `${PREFIX} Wyścig`, contractorId: cA.id, objectId: oR.id, kind: "odnowienie", contact: person });
-  const mk = (cams: number) => ({ noOffer: true, serviceStartDate: "2026-12-01", contractLengthMonths: 12, monthlyAmount: 400 + cams, cameraCount: cams, objectServices: [{ service: "kamery", startDate: "2026-12-01", cameraCount: cams }] });
+  // bughunt-11 G7: odnowienie nie zwiększa liczby kamer — wyścig na samej kwocie (8 kamer bez zmian).
+  const mk = (n: number) => ({ noOffer: true, serviceStartDate: "2026-12-01", contractLengthMonths: 12, monthlyAmount: 400 + n, cameraCount: 8, objectServices: [{ service: "kamery", startDate: "2026-12-01", cameraCount: 8 }] });
   // [R4] Wartości spoza oferty → konto z `objects: edit` (MGRX widzi wszystkie szanse).
   const [r1, r2] = await Promise.all([MGRX("POST", `/leads/${race.data.id}/win`, mk(12)), MGRX("POST", `/leads/${race.data.id}/win`, mk(16))]);
   const st = [r1.status, r2.status].sort();
   const camSum = periodsOf(oR.id).filter((p) => p.service === "kamery").reduce((s, p) => s + (p.cameraCount ?? 0), 0);
   ok("W2-2a: dwie równoległe wygrane → 201 + 409", st[0] === 201 && st[1] === 409, [r1.status, r1.error, r2.status, r2.error]);
-  ok("W2-2b: obiekt: jedna zmiana (kamery 12 albo 16, nie 20+), 1 wpis historii", (camSum === 12 || camSum === 16) && objRow(oR.id).cameraCount === camSum && histOf(oR.id).length === 1, { camSum, h: histOf(oR.id).length });
+  ok("W2-2b: obiekt: jedna zmiana (ZDW 412 albo 416, kamery bez zmian), 1 wpis historii", (objRow(oR.id).monthlyZdw === 412 || objRow(oR.id).monthlyZdw === 416) && camSum === 8 && histOf(oR.id).length === 1, { camSum, zdw: objRow(oR.id).monthlyZdw, h: histOf(oR.id).length });
 
   // =========================================================================
   // W2-3. Odnowienie przedłuża okresy
@@ -325,8 +335,9 @@ try {
   const renE = await A("POST", "/leads", { title: `${PREFIX} Odnowienie z końcem`, contractorId: cA.id, objectId: oE.id, kind: "odnowienie", contact: person });
   const renEWin = await MGRX("POST", `/leads/${renE.data.id}/win`, { noOffer: true, serviceStartDate: "2027-01-01", contractLengthMonths: 24, monthlyAmount: 350 });
   const pe = periodsOf(oE.id);
-  ok("W2-3a: odnowienie → 201, koniec umowy 2028-12-31", renEWin.status === 201 && objRow(oE.id).expectedEndDate === "2028-12-31", renEWin);
-  ok("W2-3b: okres kamer przedłużony do nowego końca umowy", pe.some((p) => p.service === "kamery" && p.endDate === "2028-12-31"), pe);
+  // bughunt-11 G3: jedna reguła końca umowy (start + N mies., jak formularz zleceń) — 2027-01-01 + 24 = 2029-01-01.
+  ok("W2-3a: odnowienie → 201, koniec umowy 2029-01-01", renEWin.status === 201 && objRow(oE.id).expectedEndDate === "2029-01-01", renEWin);
+  ok("W2-3b: okres kamer przedłużony do nowego końca umowy", pe.some((p) => p.service === "kamery" && p.endDate === "2029-01-01"), pe);
   ok("W2-3c: okres zakończony wcześniej (SSWiN 2025-06-30) nietknięty", pe.some((p) => p.service === "sswin" && p.endDate === "2025-06-30"), pe);
   ok("W2-3d: historia obiektu wspomina przedłużenie", histOf(oE.id).some((h) => /przedłużone/.test(h.description ?? "")), histOf(oE.id).map((h) => h.description));
 
@@ -345,37 +356,39 @@ try {
   const x1 = await rozWin(oW.id, "roz 12", 12, 550, ["kd"]);
   const x2 = await rozWin(oW.id, "roz 10", 10, 500, ["kd"]);
   ok("W2-1a0: obie wygrane → 201, migawka z objectId", x1.status === 201 && x2.status === 201 && x1.data.changes.objectId === oW.id, [x1.status, x2.status, x1.data?.changes?.objectId]);
-  const a1 = await OFFICE("POST", `/orders/${x1.data.orderId}/apply-to-object`);
-  ok("W2-1a1: pierwsze wprowadzenie (migawka aktualna) → 200: 12 kamer, KD", a1.status === 200 && objRow(oW.id).cameraCount === 12 && objRow(oW.id).hasKd === true, a1);
-  const a2 = await OFFICE("POST", `/orders/${x2.data.orderId}/apply-to-object`);
+  const a1 = await OFFICE("POST", `/orders/${x1.data.orderId}/apply-to-object`, { confirmEarly: true } /* bughunt-11 I6 */);
+  const oWtoday = objRow(oW.id);
+  ok("W2-1a1-I6: [A2] dziś (przed 2027-01-01) cache bez zmian: 8 kamer, bez KD", oWtoday.cameraCount === 8 && oWtoday.hasKd === false, oWtoday);
+  ok("W2-1a1: pierwsze wprowadzenie (migawka aktualna) → 200: 12 kamer, KD (od dnia startu)", a1.status === 200 && objAt(oW.id).cameraCount === 12 && objAt(oW.id).hasKd === true, a1);
+  const a2 = await OFFICE("POST", `/orders/${x2.data.orderId}/apply-to-object`, { confirmEarly: true } /* bughunt-11 I6 */);
   ok("W2-1a2: drugie → 409 SNAPSHOT_STALE z aktualnym stanem, nową różnicą i tokenem", a2.status === 409 && a2.code === "SNAPSHOT_STALE" && a2.current?.cameraCount === 12 && typeof a2.stateToken === "string" &&
     !a2.changes.ops.some((o: { op: string }) => o.op === "add" || o.op === "cameras") && a2.changes.after.monthlyZdw === 500, a2);
-  const a2bad = await OFFICE("POST", `/orders/${x2.data.orderId}/apply-to-object`, { confirmCurrent: true, stateToken: "0000" });
+  const a2bad = await OFFICE("POST", `/orders/${x2.data.orderId}/apply-to-object`, { confirmEarly: true, confirmCurrent: true, stateToken: "0000" });
   ok("W2-1a3: potwierdzenie ze złym tokenem → 409, kartoteka bez zmian", a2bad.status === 409 && objRow(oW.id).monthlyZdw === 550, a2bad);
   // [R4, D3-9] ZDW 550 → 500 to obniżka — bez `confirmReductions` 409 REDUCTIONS_NEED_CONFIRM.
-  const a2red = await OFFICE("POST", `/orders/${x2.data.orderId}/apply-to-object`, { confirmCurrent: true, stateToken: a2.stateToken });
+  const a2red = await OFFICE("POST", `/orders/${x2.data.orderId}/apply-to-object`, { confirmEarly: true, confirmCurrent: true, stateToken: a2.stateToken });
   ok("W2-1a3b: [R4] obniżka ZDW 550 → 500 → 409 REDUCTIONS_NEED_CONFIRM, kartoteka bez zmian", a2red.status === 409 && a2red.code === "REDUCTIONS_NEED_CONFIRM" && objRow(oW.id).monthlyZdw === 550, a2red);
-  const a2ok = await OFFICE("POST", `/orders/${x2.data.orderId}/apply-to-object`, { confirmCurrent: true, stateToken: a2.stateToken, confirmReductions: true });
+  const a2ok = await OFFICE("POST", `/orders/${x2.data.orderId}/apply-to-object`, { confirmEarly: true, confirmCurrent: true, stateToken: a2.stateToken, confirmReductions: true });
   const kdCount = periodsOf(oW.id).filter((p) => p.service === "kd").length;
-  ok("W2-1a4: potwierdzone → 200: 12 kamer (nie 14), jeden okres KD, ZDW 500", a2ok.status === 200 && objRow(oW.id).cameraCount === 12 && kdCount === 1 && objRow(oW.id).monthlyZdw === 500, { a2ok, cams: objRow(oW.id).cameraCount, kdCount });
+  ok("W2-1a4: potwierdzone → 200: 12 kamer (nie 14), jeden okres KD, ZDW 500", a2ok.status === 200 && objAt(oW.id).cameraCount === 12 && kdCount === 1 && objRow(oW.id).monthlyZdw === 500, { a2ok, cams: objRow(oW.id).cameraCount, kdCount });
 
   // (b) obiekt bez kamer, dwa zlecenia „dodaj kamery”: 4 i 6 → 6
   const oS = objectWith(cA.id, "Obiekt SSWiN", spA.id, [{ service: "sswin" }], { monthlyZdw: 200 });
   const y1 = await rozWin(oS.id, "kam4", 4, 300);
   const y2 = await rozWin(oS.id, "kam6", 6, 300);
-  await OFFICE("POST", `/orders/${y1.data.orderId}/apply-to-object`);
-  const b2 = await OFFICE("POST", `/orders/${y2.data.orderId}/apply-to-object`);
-  const b2ok = await OFFICE("POST", `/orders/${y2.data.orderId}/apply-to-object`, { confirmCurrent: true, stateToken: b2.stateToken });
-  ok("W2-1b: 4 potem 6 kamer → 409, po potwierdzeniu +2 → 6 kamer (nie 10)", b2.status === 409 && b2ok.status === 200 && objRow(oS.id).cameraCount === 6, { b2: b2.status, cams: objRow(oS.id).cameraCount });
+  await OFFICE("POST", `/orders/${y1.data.orderId}/apply-to-object`, { confirmEarly: true } /* bughunt-11 I6 */);
+  const b2 = await OFFICE("POST", `/orders/${y2.data.orderId}/apply-to-object`, { confirmEarly: true } /* bughunt-11 I6 */);
+  const b2ok = await OFFICE("POST", `/orders/${y2.data.orderId}/apply-to-object`, { confirmEarly: true, confirmCurrent: true, stateToken: b2.stateToken });
+  ok("W2-1b: 4 potem 6 kamer → 409, po potwierdzeniu +2 → 6 kamer (nie 10)", b2.status === 409 && b2ok.status === 200 && objAt(oS.id).cameraCount === 6, { b2: b2.status, cams: objRow(oS.id).cameraCount });
 
   // (c) ręczna zmiana biura (OFI, dzierżawa) między wygraną a wprowadzeniem
   const o3 = objectWith(cA.id, "Obiekt 3", spA.id, [{ service: "kamery", cameraCount: 2 }], { monthlyZdw: 100, monthlyOfi: 50 });
   const w3 = await rozWin(o3.id, "roz3", 4, 250);
   db.update(schema.objects).set({ monthlyOfi: 80, monthlyRental: 40 }).where(eq(schema.objects.id, o3.id)).run();
-  const c3 = await OFFICE("POST", `/orders/${w3.data.orderId}/apply-to-object`);
-  const c3ok = await OFFICE("POST", `/orders/${w3.data.orderId}/apply-to-object`, { confirmCurrent: true, stateToken: c3.stateToken });
+  const c3 = await OFFICE("POST", `/orders/${w3.data.orderId}/apply-to-object`, { confirmEarly: true } /* bughunt-11 I6 */);
+  const c3ok = await OFFICE("POST", `/orders/${w3.data.orderId}/apply-to-object`, { confirmEarly: true, confirmCurrent: true, stateToken: c3.stateToken });
   ok("W2-1c: ręczne OFI 80 i dzierżawa 40 zostają, zmienia się tylko linia ze zlecenia", c3.status === 409 && c3ok.status === 200 && objRow(o3.id).monthlyOfi === 80 && objRow(o3.id).monthlyRental === 40 &&
-    objRow(o3.id).monthlyZdw === w3.data.changes.after.monthlyZdw && objRow(o3.id).cameraCount === 4, { c3: c3.status, obj: objRow(o3.id), after: w3.data?.changes?.after });
+    objRow(o3.id).monthlyZdw === w3.data.changes.after.monthlyZdw && objAt(o3.id).cameraCount === 4, { c3: c3.status, obj: objRow(o3.id), after: w3.data?.changes?.after });
 
   // (d) PUT /orders zmienia obiekt po wygranej → 409, wprowadzenie dopiero po potwierdzeniu
   const o4 = objectWith(cA.id, "Obiekt 4", spA.id, [{ service: "kamery", cameraCount: 2 }], { monthlyZdw: 100 });
@@ -383,11 +396,11 @@ try {
   const w4 = await rozWin(o4.id, "roz4", 5, 150);
   const ord4 = db.select().from(schema.orders).where(eq(schema.orders.id, w4.data.orderId)).get()!;
   const put4 = await OFFICE("PUT", `/orders/${ord4.id}`, { objectId: o5.id, expectedUpdatedAt: ord4.updatedAt });
-  const d4 = await OFFICE("POST", `/orders/${ord4.id}/apply-to-object`);
+  const d4 = await OFFICE("POST", `/orders/${ord4.id}/apply-to-object`, { confirmEarly: true } /* bughunt-11 I6 */);
   ok("W2-1d1: zlecenie przepięte na inny obiekt → apply 409 (powód: inny obiekt), obiekt 5 bez zmian", put4.status === 200 && d4.status === 409 && (d4.reasons ?? []).some((r: string) => /inny obiekt/.test(r)) &&
     objRow(o5.id).monthlyZdw === 999 && periodsOf(o5.id).length === 1, { put4: put4.status, d4 });
-  const d4ok = await OFFICE("POST", `/orders/${ord4.id}/apply-to-object`, { confirmCurrent: true, stateToken: d4.stateToken, confirmReductions: true });
-  ok("W2-1d2: po potwierdzeniu — na AKTUALNY obiekt zlecenia", d4ok.status === 200 && d4ok.data.objectId === o5.id && objRow(o5.id).hasCameras === true, d4ok);
+  const d4ok = await OFFICE("POST", `/orders/${ord4.id}/apply-to-object`, { confirmEarly: true, confirmCurrent: true, stateToken: d4.stateToken, confirmReductions: true });
+  ok("W2-1d2: po potwierdzeniu — na AKTUALNY obiekt zlecenia", d4ok.status === 200 && d4ok.data.objectId === o5.id && objAt(o5.id).hasCameras === true, d4ok);
   ok("D-7: apply-to-object podbija orders.updated_at", db.select().from(schema.orders).where(eq(schema.orders.id, ord4.id)).get()!.updatedAt !== ord4.updatedAt);
 
   // =========================================================================
@@ -412,8 +425,8 @@ try {
   const gRoz = await A("POST", "/leads", { title: `${PREFIX} Rozbudowa o GI`, contractorId: cA.id, objectId: oG.id, kind: "rozbudowa", services: ["kamery", "gi"], cameraCount: 4, contractMonths: 12, serviceStartDate: "2027-01-01", contact: person });
   const gRozWin = await A("POST", `/leads/${gRoz.data.id}/win`, { noOffer: true, monthlyAmount: 600, monthlyGi: 200 });
   ok("W2-4d: rozbudowa o GI: było → będzie ZDW 400 (bez zmian), GI 200 (nie 600 na ZDW)", gRozWin.status === 201 && gRozWin.data.changes.after.monthlyZdw === 400 && gRozWin.data.changes.after.monthlyGi === 200, gRozWin.data?.changes ?? gRozWin);
-  const gApply = await OFFICE("POST", `/orders/${gRozWin.data.orderId}/apply-to-object`);
-  ok("W2-4e: po wprowadzeniu: monthly_gi 200, okres gi", gApply.status === 200 && objRow(oG.id).monthlyGi === 200 && objRow(oG.id).hasGi === true, gApply);
+  const gApply = await OFFICE("POST", `/orders/${gRozWin.data.orderId}/apply-to-object`, { confirmEarly: true } /* bughunt-11 I6 */);
+  ok("W2-4e: po wprowadzeniu: monthly_gi 200, okres gi", gApply.status === 200 && objRow(oG.id).monthlyGi === 200 && objAt(oG.id).hasGi === true, gApply);
 
   // =========================================================================
   // D-3. Technik bez handlowy/* a etap szansy / oferta innego klienta
@@ -429,7 +442,7 @@ try {
   ok("D-3b: handlowiec prowadzący szansę → etap „oferta”", aOff.status === 201 && leadDb(tLead.data.id).stage === "oferta", leadDb(tLead.data.id).stage);
   const cT = contractor("Klient technika", null);
   const tOwn = await T("POST", "/offers", { contractorId: cT.id, clientNip: cT.nip, clientName: cT.name, site: `${PREFIX} oferta T` });
-  const leadOfB = await B("POST", "/leads", { title: `${PREFIX} Szansa B`, prospectName: `${PREFIX} PB`, prospectNip: freshNip(), prospectPhone: "600" });
+  const leadOfB = await B("POST", "/leads", { title: `${PREFIX} Szansa B`, prospectName: `${PREFIX} PB`, prospectNip: freshNip(), prospectPhone: "600100200" /* bughunt-11 G10 */ });
   const tMove = await T("PUT", `/offers/${tOwn.data.id}`, { leadId: leadOfB.data.id });
   ok("D-3c: przepięcie oferty klienta T na szansę innego klienta → 400", tOwn.status === 201 && tMove.status === 400, tMove);
 

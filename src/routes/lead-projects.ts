@@ -25,20 +25,23 @@ import { logActivity } from "../lib/activity-log.js";
 import { touchLead } from "../lib/sales-leads.js";
 import { zonedToday } from "../lib/tz.js";
 import { getCompanyConfig } from "../lib/company-config.js";
-import { expandPackage, parsePackageParams } from "../lib/offer-packages.js";
+import { parsePackageParams } from "../lib/offer-packages.js";
 import { CALENDAR_ENTITY, createEvent, parseInput } from "../lib/calendar-mutations.js";
 import { publishCalendarChange } from "../lib/calendar-live.js";
 import { SERVICE_LABELS, type ServiceKey } from "../lib/service-registry.js";
 import { isRealDate } from "../lib/term-limits.js";
-import { attachDefaultTextsSync, nextOfferNumberSync, priceSourceSync } from "./offers.js";
+import { attachDefaultTextsSync, nextOfferNumberSync, priceSourceSync, syncLeadEstimateFromOffers } from "./offers.js";
 import {
   assertLeadReadyForProject,
   createProjectForLead,
   latestRequest,
-  leadBrief,
   leadProjects,
   liveLead,
   pendingRequest,
+  projectRequestDescription,
+  projectRequestEventFields,
+  reconcileLeadProjectRequests,
+  expandProjectPackage,
   projectPackageParams,
   projectReadiness,
   projectStats,
@@ -122,6 +125,12 @@ function cctvPackages() {
 app.get("/:id{[0-9]+}/projects", (c) => {
   try {
     const lead = leadFor(c);
+    // J11 (bughunt 2026-11): prośba z anulowanym/usuniętym zadaniem → zamknięta, prośba
+    // zrealizowana → zadanie „wykonane” (uzgodnienie leniwe — przy odczycie karty).
+    const rec = db.transaction((tx) => reconcileLeadProjectRequests(tx, lead.id, getUser(c)));
+    if (rec.doneEventIds.length) {
+      publishCalendarChange({ department: "technical", kind: "updated", eventIds: rec.doneEventIds, actorUserId: getUser(c)?.id ?? null });
+    }
     const req = latestRequest(db, lead.id);
     const packages = cctvPackages();
     return c.json({
@@ -191,26 +200,6 @@ function isoPlusDays(iso: string, days: number): string {
   return d.toISOString().slice(0, 10);
 }
 
-function requestDescription(lead: typeof schema.leads.$inferSelect, requestId: number, note: string | null): string {
-  const b = leadBrief(db, lead);
-  const where = [b.address, b.city].filter(Boolean).join(", ");
-  const services = b.services.map((s) => SERVICE_LABELS[s as ServiceKey] ?? s).join(", ");
-  return [
-    `Prośba o projekt CCTV #${requestId} — szansa #${lead.id} „${lead.title}”.`,
-    b.clientName ? `Klient: ${b.clientName}${b.clientNip ? ` (NIP ${b.clientNip})` : ""}` : null,
-    b.objectName ? `Obiekt: ${b.objectName}` : null,
-    where ? `Adres: ${where}` : null,
-    b.mapsUrl ? `Mapa: ${b.mapsUrl}` : null,
-    services ? `Usługi: ${services}` : null,
-    b.cameraCount != null ? `Kamery (szacunek handlowca): ${b.cameraCount}` : null,
-    b.salespersonName ? `Handlowiec: ${b.salespersonName}` : null,
-    note ? `\nNotatka: ${note}` : null,
-    `\nProjekt zakłada się w Projektach CCTV → „Prośby o projekt”.`,
-  ]
-    .filter(Boolean)
-    .join("\n");
-}
-
 app.post("/:id{[0-9]+}/project-request", async (c) => {
   try {
     const user = getUser(c);
@@ -232,6 +221,8 @@ app.post("/:id{[0-9]+}/project-request", async (c) => {
     const { requestId, eventId } = db.transaction((tx) => {
       const lead = liveLead(tx, lead0.id);
       assertLeadReadyForProject(tx, lead);
+      // J11: prośba, której zadanie anulowano/usunięto, nie blokuje nowej (409 REQUEST_PENDING).
+      reconcileLeadProjectRequests(tx, lead.id, user);
       if (pendingRequest(tx, lead.id)) {
         throw new GateError(409, "Prośba o projekt już czeka na dział techniczny", { code: "REQUEST_PENDING" });
       }
@@ -263,7 +254,6 @@ app.post("/:id{[0-9]+}/project-request", async (c) => {
         .values({ leadId: lead.id, note, dueDate, status: "pending", requestedBy: user.id })
         .returning()
         .get();
-      const b = leadBrief(tx, lead);
       /*
        * Zadanie w kalendarzu TECHNICZNYM: typ `przygotowanie` (praca biurowa przed
        * wyjazdem — bez realizacji, protokołu i rozliczenia), cały dzień, BEZ technika
@@ -274,9 +264,8 @@ app.post("/:id{[0-9]+}/project-request", async (c) => {
       const input = parseInput({
         department: "technical",
         type: "przygotowanie",
-        title: `Projekt CCTV: ${lead.title}`.slice(0, 300),
-        description: requestDescription(lead, req.id, note),
-        location: [b.address, b.city].filter(Boolean).join(", ") || null,
+        ...projectRequestEventFields(tx, lead),
+        description: projectRequestDescription(tx, lead, req.id, note),
         startAt: dueDate ?? zonedToday(),
         allDay: true,
         objectId: lead.objectId ?? null,
@@ -429,7 +418,16 @@ app.post("/:id{[0-9]+}/offer-from-project", async (c) => {
       attachDefaultTextsSync(tx, offer.id);
 
       let warning: string | null = null;
-      if (packageId != null) {
+      const warnings: string[] = [];
+      if (packageId != null && cameras === 0) {
+        // J4 (bughunt 2026-11): projekt bez kamer NIE rozwija pakietu — `min: 1` dawał pozycje
+        // (w tym abonament) dla 1 kamery, a odpowiedź twierdziła „oferta bez sekcji CCTV”.
+        const pkg = tx.select().from(schema.offerPackages).where(eq(schema.offerPackages.id, packageId)).get();
+        if (!pkg || !pkg.active) throw new ApiError(404, "Nie znaleziono pakietu");
+        if (pkg.category !== "cctv") {
+          throw new GateError(400, "Do oferty z projektu CCTV wybierz pakiet CCTV", { code: "PACKAGE_NOT_CCTV" });
+        }
+      } else if (packageId != null) {
         const pkg = tx.select().from(schema.offerPackages).where(eq(schema.offerPackages.id, packageId)).get();
         if (!pkg || !pkg.active) throw new ApiError(404, "Nie znaleziono pakietu");
         // D3-4 (R4): projekt CCTV → wyłącznie pakiet CCTV (lista `packages` w GET też jest tylko CCTV).
@@ -442,7 +440,9 @@ app.post("/:id{[0-9]+}/offer-from-project", async (c) => {
           .where(eq(schema.offerPackageItems.packageId, packageId))
           .all();
         const { values } = getCompanyConfig();
-        const expanded = expandPackage(pkg, pkgItems, params, priceSourceSync(tx, values.warehouseMarkup));
+        // J4: bez cichego ucinania widełek — abonament dla rzeczywistej liczby, ostrzeżenia w `warnings`.
+        const expanded = expandProjectPackage(pkg, pkgItems, params, priceSourceSync(tx, values.warehouseMarkup));
+        warnings.push(...expanded.warnings);
         if (expanded.missingPrices.length) {
           throw new GateError(
             400,
@@ -489,6 +489,7 @@ app.post("/:id{[0-9]+}/offer-from-project", async (c) => {
         }
       }
       if (cameras === 0) warning = "Projekt nie ma jeszcze kamer — oferta powstała bez sekcji CCTV";
+      if (warning) warnings.unshift(warning);
 
       // Liczba kamer na szansę — tylko gdy handlowiec jej jeszcze nie wpisał.
       if (cameras > 0 && lead.cameraCount == null) {
@@ -530,8 +531,15 @@ app.post("/:id{[0-9]+}/offer-from-project", async (c) => {
       // Jak POST /offers {leadId}: oferta przesuwa szansę na „oferta”, gdy bramka przechodzi.
       // Trasa jest za `handlowy/leady: edit`, a szansa jest widoczna (leadFor) — D-3 spełnione.
       autoAdvanceToOffer(tx, lead.id, user);
-      return { offer: { id: offer.id, number: offer.number }, params, warning };
+      // `warning` (pierwsze ostrzeżenie, zgodność z frontem Fazy 3) + pełna lista `warnings` (J4).
+      return { offer: { id: offer.id, number: offer.number }, params, warning: warnings[0] ?? null, warnings };
     });
+    // H1 (bughunt 2026-11): kwoty nowej oferty → wartość szansy (lejek, MRR).
+    try {
+      syncLeadEstimateFromOffers(db, lead0.id, { changedOfferIds: new Set([result.offer.id]), user });
+    } catch (e) {
+      console.error("[oferty] synchronizacja kwot szansy z oferty z projektu: błąd", e);
+    }
     return c.json({ success: true, data: result }, 201);
   } catch (error) {
     return fail(c, error, "oferty z projektu");

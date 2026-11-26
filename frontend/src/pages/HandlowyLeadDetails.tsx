@@ -108,6 +108,7 @@ import {
   fmtRange,
   fmtRelative,
   fmtTimestamp,
+  camerasCount,
   initials,
   pillClass,
 } from "@/lib/calendar-labels";
@@ -450,7 +451,18 @@ export function HandlowyLeadDetails() {
     ) : null;
 
   /** Pozycje „⋯” — na telefonie także to, czego nie zmieścił dolny pasek. */
-  const moreItems: { key: string; label: string; icon: LucideIcon; onClick: () => void; destructive?: boolean; mobileOnly?: boolean }[] = [
+  /*
+   * G12 (bughunt 2026-11, ekipa A): wygranej ze zleceniem albo z zapisanymi na obiekcie
+   * nowymi warunkami nie da się wyrzucić do kosza (409 `LEAD_HAS_ORDER`) — pozycja
+   * zostaje, ale nieaktywna i z powodem, zamiast błędu po kliknięciu.
+   */
+  const deleteBlocked =
+    hasOrder
+      ? `Szansa ma zlecenie${lead.orderNumber ? ` ${lead.orderNumber}` : ""} — najpierw usuń zlecenie`
+      : lead.stage === "wygrany" && lead.kind === "odnowienie"
+        ? "Nowe warunki z tej szansy są zapisane na obiekcie — wygranej nie usuwa się"
+        : null;
+  const moreItems: { key: string; label: string; icon: LucideIcon; onClick: () => void; destructive?: boolean; mobileOnly?: boolean; disabledReason?: string | null }[] = [
     { key: "move", label: "Przenieś do…", icon: ArrowRightLeft, onClick: () => setMoveOpen(true) },
     ...(primary?.key !== "offer" ? [{ key: "offer", label: "Nowa oferta", icon: FilePlus2, onClick: newOffer, mobileOnly: true }] : []),
     ...(canWin && primary?.key !== "win" && primary?.key !== "resume"
@@ -458,7 +470,7 @@ export function HandlowyLeadDetails() {
       : []),
     ...(!closed ? [{ key: "lost", label: "Przegrana…", icon: XCircle, onClick: () => setLostOpen(true), mobileOnly: true }] : []),
     { key: "edit", label: "Edytuj szansę", icon: Pencil, onClick: () => setEditOpen(true) },
-    { key: "delete", label: "Usuń szansę (kosz)", icon: Trash2, onClick: () => void removeLead(), destructive: true },
+    { key: "delete", label: "Usuń szansę (kosz)", icon: Trash2, onClick: () => void removeLead(), destructive: true, disabledReason: deleteBlocked },
   ];
 
   return (
@@ -732,12 +744,12 @@ export function HandlowyLeadDetails() {
                   {(lead.prospectPhone || lead.prospectEmail) && (
                     <p className="flex flex-wrap gap-x-3 text-xs">
                       {lead.prospectPhone && (
-                        <a href={`tel:${lead.prospectPhone}`} className="inline-flex min-h-[32px] items-center gap-1 text-primary hover:underline">
+                        <a href={`tel:${lead.prospectPhone}`} className="inline-flex min-h-[32px] items-center gap-1 text-primary hover:underline max-md:min-h-[44px]">
                           <Phone className="h-3 w-3" /> {lead.prospectPhone}
                         </a>
                       )}
                       {lead.prospectEmail && (
-                        <a href={`mailto:${lead.prospectEmail}`} className="inline-flex min-h-[32px] items-center gap-1 text-primary hover:underline">
+                        <a href={`mailto:${lead.prospectEmail}`} className="inline-flex min-h-[32px] items-center gap-1 text-primary hover:underline max-md:min-h-[44px]">
                           <Mail className="h-3 w-3" /> {lead.prospectEmail}
                         </a>
                       )}
@@ -888,9 +900,12 @@ export function HandlowyLeadDetails() {
               <Section icon={ClipboardList} title="Zlecenie" id="lead-order">
                 {lead.orders.length === 0 ? (
                   <p className="text-sm text-muted-foreground">
-                    {closed
-                      ? "Zlecenia nie ma."
-                      : "Zlecenie powstaje razem z wygraną — „Wygrana — utwórz zlecenie” wypełni je z oferty i szansy."}
+                    {/* H9 (bughunt 2026-11): odnowienie NIE tworzy zlecenia (decyzja właściciela). */}
+                    {lead.kind === "odnowienie"
+                      ? "Odnowienie nie tworzy zlecenia — wygrana zapisze nowe warunki prosto na obiekcie (wpis w historii obiektu)."
+                      : closed
+                        ? "Zlecenia nie ma."
+                        : "Zlecenie powstaje razem z wygraną — „Wygrana — utwórz zlecenie” wypełni je z oferty i szansy."}
                   </p>
                 ) : (
                   <ul className="space-y-1.5 text-sm">
@@ -1128,19 +1143,27 @@ export function HandlowyLeadDetails() {
               <button
                 key={it.key}
                 type="button"
+                disabled={!!it.disabledReason}
                 onClick={() => {
                   setMoreOpen(false);
                   it.onClick();
                 }}
                 data-testid={`lead-more-${it.key}`}
                 className={cn(
-                  "flex h-12 w-full items-center gap-3 rounded-md border px-3 text-left text-sm hover:bg-muted",
+                  "flex min-h-12 w-full items-center gap-3 rounded-md border px-3 py-1.5 text-left text-sm hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-transparent",
                   it.mobileOnly && "md:hidden",
                   it.destructive && "text-destructive"
                 )}
               >
                 <it.icon className="h-4 w-4 shrink-0" aria-hidden />
-                {it.label}
+                <span className="min-w-0">
+                  {it.label}
+                  {it.disabledReason && (
+                    <span className="block text-xs text-muted-foreground" data-testid={`lead-more-${it.key}-reason`}>
+                      {it.disabledReason}
+                    </span>
+                  )}
+                </span>
               </button>
             ))}
           </div>
@@ -1304,7 +1327,7 @@ function ObjectFacts({ lead, canSeeObjects }: { lead: LeadDetail; canSeeObjects:
           {o.services.length > 0 && <span>{o.services.map((s) => serviceLabel(s)).join(", ")}</span>}
           {o.cameraCount != null && o.cameraCount > 0 && (
             <span className="inline-flex items-center gap-0.5">
-              <Camera className="h-3 w-3" /> {o.cameraCount} kamer
+              <Camera className="h-3 w-3" /> {camerasCount(o.cameraCount)}
             </span>
           )}
           {o.monthlyTotal != null && o.monthlyTotal > 0 && <span>abonament {formatCurrency(o.monthlyTotal)}/mies.</span>}
@@ -1316,7 +1339,7 @@ function ObjectFacts({ lead, canSeeObjects }: { lead: LeadDetail; canSeeObjects:
             href={o.mapsUrl ?? `https://www.google.com/maps?q=${o.lat},${o.lng}`}
             target="_blank"
             rel="noreferrer"
-            className="inline-flex min-h-[32px] items-center gap-1 text-xs text-primary hover:underline"
+            className="inline-flex min-h-[44px] items-center gap-1 text-xs text-primary hover:underline sm:min-h-[32px]"
           >
             <MapPin className="h-3 w-3" /> Pokaż na mapie
           </a>
@@ -1359,7 +1382,7 @@ function ObjectFacts({ lead, canSeeObjects }: { lead: LeadDetail; canSeeObjects:
           href={lead.mapsUrl}
           target="_blank"
           rel="noreferrer"
-          className="inline-flex min-h-[32px] items-center gap-1 text-xs text-primary hover:underline"
+          className="inline-flex min-h-[44px] items-center gap-1 text-xs text-primary hover:underline sm:min-h-[32px]"
         >
           <MapPin className="h-3 w-3" /> Pokaż na mapie
         </a>
@@ -1436,12 +1459,12 @@ function ContactRow({
         </p>
         <p className="flex flex-wrap gap-2 text-xs">
           {contact.phone && (
-            <a href={`tel:${contact.phone}`} className="inline-flex items-center gap-1 text-primary hover:underline">
+            <a href={`tel:${contact.phone}`} className="inline-flex items-center gap-1 text-primary hover:underline max-md:min-h-[44px]">
               <Phone className="h-3 w-3" /> {contact.phone}
             </a>
           )}
           {contact.email && (
-            <a href={`mailto:${contact.email}`} className="inline-flex items-center gap-1 text-primary hover:underline">
+            <a href={`mailto:${contact.email}`} className="inline-flex items-center gap-1 text-primary hover:underline max-md:min-h-[44px]">
               <Mail className="h-3 w-3" /> {contact.email}
             </a>
           )}

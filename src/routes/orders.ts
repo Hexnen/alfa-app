@@ -22,11 +22,13 @@ import {
 import { sendMail } from "../services/mail-sender.js";
 import { logActivity } from "../lib/activity-log.js";
 import { getUser } from "../middleware/auth.js";
-import { readObjectServices } from "../lib/object-services.js";
+import { readObjectServices, todayIso, withContractedServiceFlags } from "../lib/object-services.js";
+import { normalizeServiceKey, type ServiceKey } from "../lib/service-registry.js";
 import { canSeeLead } from "../lib/sales-scope.js";
 import { canEdit, isAdmin } from "../lib/auth/permissions.js";
 import {
   applyServiceChangesToObject,
+  computeServiceChanges,
   objectServiceState,
   parseServiceChanges,
   rebaseServiceChanges,
@@ -35,7 +37,7 @@ import {
 } from "../lib/lead-readiness.js";
 import { createHash } from "node:crypto";
 import { amountError, firstError, termDateError } from "../lib/term-limits.js";
-import type { ServiceChanges } from "../lib/lead-readiness.js";
+import type { ServiceChanges, ServiceState } from "../lib/lead-readiness.js";
 
 const app = new Hono();
 
@@ -483,9 +485,32 @@ app.post("/:id{[0-9]+}/apply-to-object", async (c) => {
     // QA D9 (B5): data po polsku w komunikacie, surowy ISO osobno (`appliedAt`) dla frontu.
     return c.json({ success: false, error: `Zmiany z tego zlecenia wprowadzono już ${formatStampPl(order.appliedAt)}`, appliedAt: order.appliedAt }, 409);
   }
+  // I2 (bughunt 2026-11): anulowane zlecenie nie trafia do kartoteki (usunięte = 404 wyżej).
+  if (order.status === "cancelled") {
+    return c.json({ success: false, error: "Zlecenie jest anulowane — jego zmian nie wprowadza się do kartoteki", code: "ORDER_CANCELLED" }, 409);
+  }
   const snap = parseServiceChanges(order.serviceChanges);
   if (!snap || order.objectId == null || snap.empty) {
     return c.json<ApiResponse<null>>({ success: false, error: "Zlecenie nie ma zmian do wprowadzenia do kartoteki" }, 409);
+  }
+  /*
+   * I6 (bughunt 2026-11): zmiana z datą w przyszłości wprowadzona dziś działała od razu — kwoty obiektu
+   * nie są okresowe (przepisałyby przychód już dziś i wstecz), a okres z przyszłym startem liczy się
+   * do flag/wagi CMA od dziś (reguła D2 w object-services.ts). Do czasu okresowych kwot: wprowadzenie
+   * dopiero od daty zmiany.
+   */
+  const today = todayIso();
+  // Jawne `confirmEarly: true` (jak `confirmReductions`, D3-9) — biuro świadomie wprowadza wcześniej.
+  if (snap.effectiveDate && snap.effectiveDate > today && body.confirmEarly !== true) {
+    return c.json(
+      {
+        success: false,
+        error: `Zmiana obowiązuje od ${snap.effectiveDate} — wprowadź ją do kartoteki w tym dniu albo później (dziś zmieniłaby kwoty i usługi przed terminem); wcześniejsze wprowadzenie wymaga potwierdzenia`,
+        code: "APPLY_BEFORE_EFFECTIVE",
+        effectiveDate: snap.effectiveDate,
+      },
+      409
+    );
   }
   const objectId = order.objectId;
   try {
@@ -495,7 +520,8 @@ app.post("/:id{[0-9]+}/apply-to-object", async (c) => {
       if (!fresh || fresh.appliedAt) throw Object.assign(new Error("Zmiany z tego zlecenia wprowadzono już"), { status: 409 });
       const obj = tx.select().from(schema.objects).where(eq(schema.objects.id, objectId)).get();
       if (!obj) throw Object.assign(new Error("Obiekt zlecenia nie istnieje"), { status: 409 });
-      const current = objectServiceState(obj);
+      // I6: stan zakontraktowany z OKRESÓW (cache flag to stan „na dziś”).
+      const current = objectServiceState(withContractedServiceFlags(tx, obj));
       const reasons: string[] = [];
       if (snap.objectId != null && snap.objectId !== objectId) {
         reasons.push(`Zlecenie wskazuje teraz inny obiekt niż przy wygranej („${obj.name}”)`);
@@ -811,21 +837,23 @@ app.post("/", async (c) => {
     const result = await createOrderFromInput(body, { user });
 
     if (!result.ok) {
-      return c.json<ApiResponse<null>>(
-        { success: false, error: result.error },
+      return c.json(
+        { success: false, error: result.error, ...(result.code ? { code: result.code } : {}) },
         result.status as 400 | 409
       );
     }
 
     const orderResult = result.order;
 
-    return c.json<ApiResponse<typeof orderResult & { createdContractor: boolean; createdObject: boolean }>>(
+    return c.json<ApiResponse<typeof orderResult & { createdContractor: boolean; createdObject: boolean; warnings: string[] }>>(
       {
         success: true,
         data: {
           ...orderResult,
           createdContractor: result.createdContractor,
           createdObject: result.createdObject,
+          // I4 (bughunt 2026-11): np. „kwota GI bez osobnej linii” — front pokazuje jako ostrzeżenie.
+          warnings: result.warnings,
         },
         message: `Order created successfully${result.createdContractor ? ' (with new contractor)' : ''}${result.createdObject ? ' (with new object)' : ''}`,
       },
@@ -892,10 +920,109 @@ app.put("/:id", async (c) => {
     throw err;
   }
 
+  /*
+   * I1 (bughunt 2026-11): zlecenie „zmiana” jeszcze NIE wprowadzone do kartoteki — edycja kwoty,
+   * kamer, zakresu usług, dzierżawy, długości umowy albo daty startu przelicza migawkę „było → będzie”
+   * (inaczej „Wprowadź do kartoteki” wpisywało stan z wygranej, a zlecenie/mail mówiły co innego).
+   * „Było” zostaje z migawki (stan obiektu przy wygranej/przyjęciu — reguły 409 SNAPSHOT_STALE bez
+   * zmian); bez migawki (sprzedaż jednorazowa) — bieżący stan obiektu.
+   */
+  const cur = existing[0];
+  const TERM_KEYS = ["monthlyAmount", "cameraCount", "objectServices", "rentalAmount", "contractLengthMonths", "serviceStartDate"] as const;
+  /*
+   * R7 (ADV2B-2/3): przeliczamy tylko przy REALNEJ zmianie wartości (OrderForm zawsze wysyła pełny
+   * payload — sama obecność klucza to nie zmiana). Poprawka telefonu czy notatki nie rusza migawki.
+   */
+  const termNorm = (k: (typeof TERM_KEYS)[number], v: unknown): string => {
+    if (v === undefined || v === null || v === "") return "null";
+    if (k === "objectServices") {
+      const arr = typeof v === "string" ? (() => { try { return JSON.parse(v); } catch { return null; } })() : v;
+      if (!Array.isArray(arr)) return "null";
+      return JSON.stringify(
+        (arr as { service?: unknown; startDate?: unknown; endDate?: unknown; cameraCount?: unknown }[]).map((p) => [
+          p.service ?? null, p.startDate ?? null, p.endDate ?? null, p.cameraCount ?? null,
+        ])
+      );
+    }
+    if (typeof v === "number") return String(Math.round(v * 100) / 100);
+    return String(v);
+  };
+  const changedTerms = new Set(
+    TERM_KEYS.filter((k) => k in fields && termNorm(k, (fields as Record<string, unknown>)[k]) !== termNorm(k, (cur as Record<string, unknown>)[k]))
+  );
+  let recomputed: { serviceChanges: string | null } | null = null;
+  if (cur.kind === "zmiana" && !cur.appliedAt && changedTerms.size > 0) {
+    const merged = { ...cur, ...fields } as typeof cur;
+    const objId = merged.objectId;
+    const snap = parseServiceChanges(cur.serviceChanges);
+    const obj = objId != null ? db.select().from(schema.objects).where(eq(schema.objects.id, objId)).get() : undefined;
+    if (obj) {
+      const before = snap?.before ?? objectServiceState(withContractedServiceFlags(db, obj));
+      const rawSvc = typeof merged.objectServices === "string" ? JSON.parse(merged.objectServices) : merged.objectServices;
+      const periods = Array.isArray(rawSvc) ? (rawSvc as { service: string; cameraCount?: number | null }[]) : [];
+      const services = periods.map((p) => normalizeServiceKey(p.service)).filter((k): k is ServiceKey => !!k);
+      let cams = merged.cameraCount ?? periods.find((p) => p.service === "kamery")?.cameraCount ?? snap?.after.cameraCount ?? null;
+      // R7 (ADV2B-2): ta sama reguła co przy przyjęciu zlecenia (I3, `createOrderInTransactionSync`):
+      // liczba kamer na zleceniu = łączny stan docelowy; mniejsza niż w kartotece („montaż 4 kamer”
+      // na obiekcie z 8) = bez zmiany kamer, nie 400. Zmniejszenia robi się w kartotece obiektu.
+      if (cams != null && before.services.includes("kamery") && before.cameraCount != null && cams < before.cameraCount) {
+        cams = before.cameraCount;
+      }
+      // Linie GI/OFI ustalone przy wygranej (oferta z sekcjami „gi”/„ofi”) zostają; reszta kwoty → ZDW.
+      const keepLine = (k: "monthlyGi" | "monthlyOfi") =>
+        snap && (snap.before[k] ?? null) !== (snap.after[k] ?? null) ? snap.after[k] ?? null : null;
+      const snapTotal = snap ? (snap.after.monthlyZdw ?? 0) + (snap.after.monthlyOfi ?? 0) + (snap.after.monthlyGi ?? 0) : null;
+      /*
+       * R7 (ADV2B-3): pola migawki, których wejścia się NIE zmieniły, zostają z migawki — także ręczne
+       * poprawki biura z arkusza wygranej (dzierżawa, koniec umowy, linie). Przeliczamy tylko pola
+       * pochodne od faktycznie zmienionych wejść.
+       */
+      const override: Partial<ServiceState> = {};
+      if (snap) {
+        const ch = (k: (typeof TERM_KEYS)[number]) => changedTerms.has(k);
+        if (!ch("cameraCount") && !ch("objectServices")) {
+          override.services = snap.after.services;
+          override.cameraCount = snap.after.cameraCount;
+        }
+        if (!ch("monthlyAmount")) {
+          override.monthlyZdw = snap.after.monthlyZdw;
+          override.monthlyOfi = snap.after.monthlyOfi;
+          override.monthlyGi = snap.after.monthlyGi;
+        }
+        if (!ch("rentalAmount")) override.monthlyRental = snap.after.monthlyRental;
+        // Koniec umowy zależy od długości umowy i daty startu. Gdy migawka już go zmieniała (wyliczony
+        // albo poprawiony ręcznie), a te wejścia stoją — zostaje z migawki.
+        if (!ch("contractLengthMonths") && !ch("serviceStartDate") && (snap.after.expectedEndDate ?? null) !== (snap.before.expectedEndDate ?? null)) {
+          override.expectedEndDate = snap.after.expectedEndDate;
+        }
+      }
+      try {
+        const ch = computeServiceChanges(before, {
+          services,
+          cameraCount: cams,
+          monthlyTotal: merged.monthlyAmount ?? (snapTotal && snapTotal > 0 ? snapTotal : null),
+          monthlyRental: merged.rentalAmount ?? null,
+          contractMonths: merged.contractLengthMonths ?? null,
+          effectiveDate: (changedTerms.has("serviceStartDate") ? merged.serviceStartDate : null) || snap?.effectiveDate || merged.serviceStartDate || todayIso(),
+          lineTargets: { monthlyGi: keepLine("monthlyGi"), monthlyOfi: keepLine("monthlyOfi") },
+          endDatePolicy: "withAbonament",
+          override,
+        });
+        recomputed = { serviceChanges: ch.empty ? null : JSON.stringify({ ...ch, objectId: snap?.objectId ?? objId }) };
+      } catch (err) {
+        if ((err as { status?: unknown }).status === 400) {
+          return c.json({ success: false, error: (err as Error).message, code: "CHANGES_INVALID" }, 400);
+        }
+        throw err;
+      }
+    }
+  }
+
   const result = await db
     .update(schema.orders)
     .set({
       ...fields,
+      ...(recomputed ?? {}),
       updatedAt: new Date().toISOString(),
     })
     .where(

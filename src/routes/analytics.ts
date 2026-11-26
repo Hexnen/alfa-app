@@ -13,6 +13,7 @@ import {
 } from "../db/schema.js";
 import { nextActivityByLead, rottingOf } from "../lib/sales-leads.js";
 import { leadVisibleSql, salesScope, type SalesScope } from "../lib/sales-scope.js";
+import { EMPTY_CHANGES_JSON, moneyOrZero, wonMonthlyGain } from "../lib/abonament-split.js";
 import { getUser } from "../middleware/auth.js";
 import {
   ENDING_SOON_DEFAULT_DAYS,
@@ -160,12 +161,41 @@ function parseService(raw: string | undefined): AnalyticsService {
  * Ten sam warunek dosłownie — do podzapytań skorelowanych (patrz `SCOPE_SQL`).
  * „zdv" = każda usługa obsługiwana przez CMA wg rejestru usług.
  */
+/*
+ * I7 (bughunt 2026-11): obiekt należy do przekroju, gdy ma usługę tej linii ALBO
+ * niezerową kwotę tej linii — inaczej kwota bez usługi (GI po zdjęciu okresu,
+ * abonament ZDW obiektu bez usług) wypadała ze wszystkich przekrojów i
+ * „zdv” + „ofi” + „gi” ≠ „all”. Dzierżawa należy do ZDW, a obiekt bez ZDW
+ * oddaje ją swojej jedynej linii (OFI, a bez niej GI) — patrz `rentalLineOf`.
+ * `+ 0` czyta tekst w kolumnie kwoty jak liczbę (śmieci = 0), tak jak `moneyOrZero`.
+ */
+const ZDW_ANY_SQL = `(${CMA_SERVICE_COLUMNS.map((c) => `objects.${c} = 1`).join(" or ")} or (coalesce(objects.monthly_zdw, 0) + 0) <> 0)`;
+const OFI_ANY_SQL = `(objects.has_ofi = 1 or (coalesce(objects.monthly_ofi, 0) + 0) <> 0)`;
+const GI_ANY_SQL = `(objects.has_gi = 1 or (coalesce(objects.monthly_gi, 0) + 0) <> 0)`;
 const SERVICE_SQL: Record<AnalyticsService, SQL> = {
-  zdv: sql.raw(`(${CMA_SERVICE_COLUMNS.map((c) => `objects.${c} = 1`).join(" or ")})`),
-  ofi: sql`objects.has_ofi = 1`,
-  gi: sql`objects.has_gi = 1`,
+  zdv: sql.raw(
+    `(${ZDW_ANY_SQL} or ((coalesce(objects.monthly_rental, 0) + 0) <> 0 and not ${OFI_ANY_SQL} and not ${GI_ANY_SQL}))`
+  ),
+  ofi: sql.raw(OFI_ANY_SQL),
+  gi: sql.raw(GI_ANY_SQL),
   all: sql`1 = 1`,
 };
+
+/**
+ * I7: do której linii idzie dzierżawa sprzętu. ZDW, gdy obiekt ma usługę CMA albo
+ * kwotę ZDW (sprzęt monitoringu); bez nich — do jedynej linii obiektu (OFI, potem GI),
+ * żeby nie znikała ze wszystkich przekrojów. Obiekt bez żadnej linii: ZDW (jak dotąd).
+ */
+function rentalLineOf(r: {
+  zdwAny: boolean;
+  ofiAny: boolean;
+  giAny: boolean;
+}): "zdw" | "ofi" | "gi" {
+  if (r.zdwAny) return "zdw";
+  if (r.ofiAny) return "ofi";
+  if (r.giAny) return "gi";
+  return "zdw";
+}
 
 /**
  * Reguła „czyj to obiekt”: własny handlowiec obiektu, a gdy go nie ma — opiekun
@@ -424,10 +454,23 @@ async function loadObjectRows(
     //
     // Dzierżawa doliczana jest do linii ZDW, bo dzierżawiony sprzęt to sprzęt
     // monitoringu (rejestratory, kamery), a nie wyposażenie wartownika.
-    const revenueZdw = (r.monthlyZdw ?? 0) + (r.monthlyRental ?? 0);
-    const revenueOfi = r.monthlyOfi ?? 0;
+    //
+    // I8 (bughunt 2026-11): kwoty przez `moneyOrZero` — tekst zapisany w kolumnie
+    // kwoty przed walidacją liczy się jak 0, zamiast sklejać napis z sumą firmy.
+    // I7: dzierżawa obiektu bez ZDW idzie do jego jedynej linii (`rentalLineOf`).
+    const zdw = moneyOrZero(r.monthlyZdw);
+    const ofi = moneyOrZero(r.monthlyOfi);
     // Grupa interwencyjna — osobna linia abonamentu (decyzja 2026-11-26).
-    const revenueGi = r.monthlyGi ?? 0;
+    const gi = moneyOrZero(r.monthlyGi);
+    const rental = moneyOrZero(r.monthlyRental);
+    const rentalLine = rentalLineOf({
+      zdwAny: !!(r.hasCameras || r.hasSswin || r.hasVideoreception || r.hasVideoverification || r.hasKd) || zdw !== 0,
+      ofiAny: !!r.hasOfi || ofi !== 0,
+      giAny: !!r.hasGi || gi !== 0,
+    });
+    const revenueZdw = zdw + (rentalLine === "zdw" ? rental : 0);
+    const revenueOfi = ofi + (rentalLine === "ofi" ? rental : 0);
+    const revenueGi = gi + (rentalLine === "gi" ? rental : 0);
     const revenue = revenueZdw + revenueOfi + revenueGi;
     // Koszt osobowy z Kadr i koszt pozostały z kartoteki SUMUJĄ SIĘ.
     const personnelCost = personnel.byObjectId.get(r.id) ?? 0;
@@ -436,10 +479,10 @@ async function loadObjectRows(
     // monitorowania. Obiekt z OFI i kamerami dostaje jedno i drugie.
     const personnelDirectCost = personnel.directByObjectId.get(r.id) ?? 0;
     const personnelCmaCost = personnel.cmaShareByObjectId.get(r.id) ?? 0;
-    const otherCost = r.monthlyCost ?? 0;
+    const otherCost = moneyOrZero(r.monthlyCost);
     const cost = personnelCost + otherCost;
     const profit = revenue - cost;
-    const setupCost = r.objectSetupCost ?? 0;
+    const setupCost = moneyOrZero(r.objectSetupCost);
     // Koszt 0 zł to informacja, NULL to jej brak — ale gdy z Kadr spłynęła choćby
     // złotówka, koszt tego obiektu ZNAMY, nawet jeśli nikt nie wypełnił `monthly_cost`.
     /*
@@ -530,12 +573,17 @@ async function loadObjectRows(
   });
 }
 
-/** Czy obiekt należy do danej linii usługowej. */
-function matchesService(s: ObjectServicesInfo, service: AnalyticsService): boolean {
+/**
+ * Czy obiekt należy do danej linii usługowej: ma jej usługę ALBO niezerowy przychód
+ * tej linii (I7 — kwota bez usługi nie może wypaść ze wszystkich przekrojów; ten sam
+ * warunek co `SERVICE_SQL`).
+ */
+function matchesService(r: Pick<ObjectRow, "services" | "revenueZdw" | "revenueOfi" | "revenueGi">, service: AnalyticsService): boolean {
+  const s = r.services;
   if (service === "all") return true;
-  if (service === "ofi") return s.ofi;
-  if (service === "gi") return s.gi;
-  return s.cameras || s.sswin || s.videoreception || s.videoverification || s.kd;
+  if (service === "ofi") return s.ofi || r.revenueOfi !== 0;
+  if (service === "gi") return s.gi || r.revenueGi !== 0;
+  return s.cameras || s.sswin || s.videoreception || s.videoverification || s.kd || r.revenueZdw !== 0;
 }
 
 /**
@@ -567,7 +615,7 @@ function applyServiceView(rows: ObjectRow[], service: AnalyticsService): ObjectR
   if (service === "all") return rows;
   const out: ObjectRow[] = [];
   for (const r of rows) {
-    if (!matchesService(r.services, service)) continue;
+    if (!matchesService(r, service)) continue;
     // GI nie ma kosztu osobowego po naszej stronie (podwykonawca — intervention_terms).
     const personnelDirectCost = service === "ofi" ? r.personnelDirectCost : 0;
     const personnelCmaCost = service === "zdv" ? r.personnelCmaCost : 0;
@@ -1525,8 +1573,13 @@ app.get("/lejek", (c) => {
         id: schema.leads.id,
         stage: schema.leads.stage,
         salespersonId: schema.leads.salespersonId,
-        monthly: sql<number>`coalesce(leads.estimated_monthly, 0)`,
+        estimatedMonthly: sql<number>`coalesce(leads.estimated_monthly, 0)`,
         setup: sql<number>`coalesce(leads.estimated_setup, 0)`,
+        // I5: migawka „było → będzie” wygranej na ISTNIEJĄCYM obiekcie (odnowienie:
+        // `won_changes`; rozbudowa/dosprzedaż: `orders.service_changes` zlecenia „zmiana”).
+        kind: schema.leads.kind,
+        wonChanges: schema.leads.wonChanges,
+        orderChanges: sql<string | null>`(select coalesce(o.service_changes, ${EMPTY_CHANGES_JSON}) from orders o where o.id = leads.order_id and o.kind = 'zmiana')`,
         createdAt: schema.leads.createdAt,
         wonAt: schema.leads.wonAt,
         lostReason: schema.leads.lostReason,
@@ -1540,7 +1593,14 @@ app.get("/lejek", (c) => {
           ...spWhere
         )
       )
-      .all();
+      .all()
+      .map(({ estimatedMonthly, kind, wonChanges, orderChanges, ...rest }) => ({
+        ...rest,
+        monthly:
+          rest.stage === "wygrany" && kind !== "nowy_obiekt"
+            ? wonMonthlyGain(wonChanges ?? orderChanges) ?? estimatedMonthly
+            : estimatedMonthly,
+      }));
 
     // ---- Historia etapów ----------------------------------------------
     // Złączenie z `leads` zamiast `inArray(ids)`: kohorta bywa większa niż limit

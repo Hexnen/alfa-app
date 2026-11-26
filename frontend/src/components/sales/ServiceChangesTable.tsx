@@ -49,6 +49,12 @@ export interface ServiceChangesTableProps {
   contractMonths?: number | null;
   /** Czerwony komunikat „nic się nie zmienia” (400 NO_CHANGES). */
   emptyError?: boolean;
+  /**
+   * Tekst przy pustej różnicy. Domyślny prosi o wskazanie zmiany (odnowienie: 400
+   * NO_CHANGES). Zlecenie na istniejącym obiekcie może legalnie nic nie zmieniać
+   * (sprzedaż jednorazowa, G1 ekipy A) — wtedy arkusz podaje spokojny opis.
+   */
+  emptyText?: string;
   testId?: string;
 }
 
@@ -59,6 +65,7 @@ export function ServiceChangesTable({
   onChange,
   contractMonths,
   emptyError,
+  emptyText,
   testId = "service-changes",
 }: ServiceChangesTableProps) {
   const editable = !!onChange;
@@ -282,7 +289,7 @@ export function ServiceChangesTable({
           className={cn("rounded-md p-2 text-xs", emptyError ? "border border-destructive/40 bg-destructive/10 text-destructive" : "bg-muted/40 text-muted-foreground")}
           data-testid={`${testId}-empty`}
         >
-          Nic się nie zmienia — wybierz ofertę albo zaznacz w kolumnie „po zmianie”, co się zmienia.
+          {emptyText ?? "Nic się nie zmienia — wybierz ofertę albo zaznacz w kolumnie „po zmianie”, co się zmienia."}
         </p>
       )}
     </div>

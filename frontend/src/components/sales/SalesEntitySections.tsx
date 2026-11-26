@@ -440,7 +440,7 @@ export function ContactsSection({
                 {contact.phone && (
                   <a
                     href={`tel:${contact.phone}`}
-                    className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
+                    className="inline-flex items-center gap-1 text-xs text-primary hover:underline max-md:min-h-[44px]"
                   >
                     <Phone className="h-3 w-3" />
                     {contact.phone}
@@ -449,7 +449,7 @@ export function ContactsSection({
                 {contact.email && (
                   <a
                     href={`mailto:${contact.email}`}
-                    className="inline-flex items-center gap-1 text-xs text-primary hover:underline"
+                    className="inline-flex items-center gap-1 text-xs text-primary hover:underline max-md:min-h-[44px]"
                   >
                     <Mail className="h-3 w-3" />
                     {contact.email}

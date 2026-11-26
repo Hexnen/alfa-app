@@ -7,6 +7,7 @@ import {
   legacyObjectType,
   syncObjectServiceFlags,
   todayIso,
+  withContractedServiceFlags,
 } from "../lib/object-services.js";
 import { parseObjectServices } from "../lib/object-services-validate.js";
 import { logActivity, type ActivityUser } from "../lib/activity-log.js";
@@ -30,8 +31,10 @@ import {
   ValidationError,
 } from "../lib/validate.js";
 import Database from "better-sqlite3";
-import { MAX_CONTRACT_MONTHS, MAX_MONTHLY_NET, termDateError } from "../lib/term-limits.js";
+import { MAX_CONTRACT_MONTHS, MAX_MONTHLY_NET, contractEndDate, termDateError } from "../lib/term-limits.js";
 import { mapsUrlFromCoords, pinCoords, stripTrailingCity } from "../lib/maps-url.js";
+import { computeServiceChanges, objectServiceState } from "../lib/lead-readiness.js";
+import { normalizeServiceKey, SERVICE_BY_KEY, SERVICE_REGISTRY, type ServiceKey } from "../lib/service-registry.js";
 
 /** W3-3 (R4): data warunków w rozsądnym zakresie (te same granice co szansa/wygrana). */
 function termDate(v: string | null | undefined, label: string): string | null | undefined {
@@ -271,16 +274,8 @@ export function orderObjectServices(body: OrderInput): ObjectServiceInput[] {
  * Przewidywane zakończenie obiektu ze zlecenia to start usługi + długość umowy.
  */
 export function addMonths(dateIso: string, months: number): string | null {
-  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateIso);
-  if (!m || !Number.isFinite(months)) return null;
-  const [, y, mo, d] = m;
-  const base = new Date(Date.UTC(Number(y), Number(mo) - 1, 1));
-  base.setUTCMonth(base.getUTCMonth() + Math.trunc(months));
-  // Dzień przycięty do długości miesiąca docelowego — inaczej 31 stycznia
-  // + 1 miesiąc przeskakuje na marzec.
-  const lastDay = new Date(Date.UTC(base.getUTCFullYear(), base.getUTCMonth() + 1, 0)).getUTCDate();
-  base.setUTCDate(Math.min(Number(d), lastDay));
-  return base.toISOString().slice(0, 10);
+  // G3 (bughunt 2026-11): jedna reguła końca umowy dla nowego obiektu i zmiany warunków.
+  return contractEndDate(dateIso, months);
 }
 
 /** Status z `PATCH /orders/:id/status` — tylko wartości ze słownika. */
@@ -306,8 +301,10 @@ export type CreateOrderResult =
       orderNumber: string;
       createdContractor: boolean;
       createdObject: boolean;
+      /** I4 (bughunt 2026-11): ostrzeżenia dla biura (np. kwota GI/OFI bez osobnej linii). */
+      warnings: string[];
     }
-  | { ok: false; status: number; error: string };
+  | { ok: false; status: number; error: string; code?: string };
 
 export type CreateOrderCoreResult =
   | {
@@ -318,8 +315,43 @@ export type CreateOrderCoreResult =
       objectId: number;
       createdContractor: boolean;
       createdObject: boolean;
+      /** I4 (bughunt 2026-11): ostrzeżenia dla biura (np. kwota GI/OFI bez osobnej linii). */
+      warnings: string[];
     }
-  | { ok: false; status: number; error: string };
+  | { ok: false; status: number; error: string; code?: string };
+
+/**
+ * I4 (bughunt 2026-11, Ekipa A2): zakres z grupą interwencyjną (albo OFI) OBOK usług innej linii
+ * abonamentu, a zlecenie nie podało kwoty tej linii (`monthlyGi`/`monthlyOfi`) — serwer nie wie,
+ * ile z łącznej kwoty to GI/OFI, więc całość ląduje w jednej linii (ZDW). Decyzja właściciela:
+ * „GI liczona niezależnie — osobna linia”, więc zamiast cichego przypisania zwracamy ostrzeżenie
+ * (zlecenie i tak powstaje — rozbicie da się poprawić w kartotece). Zapis kwoty GI NA zleceniu
+ * wymaga migracji (`orders` nie ma `monthly_gi`) — poza zakresem.
+ *
+ * `lines` — linie abonamentu usług docelowych; `amountChanged` — czy kwota w ogóle trafia na
+ * obiekt (0 / brak kwoty / brak zmiany łącznej = nic do rozbicia).
+ */
+export function abonamentLineWarnings(
+  lines: ReadonlySet<"zdw" | "ofi" | "gi">,
+  given: { monthlyGi?: number | null; monthlyOfi?: number | null },
+  amount: number | null,
+  where: string
+): string[] {
+  if (!amount || amount <= 0) return [];
+  const out: string[] = [];
+  const zl = `${Math.round(amount * 100) / 100} zł`;
+  if (lines.has("gi") && (lines.has("zdw") || lines.has("ofi")) && given.monthlyGi == null) {
+    out.push(
+      `Zakres ma grupę interwencyjną obok innych usług, a nie podano kwoty „w tym GI” — abonament ${zl} ${where} bez osobnej linii GI; popraw podział (ZDW/OFI/GI) w kartotece obiektu`
+    );
+  }
+  if (lines.has("ofi") && lines.has("zdw") && given.monthlyOfi == null) {
+    out.push(
+      `Zakres ma ochronę fizyczną (OFI) obok usług ZDW, a nie podano kwoty „w tym OFI” — abonament ${zl} ${where} bez osobnej linii OFI; popraw podział w kartotece obiektu`
+    );
+  }
+  return out;
+}
 
 /**
  * Rdzeń zakładania zlecenia BEZ własnej transakcji — wołający MUSI ją otworzyć
@@ -331,7 +363,11 @@ export type CreateOrderCoreResult =
  */
 export function createOrderInTransactionSync(
   body: OrderInput,
-  options: { source?: "internal" | "public"; user?: ActivityUser } = {}
+  /**
+   * `skipServiceChanges`: wołający sam zapisze `kind`/`service_changes` (wygrana z szansy liczy
+   * „było → będzie” z arkusza, z poprawkami i liniami oferty) — rdzeń nie liczy własnej migawki.
+   */
+  options: { source?: "internal" | "public"; user?: ActivityUser; skipServiceChanges?: boolean } = {}
 ): CreateOrderCoreResult {
   const source = options.source ?? "internal";
 
@@ -393,6 +429,10 @@ export function createOrderInTransactionSync(
   let createdContractor = false;
   let createdObject = false;
   let orderId: number;
+  /** I3: migawka „było → będzie” zlecenia biura na istniejący obiekt (JSON) albo null. */
+  let pendingChanges: string | null = null;
+  // I4: ostrzeżenia dla biura (zwracane w odpowiedzi `POST /orders`, zlecenie i tak powstaje).
+  const warnings: string[] = [];
   /** Pinezka szansy (QA W3, B5) — współrzędne dla zakładanego obiektu, gdy link ich nie niesie. */
   let leadPin: { mapsUrl: string | null; lat: number | null; lng: number | null } | null = null;
 
@@ -566,6 +606,15 @@ export function createOrderInTransactionSync(
       }
       abonament = { ...abonament, monthlyZdw: rest > 0 ? rest : null, monthlyOfi: ofi, monthlyGi: gi };
     }
+    // I4 (bughunt 2026-11): mieszany zakres z GI/OFI bez kwoty tej linii — ostrzeżenie zamiast ciszy.
+    warnings.push(
+      ...abonamentLineWarnings(
+        new Set(SERVICE_REGISTRY.filter((d) => objectServices[d.flag]).map((d) => d.abonamentLine)),
+        { monthlyGi: body.monthlyGi, monthlyOfi: body.monthlyOfi },
+        body.monthlyAmount ?? null,
+        "zapisano na nowym obiekcie"
+      )
+    );
 
     /*
      * PRZEWIDYWANE ZAKOŃCZENIE OBIEKTU = start usługi + długość umowy. Liczymy
@@ -693,10 +742,7 @@ export function createOrderInTransactionSync(
     }
 
     // Verify object exists
-    const checkObjectStmt = sqlite.prepare(
-      "SELECT id FROM objects WHERE id = ? LIMIT 1"
-    );
-    const object = checkObjectStmt.get(body.objectId);
+    const object = db.select().from(schema.objects).where(eq(schema.objects.id, body.objectId)).get();
 
     if (!object) {
       return {
@@ -706,7 +752,74 @@ export function createOrderInTransactionSync(
       };
     }
 
+    /*
+     * I3 (bughunt 2026-11, luka E9 z ANALIZA-D2): płatnik zlecenia = kontrahent obiektu z kartoteki
+     * (decyzja: „klient szansy = kontrahent-płatnik obiektu”, agencje bez osobnej obsługi). Zlecenie
+     * z płatnikiem A na obiekt kontrahenta B rozjeżdża fakturę, historię i opiekuna — 400.
+     */
+    if (object.contractorId !== contractorId) {
+      const owner = object.contractorId != null
+        ? (sqlite.prepare("SELECT name FROM contractors WHERE id = ?").get(object.contractorId) as { name: string } | undefined)
+        : undefined;
+      return {
+        ok: false,
+        status: 400,
+        code: "ORDER_PAYER_NOT_OWNER",
+        error: `Obiekt „${object.name}” należy do ${owner ? `„${owner.name}”` : "innego kontrahenta"} — płatnikiem zlecenia na ten obiekt jest jego kontrahent`,
+      };
+    }
+
     objectId = body.objectId;
+
+    /*
+     * I3 (bughunt 2026-11): zlecenie biura na ISTNIEJĄCY obiekt niesie „było → będzie” jak zlecenie
+     * z wygranej — ten sam przycisk „Wprowadź do kartoteki” (kartoteka NIE zmienia się teraz).
+     * Zakres zlecenia = stan docelowy (usługi dopisywane, łączna liczba kamer, łączna kwota).
+     * Mniejsza liczba kamer niż w kartotece = bez zmiany kamer (zmniejszenia robi się w kartotece).
+     */
+    if (!options.skipServiceChanges && source === "internal") {
+      // I6: stan zakontraktowany z OKRESÓW (cache flag to stan „na dziś”).
+      const before = objectServiceState(withContractedServiceFlags(db, object));
+      const services = orderPeriods
+        .map((p) => normalizeServiceKey(p.service))
+        .filter((k): k is ServiceKey => !!k);
+      const kameryPeriod = orderPeriods.find((p) => p.service === "kamery");
+      let cams = body.cameraCount ?? kameryPeriod?.cameraCount ?? null;
+      if (cams != null && before.services.includes("kamery") && before.cameraCount != null && cams < before.cameraCount) {
+        cams = before.cameraCount;
+      }
+      try {
+        const ch = computeServiceChanges(before, {
+          services,
+          cameraCount: cams,
+          monthlyTotal: body.monthlyAmount ?? null,
+          monthlyRental: body.rentalAmount ?? null,
+          contractMonths: body.contractLengthMonths ?? null,
+          effectiveDate: body.serviceStartDate || body.installationStartDate || todayIso(),
+          lineTargets: { monthlyGi: body.monthlyGi ?? null, monthlyOfi: body.monthlyOfi ?? null },
+          endDatePolicy: "withAbonament",
+        });
+        if (!ch.empty) pendingChanges = JSON.stringify({ ...ch, objectId });
+        // I4: dopisywane usługi z RÓŻNYCH linii (np. GI + KD) bez kwoty linii — przyrost idzie do
+        // jednej linii (`computeServiceChanges`), więc biuro dostaje ostrzeżenie.
+        const total = (st: typeof ch.before) => (st.monthlyZdw ?? 0) + (st.monthlyOfi ?? 0) + (st.monthlyGi ?? 0);
+        const delta = Math.round((total(ch.after) - total(ch.before)) * 100) / 100;
+        const changedLines = new Set(
+          ch.ops.map((o) => (o.op === "add" ? SERVICE_BY_KEY[o.service].abonamentLine : "zdw"))
+        );
+        warnings.push(
+          ...abonamentLineWarnings(
+            changedLines,
+            { monthlyGi: body.monthlyGi, monthlyOfi: body.monthlyOfi },
+            delta > 0 ? delta : null,
+            "(przyrost) trafi przy wprowadzeniu do kartoteki w jedną linię,"
+          )
+        );
+      } catch (err) {
+        if ((err as { status?: unknown }).status === 400) return { ok: false, status: 400, error: (err as Error).message };
+        throw err;
+      }
+    }
   }
 
   // Step 3: Create the order
@@ -797,6 +910,10 @@ export function createOrderInTransactionSync(
   }
 
   orderId = Number(orderInsert.lastInsertRowid);
+  if (pendingChanges) {
+    // I3: zlecenie „zmiana” na istniejącym obiekcie z migawką do „Wprowadź do kartoteki”.
+    sqlite.prepare("UPDATE orders SET kind = 'zmiana', service_changes = ? WHERE id = ?").run(pendingChanges, orderId);
+  }
 
   /*
    * Step 4: LINK W DRUGĄ STRONĘ. Szansa dostaje numer zlecenia, a przy okazji
@@ -843,7 +960,7 @@ export function createOrderInTransactionSync(
     });
   }
 
-  return { ok: true, orderId, orderNumber: insertedNumber, contractorId, objectId, createdContractor, createdObject };
+  return { ok: true, orderId, orderNumber: insertedNumber, contractorId, objectId, createdContractor, createdObject, warnings };
 }
 
 /**
@@ -884,5 +1001,6 @@ export async function createOrderFromInput(
     orderNumber: order.orderNumber,
     createdContractor: core.createdContractor,
     createdObject: core.createdObject,
+    warnings: core.warnings,
   };
 }

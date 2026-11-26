@@ -182,6 +182,12 @@ export function Monitoring() {
     setQuoting(project.id);
     try {
       const res = await offersApi.fromMonitoring(project.id, { packageId: chosen.id });
+      // J4 (bughunt 2026-11, ekipa B): widełki pakietu nie ucinają już po cichu — ostrzeżenia
+      // pokazujemy przed przejściem do listy ofert (to samo okno, co błędy na tej stronie).
+      const warns = res.data?.warnings ?? [];
+      if (res.data && warns.length) {
+        window.alert(`Oferta ${res.data.number} utworzona — sprawdź przed wysłaniem:\n\n${warns.map((w) => `• ${w}`).join("\n")}`);
+      }
       if (res.data) navigate("/technical/oferty");
     } catch (err) {
       window.alert(err instanceof Error ? err.message : "Nie udało się utworzyć oferty");

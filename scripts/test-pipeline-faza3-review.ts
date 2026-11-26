@@ -389,7 +389,7 @@ try {
     { service: "ofi", endDate: ofiEnd },
   ], { monthlyZdw: 400, monthlyGi: 100, expectedEndDate: oldEnd });
   const lR = await A("POST", "/leads", { title: `${P} odnowienie W3-2`, contractorId: cA.id, objectId: oR.id, kind: "odnowienie", contact: person });
-  const newEnd = plusDays(addMonths(NEXT_MONTH, 24), -1); // koniec = start + 24 mies. − 1 dzień
+  const newEnd = addMonths(NEXT_MONTH, 24); // bughunt-11 G3: koniec = start + 24 mies. (jedna reguła z formularzem zleceń)
   const wR = await ADM("POST", `/leads/${lR.data.id}/win`, { noOffer: true, serviceStartDate: NEXT_MONTH, contractLengthMonths: 24, monthlyAmount: 500, monthlyGi: 100 });
   const per = periodsOf(oR.id);
   const endOf = (svc: string) => per.find((p) => p.service === svc)?.endDate;
@@ -403,7 +403,8 @@ try {
   // W3-3. Warunki z oferty, odnowienie bez oferty, zakresy
   // =========================================================================
   const mkRen = (label: string) =>
-    object(cA.id, label, spA.id, [{ service: "kamery", cameraCount: 8, endDate: oldEnd }], { monthlyZdw: 400, monthlyGi: 100, expectedEndDate: oldEnd });
+    // bughunt-11 G7: linia GI 100 ma swój okres GI — odnowienie z ofertą „gi” nie dopisuje NOWEJ usługi.
+    object(cA.id, label, spA.id, [{ service: "kamery", cameraCount: 8, endDate: oldEnd }, { service: "gi", endDate: oldEnd }], { monthlyZdw: 400, monthlyGi: 100, expectedEndDate: oldEnd });
   const o1 = mkRen("Obiekt W3-3");
   const l1 = await A("POST", "/leads", { title: `${P} odn W3-3`, contractorId: cA.id, objectId: o1.id, kind: "odnowienie", contact: person });
   const snap1 = JSON.stringify(objRow(o1.id));
@@ -423,7 +424,7 @@ try {
   const evBefore = db.select().from(schema.leads).where(eq(schema.leads.id, l1.data.id)).get();
   ok("W3-3d [R5]: po odmowie szansa nie jest wygrana", evBefore?.stage !== "wygrany", evBefore?.stage);
   const w5 = await ADM("POST", `/leads/${l1.data.id}/win`, { offerId: of1.id, serviceStartDate: NEXT_MONTH, contractLengthMonths: 24, monthlyAmount: 500, monthlyGi: 100 });
-  ok("W3-3g [R5]: biuro (admin): wartości z oferty → 201 (ZDW 400, GI 100, koniec +24 mies.)", w5.status === 201 && objRow(o1.id).monthlyZdw === 400 && objRow(o1.id).monthlyGi === 100 && objRow(o1.id).expectedEndDate === plusDays(addMonths(NEXT_MONTH, 24), -1), w5);
+  ok("W3-3g [R5]: biuro (admin): wartości z oferty → 201 (ZDW 400, GI 100, koniec +24 mies.)", w5.status === 201 && objRow(o1.id).monthlyZdw === 400 && objRow(o1.id).monthlyGi === 100 && objRow(o1.id).expectedEndDate === addMonths(NEXT_MONTH, 24), w5);
   // Zakresy — dla wszystkich (także admin).
   const o2 = mkRen("Obiekt zakres");
   const l2 = await A("POST", "/leads", { title: `${P} odn zakres`, contractorId: cA.id, objectId: o2.id, kind: "odnowienie", contact: person });
@@ -471,10 +472,10 @@ try {
   // =========================================================================
   // D3-9. Obniżki w „Wprowadź do kartoteki” wymagają potwierdzenia
   // =========================================================================
-  const ap1 = await OFF("POST", `/orders/${wbNo.data?.orderId}/apply-to-object`, {});
+  const ap1 = await OFF("POST", `/orders/${wbNo.data?.orderId}/apply-to-object`, { confirmEarly: true } /* bughunt-11 I6 */);
   ok("D3-9a: ZDW 900 → 50 → 409 REDUCTIONS_NEED_CONFIRM z listą, kartoteka bez zmian",
     ap1.status === 409 && ap1.code === "REDUCTIONS_NEED_CONFIRM" && (ap1.reductions ?? []).some((r: string) => /ZDW/.test(r)) && objRow(oB.id).monthlyZdw === 900, ap1);
-  const ap2 = await OFF("POST", `/orders/${wbNo.data?.orderId}/apply-to-object`, { confirmReductions: true });
+  const ap2 = await OFF("POST", `/orders/${wbNo.data?.orderId}/apply-to-object`, { confirmEarly: true, confirmReductions: true });
   ok("D3-9b: z confirmReductions → 200, ZDW 50", ap2.status === 200 && objRow(oB.id).monthlyZdw === 50, ap2);
 
   // =========================================================================
@@ -491,13 +492,16 @@ try {
   const x = await mkRoz(6);
   const y = await mkRoz(7);
   db.update(schema.objects).set({ monthlyZdw: 310 }).where(eq(schema.objects.id, oT.id)).run(); // ręczna zmiana biura → obie migawki nieaktualne
-  const sx = await OFF("POST", `/orders/${x.data?.orderId}/apply-to-object`, {});
-  const sy = await OFF("POST", `/orders/${y.data?.orderId}/apply-to-object`, {});
+  const sx = await OFF("POST", `/orders/${x.data?.orderId}/apply-to-object`, { confirmEarly: true } /* bughunt-11 I6 */);
+  const sy = await OFF("POST", `/orders/${y.data?.orderId}/apply-to-object`, { confirmEarly: true } /* bughunt-11 I6 */);
   ok("D3-8a: oba zlecenia → 409 SNAPSHOT_STALE, różne tokeny", sx.code === "SNAPSHOT_STALE" && sy.code === "SNAPSHOT_STALE" && sx.stateToken !== sy.stateToken, [sx.code, sy.code, sx.stateToken, sy.stateToken]);
-  const cross = await OFF("POST", `/orders/${y.data?.orderId}/apply-to-object`, { confirmCurrent: true, stateToken: sx.stateToken });
+  const cross = await OFF("POST", `/orders/${y.data?.orderId}/apply-to-object`, { confirmEarly: true, confirmCurrent: true, stateToken: sx.stateToken });
   ok("D3-8b: token zlecenia X nie potwierdza zlecenia Y → 409, kartoteka bez zmian", cross.status === 409 && cross.code === "SNAPSHOT_STALE" && objRow(oT.id).cameraCount === 4, cross);
-  const own2 = await OFF("POST", `/orders/${y.data?.orderId}/apply-to-object`, { confirmCurrent: true, stateToken: sy.stateToken });
-  ok("D3-8c: własny token Y → 200 (7 kamer)", own2.status === 200 && objRow(oT.id).cameraCount === 7, own2);
+  const own2 = await OFF("POST", `/orders/${y.data?.orderId}/apply-to-object`, { confirmEarly: true, confirmCurrent: true, stateToken: sy.stateToken });
+  // bughunt-11 I6 (Ekipa A2): cache flag = stan „na dziś” — 7 kamer od dnia startu (sync dzienny).
+  const camsToday = objRow(oT.id).cameraCount;
+  syncObjectServiceFlags(db, oT.id, NEXT_MONTH);
+  ok("D3-8c: własny token Y → 200 (dziś 4 kamery, od daty zmiany 7)", own2.status === 200 && camsToday === 4 && objRow(oT.id).cameraCount === 7, { own2, camsToday });
 
   // =========================================================================
   // D3-2. Kosz i przegrana zamykają prośbę; technik na przegranej → 409

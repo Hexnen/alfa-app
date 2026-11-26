@@ -578,7 +578,9 @@ function collect(order: OrderMailInput): MailContent {
     megaphones !== null ? `Megafony: ${megaphones} szt.` : "",
     included("Montaż kamer", install),
     included("Internet w ramach usługi", internet),
-    included("Grupa interwencyjna", intervention),
+    // I9 (bughunt 2026-11): GI z okresem jest już wypisana wyżej („Grupa interwencyjna · od …”),
+    // a `intervention_group` zlecenia jest pochodną tego okresu — druga linia to duplikat.
+    periods?.some((p) => p.service === "gi") ? "" : included("Grupa interwencyjna", intervention),
     // Przy okresach wideorecepcja jest już wypisana wyżej, z własnymi datami.
     periods ? "" : included("Wideo recepcja", video),
     vtools ? `Numer oferty Vtools: ${vtools}` : "",

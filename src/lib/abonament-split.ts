@@ -172,7 +172,55 @@ export function monthlyValueOf(
   monthlyGi?: number | null | undefined
 ): number | null {
   if ((monthlyZdw ?? null) === null && (monthlyOfi ?? null) === null && (monthlyGi ?? null) === null) return null;
-  return (monthlyZdw ?? 0) + (monthlyOfi ?? 0) + (monthlyGi ?? 0);
+  // I8 (bughunt 2026-11): kwota zapisana kiedyś jako tekst („abc”) nie może skleić
+  // napisu zamiast sumy — `moneyOrZero` czyta ją tak, jak SQLite w `+` (śmieci = 0).
+  return moneyOrZero(monthlyZdw) + moneyOrZero(monthlyOfi) + moneyOrZero(monthlyGi);
+}
+
+/**
+ * Kwota z kolumny kartoteki jako LICZBA — odporna na śmieci zapisane przed walidacją
+ * (I8, bughunt 2026-11): tekst liczbowy („12.5”) → 12.5, inny tekst / NaN / ∞ → 0,
+ * null/undefined → 0. Tak samo liczy SQLite w `coalesce(x,0) + …`, więc sumy w JS
+ * i w SQL zgadzają się także na złych danych.
+ */
+export function moneyOrZero(v: unknown): number {
+  if (typeof v === "number") return Number.isFinite(v) ? v : 0;
+  if (typeof v === "string" && v.trim() !== "") {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : 0;
+  }
+  return 0;
+}
+
+/**
+ * I5 (bughunt 2026-11): wartość WYGRANEJ szansy na istniejącym obiekcie = PRZYROST
+ * abonamentu (linie ZDW + OFI + GI „po” − „przed” z migawki `ServiceChanges`), a nie
+ * łączny stan docelowy — klient już płacił „przed”, więc to nie jest nowa sprzedaż.
+ * Dzierżawa poza sumą (jak w `estimated_monthly` i kwocie zlecenia). Spadek przy
+ * odnowieniu daje wartość ujemną (realna strata MRR). `null` = brak/zepsuta migawka →
+ * wołający zostaje przy `estimated_monthly`.
+ *
+ * Jedna reguła dla lejka analityki (`GET /analytics/lejek`) i KPI szans
+ * (`GET /leads/stats/pipeline`, kolumna „Wygrane” kanbanu) — Ekipa A2.
+ */
+/**
+ * R7 (ADV2B-4): zlecenie `kind=zmiana` BEZ migawki (sprzedaż jednorazowa na istniejącym obiekcie,
+ * G1 — pusta różnica) to jawny przyrost 0, a nie fallback do szacunku szansy (który przy rozbudowie
+ * jest stanem docelowym = cały abonament obiektu). Wstawiane w SQL `coalesce(o.service_changes, …)`.
+ */
+export const EMPTY_CHANGES_JSON = '{"before":{},"after":{}}';
+
+export function wonMonthlyGain(raw: string | null | undefined): number | null {
+  if (!raw) return null;
+  try {
+    const ch = JSON.parse(raw) as { before?: Record<string, unknown>; after?: Record<string, unknown> } | null;
+    if (!ch || !ch.before || !ch.after) return null;
+    const lines = (st: Record<string, unknown>) =>
+      moneyOrZero(st.monthlyZdw) + moneyOrZero(st.monthlyOfi) + moneyOrZero(st.monthlyGi);
+    return Math.round((lines(ch.after) - lines(ch.before)) * 100) / 100;
+  } catch {
+    return null;
+  }
 }
 
 /**

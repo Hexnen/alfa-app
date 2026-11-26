@@ -257,8 +257,10 @@ export function OfferEditor({
     // Uwagi zostają rozwinięte, gdy coś w nich stoi — to treść dla klienta,
     // nie ustawienie, i chowanie jej pod chevron kosztowałoby więcej, niż daje.
     notes: !!(offer.notes ?? "").trim(),
-    // Opisy tak samo jak uwagi: skoro jakiś blok już stoi na ofercie, ma być widać.
-    texts: (detail.texts ?? []).length > 0,
+    // H14 (bughunt 2026-11): opisy ZWINIĘTE zawsze — pierwszy zapis dokłada domyślne
+    // bloki, a trzy długie pola pod pozycjami zajmowały kilka ekranów telefonu, choć
+    // handlowiec ich zwykle nie rusza. Licznik bloków widać w nagłówku sekcji.
+    texts: false,
   });
 
   /*
@@ -528,7 +530,7 @@ export function OfferEditor({
    * kwot musiał być wysoki, żeby je pomieścić.
    */
   const docActions = (
-    <div className="flex flex-wrap items-center gap-2">
+    <div className="flex flex-wrap items-center gap-2 max-md:[&>button]:h-11">
       {!unsaved && (
         <Button
           variant="outline"
@@ -653,8 +655,10 @@ export function OfferEditor({
     <div className="space-y-4">
       {/* Pasek dokumentu — lepki, żeby numer, status i akcje były pod ręką
           niezależnie od tego, jak długa jest oferta. */}
-      <div className="sticky top-0 z-20 -mx-3 flex flex-wrap items-center gap-2 border-b bg-background/95 px-3 py-2 backdrop-blur lg:-mx-4 lg:px-4">
-        <Button variant="ghost" size="sm" onClick={onBack}>
+      {/* H12 (bughunt 2026-11): poniżej lg aplikacja ma własny lepki pasek (h-16) —
+          pasek oferty przykleja się POD nim, nie pod krawędzią okna. */}
+      <div className="sticky top-16 z-20 -mx-3 flex flex-wrap items-center gap-2 border-b bg-background/95 px-3 py-2 backdrop-blur lg:top-0 lg:-mx-4 lg:px-4">
+        <Button variant="ghost" size="sm" className="max-md:h-11" onClick={onBack}>
           <ArrowLeft className="mr-1 h-4 w-4" /> <span className="max-w-[14rem] truncate">{backLabel}</span>
         </Button>
         <h2 className="text-xl font-semibold">{unsaved ? "Nowa oferta" : offer.number}</h2>
@@ -964,7 +968,7 @@ export function OfferEditor({
 
       {/* --- Pasek dodawania sekcji --- */}
       {canEdit && (
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap gap-2 max-md:[&>button]:h-11">
           {OFFER_QUICK_CATEGORIES.map((cat) => (
             <Button key={cat} variant="outline" size="sm" onClick={() => setAddCategory(cat)}>
               <span
@@ -1220,7 +1224,7 @@ onChange={(e) => {
             )}
 
             {canEdit && (
-              <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2 max-md:[&>button]:h-11">
                 <Button
                   variant="outline"
                   size="sm"

@@ -37,6 +37,7 @@ import {
 import {
   createOrder,
   leadsApi,
+  warningsOf,
   type LeadOrderPrefill,
   type ObjectServiceInput,
   type OrderInput,
@@ -57,6 +58,7 @@ import {
 import { activeServiceFlagsOf, todayIsoLocal } from "@/lib/utils";
 import { LocationPicker } from "./LocationPicker";
 import { NIPField } from "./NIPField";
+import { WarningsList } from "./ui/warnings-list";
 import { ObjectServicesEditor } from "./ObjectServicesEditor";
 
 interface OrderIntakeFormProps {
@@ -172,9 +174,19 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
   const [form, setForm, clearDraft] = useOrderIntakeDraft("orderIntakeDraft");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /*
+   * I4 (bughunt 2026-11): „w tym GI / w tym OFI” — osobne linie abonamentu (decyzja:
+   * GI liczona niezależnie). Bez nich backend rozbijał jedną kwotę po swojemu i GI
+   * lądowała w ZDW. Stan lokalny, nie w `OrderIntakeFormState` — prefill z szansy
+   * (backend) zwraca dokładnie tamten kształt i tych pól nie zna.
+   */
+  const [monthlyGi, setMonthlyGi] = useState("");
+  const [monthlyOfi, setMonthlyOfi] = useState("");
   const [createdNumber, setCreatedNumber] = useState<string | null>(null);
   /** Id zapisanego zlecenia — link „Otwórz zlecenie" na ekranie potwierdzenia. */
   const [createdId, setCreatedId] = useState<number | null>(null);
+  /** R9 (ADV3-3): `warnings[]` z `POST /orders` — zostają na ekranie potwierdzenia. */
+  const [createdWarnings, setCreatedWarnings] = useState<string[]>([]);
 
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
@@ -355,6 +367,7 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
     setForm(emptyIntakeState);
     setCreatedNumber(null);
     setCreatedId(null);
+    setCreatedWarnings([]);
     setError(null);
     setServicesValid(true);
     setLead(null);
@@ -367,6 +380,9 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
   };
 
   /** Błąd edytora okresów (zła data, ujemna liczba kamer) blokuje krok „Zakres”. */
+  /** I4: pola „w tym GI/OFI” tylko przy tych usługach (GI także z przełącznika „Grupa interwencyjna”). */
+  const hasGiLine = form.interventionGroup || form.objectServices.some((s) => s.service === "gi");
+  const hasOfiLine = form.objectServices.some((s) => s.service === "ofi");
   const servicesError = servicesValid
     ? null
     : "Popraw okresy usług obiektu — sprawdź daty i liczbę kamer.";
@@ -412,6 +428,14 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
       setError(servicesError);
       return;
     }
+    {
+      const total = num(form.monthlyAmount) ?? 0;
+      const lines = (hasGiLine ? num(monthlyGi) ?? 0 : 0) + (hasOfiLine ? num(monthlyOfi) ?? 0 : 0);
+      if (lines > total) {
+        setError("Abonament łączny jest mniejszy niż suma „w tym GI” i „w tym OFI” — popraw kwoty.");
+        return;
+      }
+    }
     setError(null);
 
     // Flagi `objectHas*` zostają w payloadzie dla zgodności (starszy backend nie
@@ -444,6 +468,8 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
         ? form.vtoolsOfferNumber || undefined
         : undefined,
       monthlyAmount: num(form.monthlyAmount),
+      monthlyGi: hasGiLine ? num(monthlyGi) : undefined,
+      monthlyOfi: hasOfiLine ? num(monthlyOfi) : undefined,
       contractLengthMonths: num(form.contractLengthMonths),
       rentalAmount: num(form.rentalAmount),
       rentalLengthMonths: num(form.rentalLengthMonths),
@@ -493,10 +519,14 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
        * z lejka po konkretny dokument i chce zobaczyć jego numer, powiązania
        * i przyciski maila, a nie pusty kreator „dodaj kolejne".
        */
-      if (lead && res.data?.id) {
+      const warns = warningsOf(res.data);
+      // R9 (ADV3-3): z ostrzeżeniami zostajemy na ekranie potwierdzenia (z „Otwórz zlecenie”) —
+      // przejście na kartę zlecenia zgubiłoby je, zanim ktoś je przeczyta.
+      if (lead && res.data?.id && warns.length === 0) {
         navigate(`/orders/${res.data.id}`);
         return;
       }
+      setCreatedWarnings(warns);
       setCreatedNumber(res.data?.orderNumber ?? "");
       setCreatedId(res.data?.id ?? null);
     } catch (err) {
@@ -525,6 +555,12 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
               Zlecenie zostało zapisane i pojawi się na liście zleceń.
             </p>
           </div>
+          <WarningsList
+            warnings={createdWarnings}
+            title="Zlecenie zapisane — sprawdź przed dalszą pracą:"
+            className="w-full text-left"
+            testId="order-created-warnings"
+          />
           <div className="flex flex-wrap items-center justify-center gap-2">
             {createdId !== null && (
               <Button variant="outline" onClick={() => navigate(`/orders/${createdId}`)}>
@@ -956,6 +992,46 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                     className={inputCls}
                   />
                 </div>
+                {hasGiLine && (
+                  <div className="space-y-2">
+                    <Label htmlFor="monthlyGi" className="text-slate-700">
+                      w tym grupa interwencyjna (zł netto)
+                    </Label>
+                    <Input
+                      id="monthlyGi"
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={monthlyGi}
+                      onChange={(e) => setMonthlyGi(e.target.value)}
+                      className={inputCls}
+                      data-testid="intake-monthly-gi"
+                    />
+                    <p className="text-xs text-slate-500">
+                      {monthlyGi.trim()
+                        ? "Osobna linia GI — reszta abonamentu idzie do ZDW."
+                        : // R9 (ADV3-9): przy istniejącym obiekcie serwer przypisuje przyrost do linii dopisywanej usługi (GI).
+                          "Puste: nowy obiekt — cała kwota w jednej linii; istniejący obiekt — przyrost abonamentu trafia do linii dopisywanej usługi. GI liczymy osobno — najpewniej podaj jej część."}
+                    </p>
+                  </div>
+                )}
+                {hasOfiLine && (
+                  <div className="space-y-2">
+                    <Label htmlFor="monthlyOfi" className="text-slate-700">
+                      w tym ochrona fizyczna (zł netto)
+                    </Label>
+                    <Input
+                      id="monthlyOfi"
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      value={monthlyOfi}
+                      onChange={(e) => setMonthlyOfi(e.target.value)}
+                      className={inputCls}
+                      data-testid="intake-monthly-ofi"
+                    />
+                  </div>
+                )}
                 <div className="space-y-2">
                   <Label htmlFor="rentalAmount" className="text-slate-700">
                     Dzierżawa (zł netto)

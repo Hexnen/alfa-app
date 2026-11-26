@@ -33,7 +33,7 @@
  * Żadne z tych pól nie jest tu wymagane — braki pokaże panel „Co dalej” (bramki R2).
  */
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Building2, Camera, ClipboardList, Handshake, Loader2, MapPin, Pencil, Plus, SlidersHorizontal, UserRound, X } from "lucide-react";
+import { AlertTriangle, Building2, Camera, ClipboardList, Handshake, Loader2, Lock, MapPin, Pencil, Plus, SlidersHorizontal, UserRound, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -74,7 +74,7 @@ import {
   type SalespersonCatalogEntry,
   type ReadinessItem,
 } from "@/lib/api";
-import { stageGateOf } from "@/lib/leadReadiness";
+import { leadFieldErrorOf, stageGateOf } from "@/lib/leadReadiness";
 import { parseCoords } from "@/lib/maps-url";
 import { normalizeNIP, validateNIP } from "@/lib/nip";
 import { OBJECT_KINDS } from "@/lib/orderIntakeSteps";
@@ -124,6 +124,9 @@ export interface LeadDialogPrefill {
   objectId?: number | null;
   title?: string;
 }
+
+/** Limit tekstu tytułu i nazwy klienta w `POST/PUT /leads` (`optText(..., 200)`). */
+const LEAD_TEXT_MAX = 200;
 
 export function LeadDialog({
   open,
@@ -244,6 +247,12 @@ export function LeadDialog({
   const [salespeople, setSalespeople] = useState<SalespersonCatalogEntry[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /**
+   * H7 (bughunt 2026-11): błąd KONKRETNEGO pola (za długa nazwa, zły NIP/telefon/e-mail)
+   * — komunikat pod polem, przewinięcie do niego i fokus; nigdy klucz techniczny („title”).
+   */
+  const [fieldErr, setFieldErr] = useState<{ field: string; message: string } | null>(null);
+  const errorRef = useRef<HTMLParagraphElement>(null);
   /** Braki z odmowy bramki (400 STAGE_GATE) — lista pól zamiast jednego zdania. */
   const [gateItems, setGateItems] = useState<ReadinessItem[] | null>(null);
 
@@ -338,7 +347,6 @@ export function LeadDialog({
   const hasPin = !!mapsUrl.trim();
 
   const clientName = contractor ? contractor.name : prospectName.trim();
-  const otherOpenLeads = nipCheck?.openLeads ?? [];
 
   const clearContractor = () => {
     setContractor(null);
@@ -350,6 +358,18 @@ export function LeadDialog({
 
   const selectedObject = objectOptions?.find((o) => o.id === objectId) ?? null;
   const existingObject = contractor != null && objectMode === "existing";
+  /*
+   * H18 (bughunt 2026-11): 1 szansa = 1 obiekt. Ostrzeżenie „klient ma już otwartą
+   * szansę” tylko o tych, które mogą dotyczyć TEGO obiektu: przy obiekcie z kartoteki
+   * mówi o nim plakietka na liście obiektów, a szanse podpięte pod inne obiekty
+   * klienta to inny temat. Zostają szanse bez obiektu z kartoteki (przy „Nowy obiekt”).
+   */
+  const leadsOnObjects = new Set(
+    (objectOptions ?? []).flatMap((o) => o.openLeads.map((l) => l.id)).filter((id): id is number => id != null)
+  );
+  const otherOpenLeads = existingObject
+    ? []
+    : (nipCheck?.openLeads ?? []).filter((d) => d.id == null || !leadsOnObjects.has(d.id));
   const pickObject = (o: LeadObjectOption) => {
     setObjectId(o.id);
     // Adres z kartoteki obiektu — handlowiec nie przepisuje tego, co już jest.
@@ -402,6 +422,18 @@ export function LeadDialog({
   };
 
   const kind: LeadKind = existingObject ? existingKind : "nowy_obiekt";
+  /*
+   * G2 (bughunt 2026-11, ekipa A): wygrana ze zleceniem (albo odnowienie zapisane na
+   * obiekcie) ma zamrożone warunki — backend odpowiada 409 `LEAD_WON_FROZEN` na każdą
+   * ich zmianę. Pola wyszarzamy z podpowiedzią, gdzie się je zmienia. (`wonChanges`
+   * nie wychodzi w API szansy — wygrane odnowienie rozpoznajemy po rodzaju i etapie.)
+   */
+  const wonFrozen = mode === "edit" && !!lead && lead.stage === "wygrany" && (lead.orderId != null || lead.kind === "odnowienie");
+  const frozenHint = wonFrozen
+    ? lead?.orderId != null
+      ? `Zmień na zleceniu${lead.orderNumber ? ` ${lead.orderNumber}` : ""} — szansa jest wygrana`
+      : "Zmień w kartotece obiektu — nowe warunki są już zapisane na obiekcie"
+    : undefined;
   const hasCameras = services.includes("kamery");
   const hasSubscription = services.some((s) => SERVICE_BY_KEY[s]?.subscription);
   const hqLine = [prospectAddress.trim(), [prospectPostalCode.trim(), prospectCity.trim()].filter(Boolean).join(" ")]
@@ -419,6 +451,49 @@ export function LeadDialog({
     ]
       .filter(Boolean)
       .join(", ") || "typ instalacji, start usługi, umowa, kontakt na obiekcie, e-mail do faktur";
+
+  /** Pole formularza (klucz API szansy) → id inputu, do przewinięcia i fokusu. */
+  const FIELD_INPUT_ID: Record<string, string> = {
+    title: "lead-title",
+    prospectName: "lead-prospect-name",
+    prospectNip: "lead-nip",
+    prospectPhone: "lead-prospect-phone",
+    prospectEmail: "lead-prospect-email",
+    prospectAddress: "lead-hq-address",
+    prospectPostalCode: "lead-hq-postal",
+    prospectCity: "lead-hq-city",
+    plannedObjectName: "lead-planned-object-name",
+    address: "lead-address",
+    city: "lead-city",
+    invoiceEmail: "lead-invoice-email",
+    notes: "lead-notes",
+  };
+  const showFieldError = (field: string, message: string) => {
+    // Tytuł domyślny bierze się z nazwy klienta — handlowiec nie widział pola „Tytuł”.
+    const f = field === "title" && !title.trim() ? "prospectName" : field;
+    if (["title", "address", "city", "notes"].includes(f)) setMoreOpen(true);
+    if (f === "invoiceEmail") setOrderOpen(true);
+    if (["prospectAddress", "prospectPostalCode", "prospectCity"].includes(f)) setHqEdit(true);
+    setFieldErr({ field: f, message: f === "prospectName" && field === "title" ? message.replace(/^Tytuł szansy/, "Nazwa klienta (z niej powstaje tytuł szansy)") : message });
+    setError(null);
+    window.setTimeout(() => {
+      const el = document.getElementById(FIELD_INPUT_ID[f] ?? "");
+      if (el) {
+        el.scrollIntoView({ block: "center", behavior: "smooth" });
+        el.focus({ preventScroll: true });
+      } else {
+        // Pole niewidoczne (np. zwinięte) — komunikat i tak trafia na dół, przewijamy do niego.
+        setError(message);
+      }
+    }, 50);
+  };
+  /** Komunikat pod polem `f` (H7). */
+  const fieldErrorAt = (f: string) =>
+    fieldErr?.field === f ? (
+      <p className="text-xs text-destructive" role="alert" data-testid={`lead-form-field-error-${f}`}>
+        {fieldErr.message}
+      </p>
+    ) : null;
 
   /** Front blokuje to samo, co backend — z komunikatem, który mówi, czego brakuje. */
   const validate = (): string | null => {
@@ -445,18 +520,32 @@ export function LeadDialog({
   };
 
   const submit = async (forceStage?: LeadStage) => {
+    setFieldErr(null);
+    if (!contractor && prospectName.trim().length > LEAD_TEXT_MAX) {
+      showFieldError("prospectName", `Nazwa klienta: za długa — maks. ${LEAD_TEXT_MAX} znaków (teraz ${prospectName.trim().length}). Skróć ją, np. formę prawną zapisz skrótem („sp. z o.o. sp.k.”).`);
+      return;
+    }
+    // R9 (ADV3-11): zły e-mail od razu przy polu — bez rundy do serwera (telefon sprawdza serwer).
+    if (prospectEmail.trim() && !EMAIL_RE.test(prospectEmail.trim())) {
+      showFieldError("prospectEmail", "E-mail ma zły format — np. jan.kowalski@firma.pl.");
+      return;
+    }
     const problem = validate();
     if (problem) {
       setError(problem);
+      window.setTimeout(() => errorRef.current?.scrollIntoView({ block: "center", behavior: "smooth" }), 0);
       return;
     }
     setGateItems(null);
     // Tytuł jest opcjonalny w UI — domyślnie „klient — rodzaj obiektu”.
-    const finalTitle =
+    // Tytuł domyślny przycinamy do limitu backendu (200) — długie nazwy z wykazu VAT
+    // (spółki komandytowe) nie mogą blokować zapisu polem, którego handlowiec nie widział (H7).
+    const finalTitle = (
       title.trim() ||
       (existingObject && selectedObject ? selectedObject.name : "") ||
       [clientName, objectKind].filter(Boolean).join(" — ") ||
-      "Nowa szansa";
+      "Nowa szansa"
+    ).slice(0, LEAD_TEXT_MAX);
     setBusy(true);
     setError(null);
     // Powód przegranej nie jest częścią `LeadInput` — backend czyta go z body
@@ -499,6 +588,19 @@ export function LeadDialog({
       prospectPostalCode: contractor ? null : prospectPostalCode.trim() || null,
       prospectCity: contractor ? null : prospectCity.trim() || null,
     };
+    // R7 (ADV2B-1): przy wygranej ze zleceniem (albo zapisanym odnowieniu) pola zamrożone są
+    // wyszarzone — nie wysyłamy ich wcale. Inaczej `prospectNip: null` / `objectId: null`
+    // (klient z kartoteki, szansa „nowy obiekt”) wyglądały na zmianę i każdy zapis notatki
+    // kończył się 409. Pola klienta-prospekta i nowego obiektu też zostają nietknięte.
+    if (wonFrozen) {
+      for (const k of [
+        "contractorId", "contractorNip", "prospectName", "prospectNip", "objectId", "kind", "services",
+        "estimatedMonthly", "estimatedSetup", "cameraCount", "contractMonths",
+        "plannedObjectName", "installationType", "prospectAddress", "prospectPostalCode", "prospectCity",
+      ] as const) {
+        delete (payload as unknown as Record<string, unknown>)[k];
+      }
+    }
     if (mode === "create" && contactName.trim()) {
       const parts = contactName.trim().split(/\s+/);
       payload.contact = {
@@ -529,7 +631,12 @@ export function LeadDialog({
         setError(gate.message);
         if (gate.items.some((i) => i.key === "objectPin")) setMapOpen(true);
       } else {
-        setError(e instanceof Error ? e.message : "Nie udało się zapisać szansy.");
+        const fe = leadFieldErrorOf(e);
+        if (fe) showFieldError(fe.field, fe.message);
+        else {
+          setError(e instanceof Error ? e.message : "Nie udało się zapisać szansy.");
+          window.setTimeout(() => errorRef.current?.scrollIntoView({ block: "center", behavior: "smooth" }), 0);
+        }
       }
     } finally {
       setBusy(false);
@@ -553,6 +660,23 @@ export function LeadDialog({
             sekcji („— tytuł, źródło, …”) rozpychało kolumnę i na telefonie (390 px)
             dialog przewijał się w bok. */}
         <div className="min-w-0 space-y-4">
+          {wonFrozen && (
+            <div
+              className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
+              role="status"
+              data-testid="lead-form-won-frozen"
+            >
+              <Lock className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
+              <span>
+                <span className="block font-medium">Szansa jest wygrana — klienta, obiektu, rodzaju, usług, kwot, liczby kamer i długości umowy tu nie zmienisz.</span>
+                <span className="block text-xs opacity-90">
+                  {lead?.orderId != null
+                    ? `Zmień je na zleceniu${lead.orderNumber ? ` ${lead.orderNumber}` : ""}. Tytuł, notatkę, kontakt i opiekuna możesz edytować dalej.`
+                    : "Nowe warunki są już zapisane na obiekcie — zmiany wprowadza biuro w kartotece obiektu. Tytuł, notatkę i kontakt możesz edytować dalej."}
+                </span>
+              </span>
+            </div>
+          )}
           {/* ---------------- Klient ---------------- */}
           <div className="space-y-3 rounded-lg border p-3" data-testid="lead-form-client">
             {contractor ? (
@@ -592,8 +716,9 @@ export function LeadDialog({
                   variant="ghost"
                   className="h-10 sm:h-9"
                   onClick={clearContractor}
+                  disabled={wonFrozen}
                   data-testid="lead-form-contractor-clear"
-                  title="Zmień klienta"
+                  title={frozenHint ?? "Zmień klienta"}
                 >
                   <X className="h-4 w-4" aria-hidden />
                   <span className="ml-1 hidden sm:inline">Zmień</span>
@@ -610,6 +735,7 @@ export function LeadDialog({
                   checkExisting={false}
                   required
                 />
+                {fieldErrorAt("prospectNip")}
                 {nipChecking && (
                   <p className="flex items-center gap-2 text-xs text-muted-foreground">
                     <Loader2 className="h-3 w-3 animate-spin" aria-hidden /> Sprawdzam kartotekę…
@@ -624,8 +750,12 @@ export function LeadDialog({
                       id="lead-prospect-name"
                       data-testid="lead-form-prospect-name"
                       value={prospectName}
+                      maxLength={LEAD_TEXT_MAX}
+                      aria-invalid={fieldErr?.field === "prospectName" || undefined}
+                      className={cn(fieldErr?.field === "prospectName" && "border-destructive")}
                       onChange={(e) => setProspectName(e.target.value)}
                     />
+                    {fieldErrorAt("prospectName")}
                   </div>
                 )}
                 {(nipValid || mode === "edit") &&
@@ -653,7 +783,8 @@ export function LeadDialog({
                     <div className="flex items-center gap-2 text-xs text-muted-foreground" data-testid="lead-form-hq">
                       <Building2 className="h-3.5 w-3.5 shrink-0" aria-hidden />
                       <span className="min-w-0 flex-1 break-words">
-                        {hqLine ? `Siedziba: ${hqLine}` : "Siedziba — uzupełni się z wykazu VAT"}
+                        {/* H17: bez obietnicy „uzupełni się” — gdy wykaz VAT nic nie dał, nic już nie przyjdzie. */}
+                        {hqLine ? `Siedziba: ${hqLine}` : "Siedziba — brak danych z wykazu VAT (możesz wpisać ręcznie)"}
                       </span>
                       <Button
                         type="button"
@@ -699,8 +830,11 @@ export function LeadDialog({
                         inputMode="tel"
                         autoComplete="tel"
                         value={prospectPhone}
+                        aria-invalid={fieldErr?.field === "prospectPhone" || undefined}
+                        className={cn(fieldErr?.field === "prospectPhone" && "border-destructive")}
                         onChange={(e) => setProspectPhone(e.target.value)}
                       />
+                      {fieldErrorAt("prospectPhone")}
                     </div>
                     <div className="space-y-1.5">
                       <Label htmlFor="lead-prospect-email">E-mail</Label>
@@ -709,8 +843,11 @@ export function LeadDialog({
                         type="email"
                         inputMode="email"
                         value={prospectEmail}
+                        aria-invalid={fieldErr?.field === "prospectEmail" || undefined}
+                        className={cn(fieldErr?.field === "prospectEmail" && "border-destructive")}
                         onChange={(e) => setProspectEmail(e.target.value)}
                       />
+                      {fieldErrorAt("prospectEmail")}
                     </div>
                   </div>
             )}
@@ -725,10 +862,12 @@ export function LeadDialog({
                       key={m}
                       type="button"
                       aria-pressed={objectMode === m}
+                      disabled={wonFrozen}
+                      title={frozenHint}
                       onClick={() => setObjectMode(m)}
                       data-testid={`lead-form-object-${m}`}
                       className={cn(
-                        "inline-flex h-11 items-center justify-center gap-1.5 rounded-md border px-2 text-sm sm:h-9",
+                        "inline-flex h-11 items-center justify-center gap-1.5 rounded-md border px-2 text-sm disabled:cursor-not-allowed disabled:opacity-60 sm:h-9",
                         objectMode === m ? "border-primary bg-primary/10 font-medium text-primary" : "hover:bg-muted"
                       )}
                     >
@@ -745,10 +884,12 @@ export function LeadDialog({
                           key={k}
                           type="button"
                           aria-pressed={existingKind === k}
+                          disabled={wonFrozen}
+                          title={frozenHint}
                           onClick={() => setExistingKind(k)}
                           data-testid={`lead-form-kind-${k}`}
                           className={cn(
-                            "inline-flex h-11 items-center justify-center rounded-md border px-2 text-sm sm:h-9",
+                            "inline-flex h-11 items-center justify-center rounded-md border px-2 text-sm disabled:cursor-not-allowed disabled:opacity-60 sm:h-9",
                             existingKind === k ? "border-primary bg-primary/10 font-medium text-primary" : "hover:bg-muted"
                           )}
                         >
@@ -784,6 +925,8 @@ export function LeadDialog({
                             key={o.id}
                             type="button"
                             onClick={() => pickObject(o)}
+                            disabled={wonFrozen}
+                            title={frozenHint}
                             aria-pressed={on}
                             data-testid={`lead-form-object-option-${o.id}`}
                             className={cn(
@@ -873,8 +1016,9 @@ export function LeadDialog({
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="space-y-1.5">
               <Label htmlFor="lead-stage">Etap</Label>
-              <Select value={stage} onValueChange={(v) => setStage(v as LeadStage)}>
-                <SelectTrigger id="lead-stage" data-testid="lead-form-stage">
+              {/* R9 (ADV3-7): wygranej ze zleceniem / zapisanym odnowieniem nie da się cofnąć (backend: REOPEN_BLOCKED). */}
+              <Select value={stage} onValueChange={(v) => setStage(v as LeadStage)} disabled={wonFrozen}>
+                <SelectTrigger id="lead-stage" data-testid="lead-form-stage" title={wonFrozen ? "Wygranej szansy nie da się cofnąć — zmiany robi się na zleceniu / obiekcie" : undefined}>
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -923,6 +1067,8 @@ export function LeadDialog({
                 inputMode="decimal"
                 className="tabular-nums"
                 value={monthly}
+                disabled={wonFrozen}
+                title={frozenHint}
                 onChange={(e) => setMonthly(e.target.value)}
               />
             </div>
@@ -940,11 +1086,13 @@ export function LeadDialog({
                     key={s}
                     type="button"
                     onClick={() => toggleService(s)}
+                    disabled={wonFrozen}
+                    title={frozenHint}
                     aria-pressed={on}
                     data-testid={`lead-form-service-${s}`}
                     className={cn(
                       pillClass(on ? meta.tone : "muted"),
-                      "border transition-colors",
+                      "border transition-colors disabled:cursor-not-allowed disabled:opacity-50",
                       on ? "border-transparent" : "border-dashed opacity-70 hover:opacity-100"
                     )}
                   >
@@ -966,6 +1114,8 @@ export function LeadDialog({
                   inputMode="numeric"
                   className="h-10 w-24 tabular-nums"
                   value={cameraCount}
+                  disabled={wonFrozen}
+                  title={frozenHint}
                   onChange={(e) => setCameraCount(e.target.value.replace(/[^\d]/g, ""))}
                 />
               </div>
@@ -1082,6 +1232,8 @@ export function LeadDialog({
                     inputMode="numeric"
                     className="tabular-nums"
                     value={contractMonths}
+                    disabled={wonFrozen}
+                    title={frozenHint}
                     onChange={(e) => setContractMonths(e.target.value.replace(/[^\d]/g, ""))}
                     placeholder="np. 36"
                   />
@@ -1097,6 +1249,7 @@ export function LeadDialog({
                   value={invoiceEmail}
                   onChange={(e) => setInvoiceEmail(e.target.value)}
                 />
+                {fieldErrorAt("invoiceEmail")}
               </div>
               <div className="space-y-1.5 sm:col-span-2">
                 <Label htmlFor="lead-site-contact">Kontakt na obiekcie</Label>
@@ -1145,9 +1298,11 @@ export function LeadDialog({
                   id="lead-title"
                   data-testid="lead-form-title"
                   value={title}
+                  maxLength={LEAD_TEXT_MAX}
                   onChange={(e) => setTitle(e.target.value)}
                   placeholder={[clientName, objectKind].filter(Boolean).join(" — ") || "Domyślnie: klient — rodzaj obiektu"}
                 />
+                {fieldErrorAt("title")}
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="lead-source">Źródło</Label>
@@ -1193,6 +1348,7 @@ export function LeadDialog({
               <div className="space-y-1.5">
                 <Label htmlFor="lead-city">Miasto</Label>
                 <Input id="lead-city" data-testid="lead-form-city" value={city} onChange={(e) => setCity(e.target.value)} />
+                {fieldErrorAt("city")}
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="lead-address">Adres obiektu</Label>
@@ -1202,6 +1358,7 @@ export function LeadDialog({
                   value={address}
                   onChange={(e) => setAddress(e.target.value)}
                 />
+                {fieldErrorAt("address")}
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="lead-setup">Wdrożenie (zł)</Label>
@@ -1211,6 +1368,8 @@ export function LeadDialog({
                   inputMode="decimal"
                   className="tabular-nums"
                   value={setup}
+                  disabled={wonFrozen}
+                  title={frozenHint}
                   onChange={(e) => setSetup(e.target.value)}
                 />
               </div>
@@ -1234,12 +1393,13 @@ export function LeadDialog({
                   onChange={(e) => setNotes(e.target.value)}
                   placeholder="Ustalenia, potrzeby klienta, konkurencja… (obsługiwany prosty markdown)"
                 />
+                {fieldErrorAt("notes")}
               </div>
             </div>
           </Section>
 
           {error && !gateItems && (
-            <p className="text-sm text-destructive" role="alert" data-testid="lead-form-error">
+            <p ref={errorRef} className="text-sm text-destructive" role="alert" data-testid="lead-form-error">
               {error}
             </p>
           )}

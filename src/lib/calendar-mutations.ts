@@ -1297,6 +1297,24 @@ export function deleteEvent(tx: Tx, id: number, scope: Scope, ctx: MutationCtx):
     queueJobPush(tx, "cancelled", t, currentAssignees(tx, t.id), ctx);
     // Realizacja „nietknięta” znika razem z wydarzeniem; z kwotami/podpisem zostaje z adnotacją.
     onEventDeleted(tx, t, ctx);
+    // R7 (ADV2B-5, J11): usunięte zadanie „prośba o projekt” zamyka oczekującą prośbę od razu —
+    // technik nie widzi jej już jako „do zrobienia”, a handlowiec może poprosić ponownie.
+    // (Leniwe uzgodnienie przy odczycie: `reconcileLeadProjectRequests` też patrzy na `deleted_at`.)
+    for (const rq of tx
+      .select({ id: schema.leadProjectRequests.id, leadId: schema.leadProjectRequests.leadId })
+      .from(schema.leadProjectRequests)
+      .where(and(eq(schema.leadProjectRequests.eventId, t.id), eq(schema.leadProjectRequests.status, "pending")))
+      .all()) {
+      tx.update(schema.leadProjectRequests)
+        .set({ status: "cancelled", doneBy: null, doneAt: new Date().toISOString() })
+        .where(eq(schema.leadProjectRequests.id, rq.id))
+        .run();
+      logActivity(tx, {
+        entityType: "lead", entityId: rq.leadId, user: ctx.user, action: "updated", field: "project_request",
+        oldValue: "pending", newValue: "cancelled",
+        summary: "Prośba o projekt CCTV zamknięta — zadanie usunięto z kalendarza technicznego",
+      });
+    }
     // Skasowanie jedynej przyszłej aktywności zapala szansie „Brak następnej aktywności”.
     touchLead(tx, t.leadId);
     // Kafelki notatek tego wydarzenia nie mają już czego pokazywać — znikają razem z nim
