@@ -32,6 +32,8 @@ import {
 import { syncObjectServiceFlags } from "./object-services.js";
 import { zonedNow } from "./tz.js";
 import { contractEndDate } from "./term-limits.js";
+import { pickLeadOffer } from "./lead-offer-choice.js";
+import { camerasPl } from "./pl-plural.js";
 
 // ---------------------------------------------------------------------------
 // Typy kontraktu
@@ -252,16 +254,20 @@ export function loadReadinessInputs(dbx: DbOrTx, leads: LeadRow[]): Map<number, 
   const today = zonedNow().slice(0, 10);
   const bestByLead = new Map<number, (typeof offers)[number]>();
   const countByLead = new Map<number, number>();
+  const offersByLead = new Map<number, (typeof offers)[number][]>();
   for (const o of offers) {
     if (o.leadId == null) continue;
     countByLead.set(o.leadId, (countByLead.get(o.leadId) ?? 0) + 1);
-    const valid = o.status === "sent" && (!o.validUntil || o.validUntil >= today);
-    const cur = bestByLead.get(o.leadId);
-    if (!cur) bestByLead.set(o.leadId, o);
-    else {
-      const curValid = cur.status === "sent" && (!cur.validUntil || cur.validUntil >= today);
-      if (valid && !curValid) bestByLead.set(o.leadId, o);
-    }
+    const list = offersByLead.get(o.leadId) ?? [];
+    list.push(o);
+    offersByLead.set(o.leadId, list);
+  }
+  // ADV-L7 (bughunt 2026-11-ADV-L): oferta bramek etapów (kamery, długość umowy) wybierana TĄ SAMĄ
+  // regułą co kwota szansy (H1) i domyślna oferta arkusza wygranej — `pickLeadOffer`, status efektywny.
+  // Wcześniej: najnowsza ważna wysłana, a bez niej najnowsza o DOWOLNYM statusie (także odrzucona).
+  for (const [leadId, list] of offersByLead) {
+    const best = pickLeadOffer(list, today);
+    if (best) bestByLead.set(leadId, best);
   }
   const bestIds = [...bestByLead.values()].map((o) => o.id);
   const sections = bestIds.length
@@ -386,17 +392,21 @@ function stageChecks(inp: ReadinessInput, stage: LeadStage, hints: ReadinessItem
           : { kind: "addContact", label: "Dodaj osobę kontaktową" };
         push(
           false,
-          item("kontakt", "contact", "Osoba kontaktowa (imię, telefon, e-mail)", "kontakt", null, {
+          item("kontakt", "contact", "Osoba kontaktowa (imię i telefon albo e-mail)", "kontakt", null, {
             contactId: null,
             action,
-            hint: "Zlecenie wymaga osoby z telefonem i e-mailem",
+            hint: "Wystarczy telefon albo e-mail",
           })
         );
       } else {
         const who = personName(cand) || "osoby kontaktowej";
         push(hasName(cand), item("kontakt", "contactName", "Imię albo nazwisko osoby kontaktowej", "kontakt", "firstName", { contactId: cand.id }));
-        push(!blank(cand.phone), item("kontakt", "contactPhone", `Telefon: ${who}`, "kontakt", "phone", { contactId: cand.id }));
-        push(!blank(cand.email), item("kontakt", "contactEmail", `E-mail: ${who}`, "kontakt", "email", { contactId: cand.id }));
+        // Decyzja właściciela (2026-11-27): do „kontaktu” wystarczy telefon ALBO e-mail.
+        // E-mail do faktur i telefon osoby na obiekcie egzekwuje dopiero etap „wygrany”.
+        push(
+          !blank(cand.phone) || !blank(cand.email),
+          item("kontakt", "contactPhone", `Telefon albo e-mail: ${who}`, "kontakt", "phone", { contactId: cand.id })
+        );
       }
     }
     const svcOk =
@@ -451,8 +461,9 @@ function stageChecks(inp: ReadinessInput, stage: LeadStage, hints: ReadinessItem
       }
     } else {
       push(!blank(l.objectKind), item("wizja", "objectKind", "Rodzaj obiektu", "szansa", "objectKind"));
-      push(hasPin(l), item("wizja", "objectPin", "Pinezka na mapie", "szansa", "mapsUrl"));
-      push(!blank(l.address), item("wizja", "objectAddress", "Adres obiektu", "szansa", "address"));
+      // Decyzja właściciela (2026-11-27): do „wizji” wystarczy pinezka ALBO adres.
+      // Adres nowego obiektu (potrzebny na zleceniu) egzekwuje arkusz wygranej (WIN_MISSING: objectAddress).
+      push(hasPin(l) || !blank(l.address), item("wizja", "objectPin", "Pinezka na mapie albo adres obiektu", "szansa", "mapsUrl"));
       push(l.installationType != null, item("wizja", "installationType", "Typ instalacji (nowa / przejęcie)", "szansa", "installationType"));
       if (hints && blank(l.plannedObjectName)) {
         hints.push(
@@ -862,7 +873,7 @@ export function computeServiceChanges(before: ServiceState, t: ServiceTarget): S
     if ((before[k] ?? null) !== (after[k] ?? null)) labels.push(`${lineLabel[k]} ${money(before[k])} → ${money(after[k])}`);
   }
   if ((before.expectedEndDate ?? null) !== (after.expectedEndDate ?? null)) {
-    labels.push(`Koniec umowy ${before.expectedEndDate ?? "—"} → ${after.expectedEndDate ?? "—"}`);
+    labels.push(`Koniec umowy ${before.expectedEndDate ? plDate(before.expectedEndDate) : "—"} → ${after.expectedEndDate ? plDate(after.expectedEndDate) : "—"}`);
   }
   const hasAdd = ops.some((o) => o.op === "add");
   const hasCams = ops.some((o) => o.op === "cameras");
@@ -876,6 +887,20 @@ export function computeServiceChanges(before: ServiceState, t: ServiceTarget): S
     labels,
     empty,
   };
+}
+
+/**
+ * Czy różnica zmienia ABONAMENT (linia ZDW/OFI/GI, dzierżawa albo nowa usługa abonamentowa) —
+ * ta sama reguła, co `endDatePolicy: "withAbonament"` w `computeServiceChanges` (koniec umowy przy
+ * zleceniu zmienia się tylko razem z abonamentem). L4 (bughunt 2026-11-L): `PUT /orders` przenosi
+ * koniec umowy z migawki tylko wtedy, gdy abonament po przeliczeniu nadal się zmienia.
+ */
+export function abonamentChangedIn(ch: Pick<ServiceChanges, "before" | "after" | "ops">): boolean {
+  return (
+    (["monthlyZdw", "monthlyOfi", "monthlyGi", "monthlyRental"] as const).some(
+      (k) => round2(ch.before[k] ?? 0) !== round2(ch.after[k] ?? 0)
+    ) || ch.ops.some((o) => o.op === "add" && !!SERVICE_BY_KEY[o.service]?.subscription)
+  );
 }
 
 /**
@@ -909,7 +934,7 @@ export function applyServiceChangesToObject(
         startDate: ch.effectiveDate,
         startEstimated: false,
         cameraCount: row.cameraCount,
-        notes: op.op === "cameras" ? `${opts.note}: +${op.delta} kamer` : opts.note,
+        notes: op.op === "cameras" ? `${opts.note}: +${camerasPl(op.delta)}` : opts.note, // K5: odmiana
       })
       .returning({ id: schema.objectServices.id })
       .get();
@@ -1060,6 +1085,16 @@ export function sameServiceState(a: ServiceState, b: ServiceState): boolean {
   return true;
 }
 
+/**
+ * Data dla człowieka w tekstach okien i etykietach „było → będzie” (test T3-S, S-6): „RRRR-MM-DD” → „DD.MM.RRRR”.
+ * Inny tekst zostaje bez zmian (np. etykiety zapisane w starych migawkach).
+ */
+export function plDate(v: string | null | undefined): string {
+  if (!v) return "";
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(v);
+  return m ? `${m[3]}.${m[2]}.${m[1]}` : v;
+}
+
 /** Czym stan bieżący różni się od migawki „było” (do komunikatu 409). */
 export function serviceStateDiffLabels(snap: ServiceState, cur: ServiceState): string[] {
   const out: string[] = [];
@@ -1081,7 +1116,8 @@ export function serviceStateDiffLabels(snap: ServiceState, cur: ServiceState): s
     const x = snap[k] ?? null;
     const y = cur[k] ?? null;
     const same = typeof x === "number" && typeof y === "number" ? round2(x) === round2(y) : x === y;
-    if (!same) out.push(`${lab[k]}: ${x ?? "—"} → ${y ?? "—"}`);
+    const show = (v: string | number | null) => (v == null ? "—" : k === "expectedEndDate" ? plDate(String(v)) : v);
+    if (!same) out.push(`${lab[k]}: ${show(x)} → ${show(y)}`);
   }
   return out;
 }

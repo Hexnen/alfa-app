@@ -52,7 +52,6 @@ import {
   Check,
   AlertCircle,
   Home,
-  ExternalLink,
   Link2,
   Loader2,
   ShieldCheck,
@@ -63,17 +62,16 @@ import type {
   Contractor,
   CompanyData,
   ObjectRecord,
-  ObjectService,
   ObjectServiceInput,
+  ServiceChanges,
 } from "@/lib/api";
-import { getOrderObjectServices, getOrderPayerObjects, type OrderPayerObject } from "@/lib/api";
+import { getOrderPayerObjects, type OrderPayerObject } from "@/lib/api";
 import { applyDefaultServiceStart, OBJECT_KINDS } from "@/lib/orderIntakeSteps";
 import { normalizeNIP, validateNIP } from "@/lib/nip";
 import {
   activeServiceFlagsOf,
+  formatCurrency,
   installationTypeLabels,
-  isServicePeriodEnded,
-  servicePeriodLabel,
   statusLabels,
   todayIsoLocal,
 } from "@/lib/utils";
@@ -85,6 +83,26 @@ import {
   toMapsUrl,
 } from "@/lib/maps-url";
 import { ObjectServicesEditor } from "./ObjectServicesEditor";
+import { OrderTargetScopePanel } from "./OrderTargetScope";
+import { abonamentLinesOf, useAmountsContextGuard, useOrderTargetScope } from "@/lib/orderTargetScope";
+import { SERVICE_REGISTRY, type ServiceKey } from "@/lib/serviceRegistry";
+
+/**
+ * Migawka zlecenia (`serviceChanges`). Lista `GET /orders` oddaje ją jako tekst JSON (karta `GET /orders/:id` — sparsowaną),
+ * a formularz edycji dostaje wiersz z listy — czytamy oba kształty (Ekipa S: S-4/S-5).
+ */
+function snapshotOf(order: Order | null | undefined): ServiceChanges | null {
+  const sc = order?.serviceChanges as unknown;
+  if (typeof sc === "string") {
+    try {
+      const v = JSON.parse(sc) as ServiceChanges | null;
+      return v && typeof v === "object" && v.before && v.after ? v : null;
+    } catch {
+      return null;
+    }
+  }
+  return (sc as ServiceChanges | null | undefined) ?? null;
+}
 
 interface OrderFormProps {
   open: boolean;
@@ -122,14 +140,6 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
   const [servicesValid, setServicesValid] = useState(true);
   /** Podpowiedź startu ostatnio rozdana wierszom — patrz `handleChange`. */
   const prevDefaultStart = useRef(todayIsoLocal());
-
-  /**
-   * Okresy obiektu JUŻ ISTNIEJĄCEGO, tylko do odczytu. Zlecenie podpięte do
-   * obiektu z kartoteki niczego w nim nie zmienia (decyzja: kartoteka jest
-   * źródłem prawdy), ale handlowiec musi widzieć, co ten obiekt ma dziś.
-   */
-  const [linkedServices, setLinkedServices] = useState<ObjectService[] | null>(null);
-  const [linkedLoading, setLinkedLoading] = useState(false);
 
   // Lokalizacja: nota pod polem linku + zajętość przycisku „Sprawdź link”.
   const [locationNote, setLocationNote] = useState<string | null>(null);
@@ -175,6 +185,52 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
     objectInstallationType: "new",
   });
 
+  /** Obiekt z kartoteki, na który idzie zlecenie (`null` = zakładanie nowego obiektu). */
+  const linkedObjectId = createObject ? null : formData.objectId ?? null;
+  /** Start podpowiadany nowym okresom: „Początek usługi” albo dziś. */
+  const defaultServiceStart =
+    (formData.serviceStartDate || "").trim() || todayIsoLocal();
+
+  /*
+   * T1-W1: zakres zlecenia na obiekcie z kartoteki (stan docelowy) — wspólny z kreatorem `/orders/formularz`
+   * (tryb „Rozszerzenie usługi”), patrz `OrderTargetScope.tsx`.
+   */
+  const scope = useOrderTargetScope({
+    active: open,
+    objectId: linkedObjectId,
+    flags: formData,
+    onFlagChange: (field, on) => setFormData((prev) => ({ ...prev, [field]: on })),
+    targetCams: formData.cameraCount ?? null,
+    defaultServiceStart,
+    prevPeriods: order ? objectServices : [],
+  });
+  const { linkedState, targetKeys, setAddedKeys, svcTouched, setSvcTouched, setServiceFlag, buildTargetPeriods } = scope;
+
+  /*
+   * F2-2 (Ekipa F3): kwoty i kamery wpisane dla obiektu A nie jadą po cichu do zlecenia na obiekcie B (ani z „nowego
+   * obiektu” na obiekt z kartoteki) — ramka „Zmieniono obiekt — sprawdź zakres i kwoty” + blokada zapisu do decyzji.
+   * Wcześniej (także w HEAD) `handleSelectObject` zostawiał kwoty poprzedniego obiektu bez słowa.
+   */
+  const amountsCtxKey = createObject ? "new" : formData.objectId != null ? `obj:${formData.objectId}` : null;
+  const amountsGuard = useAmountsContextGuard(amountsCtxKey);
+  const { reset: resetAmountsCtx } = amountsGuard;
+  const AMOUNT_FIELDS = ["cameraCount", "monthlyAmount", "monthlyGi", "monthlyOfi", "rentalAmount"] as const;
+  const amountLabels: Record<(typeof AMOUNT_FIELDS)[number], string> = {
+    cameraCount: "kamery",
+    monthlyAmount: "abonament",
+    monthlyGi: "w tym GI",
+    monthlyOfi: "w tym OFI",
+    rentalAmount: "dzierżawa",
+  };
+  const amountValues = AMOUNT_FIELDS.filter((k) => formData[k] != null).map((k) => `${amountLabels[k]} ${formData[k]}`);
+  const amountsStale = !order && amountsGuard.isStale(amountValues.length > 0);
+  const clearAmounts = () => {
+    setFormData((prev) => ({ ...prev, cameraCount: undefined, monthlyAmount: undefined, monthlyGi: undefined, monthlyOfi: undefined, rentalAmount: undefined }));
+    resetAmountsCtx(null);
+  };
+  /** F2-4/F2-5: świeże okresy wybranego obiektu jeszcze się wczytują — zapis niedostępny. */
+  const scopeLoading = linkedObjectId != null && scope.linkedLoading;
+
   // Reset form when dialog opens/closes
   useEffect(() => {
     if (open) {
@@ -191,6 +247,7 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
       setError(null);
       setServicesValid(true);
       setLocationNote(null);
+      resetAmountsCtx(null);
 
       /*
        * Okresy usług: przy edycji bierzemy to, co zapamiętało zlecenie, a gdy
@@ -217,6 +274,12 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
         });
       }
       setObjectServices(order?.objectServices ?? derived);
+      setAddedKeys(
+        (order?.objectServices ?? derived)
+          .map((p) => p.service as ServiceKey)
+          .filter((k, i, all) => SERVICE_REGISTRY.some((d) => d.key === k) && all.indexOf(k) === i)
+      );
+      setSvcTouched(false);
 
       setFormData({
         requesterName: order?.requesterName || "",
@@ -243,6 +306,9 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
         megaphoneCount: order?.megaphoneCount ?? undefined,
         vtoolsOfferNumber: order?.vtoolsOfferNumber || "",
         monthlyAmount: order?.monthlyAmount ?? undefined,
+        // S-4 (Ekipa S): kwoty „w tym GI/OFI” przy edycji — bieżące linie z migawki zlecenia (kolumn linii zlecenie nie ma).
+        monthlyGi: snapshotOf(order)?.after?.monthlyGi ?? undefined,
+        monthlyOfi: snapshotOf(order)?.after?.monthlyOfi ?? undefined,
         contractLengthMonths: order?.contractLengthMonths ?? undefined,
         rentalAmount: order?.rentalAmount ?? undefined,
         rentalLengthMonths: order?.rentalLengthMonths ?? undefined,
@@ -273,7 +339,7 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
         loadContractorObjects(order.payerContractorId);
       }
     }
-  }, [open, order]);
+  }, [open, order, setAddedKeys, setSvcTouched, resetAmountsCtx]);
 
   const loadContractorObjects = async (contractorId: number) => {
     try {
@@ -362,40 +428,13 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
 
   const handleNumberChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const { name, value } = e.target;
+    // F2-2: kwota/kamery należą do bieżącego obiektu (ramki „Zmieniono obiekt” nie zatwierdza się edycją pola).
+    if ((AMOUNT_FIELDS as readonly string[]).includes(name) && !amountsStale) amountsGuard.touch();
     setFormData((prev) => ({
       ...prev,
       [name]: value === "" ? undefined : Number(value),
     }));
   };
-
-  /**
-   * Okresy podpiętego obiektu — tylko do odczytu. Wiersz z listy kontrahenta
-   * usług nie niesie, więc dociągamy okresy wąską trasą `/orders/object-services`
-   * (pełna kartoteka `/objects/:id` wymaga klucza Obiektów i niesie kwoty).
-   */
-  const linkedObjectId = createObject ? null : formData.objectId ?? null;
-  useEffect(() => {
-    if (!open || linkedObjectId == null) {
-      setLinkedServices(null);
-      return;
-    }
-    let cancelled = false;
-    setLinkedLoading(true);
-    getOrderObjectServices(linkedObjectId)
-      .then((res) => {
-        if (!cancelled) setLinkedServices(res.data ?? []);
-      })
-      .catch(() => {
-        // Brak usług w podglądzie nie może blokować zapisu zlecenia.
-        if (!cancelled) setLinkedServices([]);
-      })
-      .finally(() => {
-        if (!cancelled) setLinkedLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [open, linkedObjectId]);
 
   // --- Lokalizacja: link Google Maps ------------------------------------------
 
@@ -450,10 +489,6 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
 
   // --- Usługi zakładanego obiektu ---------------------------------------------
 
-  /** Start podpowiadany nowym okresom: „Początek usługi” albo dziś. */
-  const defaultServiceStart =
-    (formData.serviceStartDate || "").trim() || todayIsoLocal();
-
   /** Stan usług „na dziś” policzony z okresów — to samo, co zrobi backend. */
   const serviceFlags = useMemo(
     () => activeServiceFlagsOf(objectServices.filter((s) => !!s.startDate)),
@@ -463,9 +498,105 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
   /** Czy pokazujemy edytor okresów (tylko przy zakładaniu nowego obiektu). */
   const showServicesEditor = createObject && !order;
 
+  /** Linie abonamentu, dla których formularz pyta o kwotę „w tym” (GI liczona niezależnie). */
+  const lineKeys: ServiceKey[] = linkedObjectId != null ? targetKeys : SERVICE_REGISTRY.filter((d) => serviceFlags[d.flag]).map((d) => d.key);
+  /** Edycja zlecenia, które założyło obiekt — zakres i kwoty zmienia się w kartotece (T1-Ś4). */
+  const createdObjectOrder = order?.kind === "nowy_obiekt";
+  /*
+   * S-4 (Ekipa S): pola „w tym GI/OFI” także w EDYCJI zlecenia na obiekcie z kartoteki (backend przyjmuje je w PUT i liczy
+   * linie migawki) — bez nich podniesiona kwota szła po cichu do ZDW. Zlecenie, które założyło obiekt — nie (T1-Ś4).
+   */
+  const linesEditable = !order || (!createdObjectOrder && linkedObjectId != null);
+  const showGiLine = linesEditable && lineKeys.includes("gi");
+  const showOfiLine = linesEditable && abonamentLinesOf(lineKeys).ofi;
+
+  /*
+   * S-5 (Ekipa S): wyczyszczony warunek zlecenia „zmiana” = zlecenie nie zmienia tej wartości (reguła L4 backendu: wartość
+   * z ostatnio wprowadzonych warunków, bez wprowadzenia — ze stanu przy wygranej/przyjęciu). Formularz pokazuje ją przy
+   * pustym polu (podpowiedź + podgląd), zamiast udawać, że pole jest puste. Zlecenie serwisowe/nowy obiekt — czyszczenie wprost.
+   */
+  const keepRule = order?.kind === "zmiana" && !createdObjectOrder;
+  const orderSnap = useMemo(() => snapshotOf(order), [order]);
+  const keepBase = orderSnap ? orderSnap.applied?.target ?? orderSnap.before : null;
+  const keepSource = orderSnap?.applied ? "ostatnio wprowadzone do kartoteki" : "stan przy przyjęciu/wygranej";
+  const plDate = (d: string | null | undefined) => (d && /^\d{4}-\d{2}-\d{2}/.test(d) ? `${d.slice(8, 10)}.${d.slice(5, 7)}.${d.slice(0, 4)}` : d ?? "");
+  const keepHint = (k: "monthlyAmount" | "rentalAmount" | "contractLengthMonths" | "cameraCount"): string | null => {
+    if (!keepRule || formData[k] != null) return null;
+    if (k === "cameraCount") {
+      // S2-4 (test S2): stan docelowy = kamery z migawki (`after`), nie kolumna zlecenia (po edycji 2, a migawka 4).
+      const keepCams = orderSnap?.after?.cameraCount ?? order?.cameraCount;
+      return orderSnap && order?.cameraCount != null ? `Puste = bez zmiany — zostaje ${keepCams} (łączny stan docelowy).` : null;
+    }
+    if (!keepBase) {
+      return k === "contractLengthMonths"
+        ? "Puste = bez nowego końca umowy (zostaje jak w kartotece)."
+        : `Puste = zlecenie nie zmienia ${k === "monthlyAmount" ? "abonamentu" : "dzierżawy"} (zostaje jak w kartotece).`;
+    }
+    if (k === "monthlyAmount") {
+      const total = (keepBase.monthlyZdw ?? 0) + (keepBase.monthlyOfi ?? 0) + (keepBase.monthlyGi ?? 0);
+      return `Puste = zlecenie nie zmienia abonamentu — obowiązuje ${formatCurrency(total)} (${keepSource}).`;
+    }
+    if (k === "rentalAmount") {
+      return `Puste = zlecenie nie zmienia dzierżawy — obowiązuje ${keepBase.monthlyRental != null ? formatCurrency(keepBase.monthlyRental) : "brak"} (${keepSource}).`;
+    }
+    return `Puste = bez nowego końca umowy — zostaje ${keepBase.expectedEndDate ? plDate(keepBase.expectedEndDate) : "bez daty"} (${keepSource}).`;
+  };
+  const keepPlaceholder = (k: "monthlyAmount" | "rentalAmount"): string | undefined => {
+    if (!keepRule || !keepBase) return undefined;
+    const v = k === "monthlyAmount" ? (keepBase.monthlyZdw ?? 0) + (keepBase.monthlyOfi ?? 0) + (keepBase.monthlyGi ?? 0) : keepBase.monthlyRental;
+    return v != null ? `obowiązuje ${v}` : undefined;
+  };
+  /**
+   * S2-9 (test S2): wyczyszczone „w tym GI/OFI” w edycji = linia bez zmiany (backend zostawia linię z migawki `after`, reszta
+   * łącznej kwoty idzie do ZDW). Pokazujemy ją jak pozostałe pola: podpowiedź + placeholder „obowiązuje …”.
+   */
+  const lineKeep = (k: "monthlyGi" | "monthlyOfi"): number | null => {
+    if (!order || !keepRule || formData[k] != null) return null;
+    const v = orderSnap?.after?.[k];
+    return v != null ? v : null;
+  };
+  /** Podgląd edycji: co zrobią wyczyszczone pola i podział GI/OFI (S-4/S-5). */
+  const termsPreview = useMemo(() => {
+    if (!order || !keepRule) return [] as { text: string; warn?: boolean }[];
+    const out: { text: string; warn?: boolean }[] = [];
+    const labels = { monthlyAmount: "Abonament", rentalAmount: "Dzierżawa", contractLengthMonths: "Długość umowy", cameraCount: "Liczba kamer" } as const;
+    for (const k of ["monthlyAmount", "rentalAmount", "contractLengthMonths", "cameraCount"] as const) {
+      if (order[k] != null && formData[k] == null) {
+        const h = keepHint(k);
+        if (h) out.push({ text: `${labels[k]} — pole wyczyszczone: ${h.replace(/^Puste = /, "")}` });
+      }
+    }
+    const total = formData.monthlyAmount ?? null;
+    const giTyped = showGiLine ? formData.monthlyGi ?? null : null;
+    const ofiTyped = showOfiLine ? formData.monthlyOfi ?? null : null;
+    // S2-9: pole wyczyszczone → linia z migawki (bez zmian), jak liczy backend.
+    const giKeep = showGiLine ? lineKeep("monthlyGi") : null;
+    const ofiKeep = showOfiLine ? lineKeep("monthlyOfi") : null;
+    const gi = giTyped ?? giKeep;
+    const ofi = ofiTyped ?? ofiKeep;
+    if (giTyped != null && giTyped < 0) out.push({ text: `Kwota „w tym GI” nie może być ujemna (${formatCurrency(giTyped)}) — popraw.`, warn: true });
+    if (ofiTyped != null && ofiTyped < 0) out.push({ text: `Kwota „w tym OFI” nie może być ujemna (${formatCurrency(ofiTyped)}) — popraw.`, warn: true });
+    if (total != null && (gi != null || ofi != null) && !((giTyped ?? 0) < 0 || (ofiTyped ?? 0) < 0)) {
+      const zdw = Math.round((total - (gi ?? 0) - (ofi ?? 0)) * 100) / 100;
+      out.push(
+        zdw < 0
+          ? { text: `Linie GI/OFI (${formatCurrency((gi ?? 0) + (ofi ?? 0))}) są większe niż łączny abonament ${formatCurrency(total)} — popraw kwoty.`, warn: true }
+          : {
+              text: `Abonament łącznie ${formatCurrency(total)}: ${gi != null ? `GI ${formatCurrency(gi)}${giTyped == null ? " (bez zmian)" : ""}, ` : ""}${
+                ofi != null ? `OFI ${formatCurrency(ofi)}${ofiTyped == null ? " (bez zmian)" : ""}, ` : ""
+              }ZDW ${formatCurrency(zdw)}${ofi == null && orderSnap?.after?.monthlyOfi ? ` (+ OFI bez zmian)` : ""}.`,
+            }
+      );
+    }
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [order, orderSnap, keepRule, keepBase, formData, showGiLine, showOfiLine]);
+
   const handleSelectObject = (obj: OrderPayerObject) => {
     setSelectedObject(obj);
     setCreateObject(false);
+    setAddedKeys([]);
+    setSvcTouched(false);
     setFormData((prev) => ({
       ...prev,
       objectId: obj.id,
@@ -520,9 +651,32 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
       setError("Wybierz lub utwórz obiekt");
       return;
     }
+    if (scopeLoading) {
+      setError("Wczytuję usługi obiektu — zapis będzie możliwy za chwilę.");
+      return;
+    }
+    if (amountsStale) {
+      setError("Zmieniono obiekt — sprawdź zakres i kwoty: wyczyść je albo potwierdź „Zostaw” w ramce przy danych obiektu.");
+      return;
+    }
 
     setLoading(true);
     try {
+      /*
+       * T1-W1: obiekt z kartoteki — zakres zlecenia = pełny STAN DOCELOWY (usługi obiektu ∪ dopisane), a nie
+       * pusta lista. Przy edycji bez ruszania zakresu odsyłamy zakres zlecenia bez zmian (ADV-L1/L2).
+       */
+      const existingTarget = !createObject && linkedObjectId != null && (!order || (svcTouched && !createdObjectOrder));
+      /*
+       * S-5 (Ekipa S): pole liczbowe wyczyszczone w edycji jedzie jako `null` (wcześniej `undefined` znikało z body PUT,
+       * a backend czytał brak klucza jako „bez zmiany” — reguła L4 działała tylko przez API).
+       */
+      const cleared: Partial<Record<keyof OrderInput, null>> = {};
+      if (order) {
+        for (const k of ["cameraCount", "megaphoneCount", "monthlyAmount", "contractLengthMonths", "rentalAmount", "rentalLengthMonths"] as const) {
+          if (formData[k] == null && order[k] != null) cleared[k] = null;
+        }
+      }
       await onSubmit({
         ...formData,
         payerNip: normalizeNIP(formData.payerNip),
@@ -530,7 +684,10 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
         createObject,
         // Okresy usług zakładanego obiektu; flagi `objectHas*` jadą obok tylko
         // dla zgodności i są z nich WYLICZONE (`activeServiceFlagsOf`).
-        objectServices,
+        objectServices: existingTarget ? buildTargetPeriods() : objectServices,
+        // Linie GI/OFI tylko przy przyjęciu (PUT ich nie zna — zlecenie nie ma kolumn linii).
+        monthlyGi: showGiLine ? formData.monthlyGi : undefined,
+        monthlyOfi: showOfiLine ? formData.monthlyOfi : undefined,
         objectHasCameras: !!serviceFlags.hasCameras,
         objectCameraCount: serviceFlags.cameraCount,
         objectHasSswin: !!serviceFlags.hasSswin,
@@ -539,11 +696,12 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
         objectHasVideoverification: !!serviceFlags.hasVideoverification,
         objectHasKd: !!serviceFlags.hasKd,
         objectHasGi: !!serviceFlags.hasGi,
+        ...(cleared as Partial<OrderInput>),
       });
       onClose();
-    } catch (err: any) {
+    } catch (err) {
       console.error("Error submitting form:", err);
-      setError(err.message || "Wystąpił błąd podczas zapisywania");
+      setError((err instanceof Error && err.message) || "Wystąpił błąd podczas zapisywania");
     } finally {
       setLoading(false);
     }
@@ -846,57 +1004,49 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
                 </div>
               )}
 
-              {/* Usługi obiektu JUŻ ISTNIEJĄCEGO — tylko do odczytu. Zlecenie
-                  podpięte do kartoteki niczego w niej nie zmienia (kartoteka
-                  jest źródłem prawdy), więc pokazujemy stan, zamiast pozwalać
-                  edytować go w dwóch miejscach naraz. */}
-              {linkedObjectId != null && (
+              {/* Usługi obiektu JUŻ ISTNIEJĄCEGO + zakres zlecenia jako STAN DOCELOWY
+                  (T1-W1). Zapis zlecenia kartoteki nie zmienia — zmiana trafia do
+                  niej dopiero przez „Wprowadź do kartoteki” na karcie zlecenia. */}
+              {amountsStale && (
                 <div
-                  className="rounded-lg border border-slate-200 bg-white p-3 space-y-2"
-                  data-testid="order-object-services"
+                  className="space-y-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900"
+                  data-testid="order-object-changed"
+                  role="alert"
                 >
-                  <div className="flex flex-wrap items-baseline justify-between gap-2">
-                    <span className="flex items-center gap-1.5 text-sm font-medium text-slate-700">
-                      <ShieldCheck className="h-4 w-4 text-indigo-500" />
-                      Usługi tego obiektu
-                    </span>
-                    <a
-                      href={`/objects/${linkedObjectId}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 text-xs text-indigo-600 hover:underline"
-                      data-testid="order-object-link"
-                    >
-                      Kartoteka obiektu
-                      <ExternalLink className="h-3 w-3" aria-hidden />
-                    </a>
-                  </div>
-                  {linkedLoading ? (
-                    <p className="text-sm text-slate-500">Wczytywanie usług…</p>
-                  ) : linkedServices && linkedServices.length > 0 ? (
-                    <ul className="space-y-1 text-sm">
-                      {linkedServices.map((s) => (
-                        <li
-                          key={s.id}
-                          className={
-                            isServicePeriodEnded(s)
-                              ? "text-slate-400 line-through"
-                              : "text-slate-700"
-                          }
-                        >
-                          {servicePeriodLabel(s)}
-                        </li>
-                      ))}
-                    </ul>
-                  ) : (
-                    <p className="text-sm text-slate-500">
-                      Ten obiekt nie ma jeszcze zapisanych okresów usług.
-                    </p>
-                  )}
-                  <p className="text-xs text-slate-500">
-                    Usługi zmienisz w kartotece obiektu — zlecenie ich nie nadpisuje.
+                  <p className="font-medium">Zmieniono obiekt — sprawdź zakres i kwoty.</p>
+                  <p className="text-xs">
+                    Te wartości wpisano dla {amountsGuard.amountsCtx === "new" ? "nowego obiektu" : "poprzedniego obiektu"}:{" "}
+                    <strong>{amountValues.join(", ")}</strong>. Zakres i podgląd „było → będzie” poniżej są już dla
+                    wybranego obiektu.
                   </p>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={clearAmounts}
+                      className="rounded border border-amber-400 bg-white px-2 py-0.5 text-xs font-medium text-amber-900 hover:bg-amber-100"
+                      data-testid="order-object-changed-clear"
+                    >
+                      Wyczyść kwoty i kamery
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => resetAmountsCtx(amountsCtxKey)}
+                      className="rounded border border-amber-400 bg-white px-2 py-0.5 text-xs font-medium text-amber-900 hover:bg-amber-100"
+                      data-testid="order-object-changed-keep"
+                    >
+                      Zostaw — sprawdziłem, dotyczą tego obiektu
+                    </button>
+                  </div>
                 </div>
+              )}
+
+              {linkedObjectId != null && (
+                <OrderTargetScopePanel
+                  scope={scope}
+                  objectId={linkedObjectId}
+                  createdObjectOrder={createdObjectOrder}
+                  amountTyped={!!formData.monthlyAmount}
+                />
               )}
 
               {/* New Object Form */}
@@ -1165,12 +1315,7 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
                 <Checkbox
                   id="isCameraInstallation"
                   checked={formData.isCameraInstallation}
-                  onCheckedChange={(checked) =>
-                    setFormData((prev) => ({
-                      ...prev,
-                      isCameraInstallation: checked as boolean,
-                    }))
-                  }
+                  onCheckedChange={(checked) => setServiceFlag("kamery", checked === true)}
                 />
                 <Label
                   htmlFor="isCameraInstallation"
@@ -1206,12 +1351,7 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
                     <Checkbox
                       id="interventionGroup"
                       checked={formData.interventionGroup}
-                      onCheckedChange={(checked) =>
-                        setFormData((prev) => ({
-                          ...prev,
-                          interventionGroup: checked as boolean,
-                        }))
-                      }
+                      onCheckedChange={(checked) => setServiceFlag("gi", checked === true)}
                     />
                     <Label
                       htmlFor="interventionGroup"
@@ -1224,12 +1364,7 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
                     <Checkbox
                       id="videoReception"
                       checked={formData.videoReception}
-                      onCheckedChange={(checked) =>
-                        setFormData((prev) => ({
-                          ...prev,
-                          videoReception: checked as boolean,
-                        }))
-                      }
+                      onCheckedChange={(checked) => setServiceFlag("wideorecepcja", checked === true)}
                     />
                     <Label
                       htmlFor="videoReception"
@@ -1251,10 +1386,20 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
                     name="cameraCount"
                     type="number"
                     min="0"
-                    value={formData.cameraCount || ""}
+                    value={formData.cameraCount ?? ""}
                     onChange={handleNumberChange}
+                    placeholder={
+                      linkedObjectId != null && linkedState.cameraCount != null
+                        ? `w kartotece: ${linkedState.cameraCount}`
+                        : undefined
+                    }
                     className="bg-white border-slate-300 focus:border-indigo-500 focus:ring-indigo-500"
                   />
+                  {linkedObjectId != null && !createdObjectOrder && (
+                    <p className="text-xs text-slate-500" data-testid="order-camera-hint">
+                      {keepHint("cameraCount") ?? "Łączna liczba kamer po zleceniu (puste = bez zmiany)."}
+                    </p>
+                  )}
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="megaphoneCount" className="text-slate-700">
@@ -1308,10 +1453,14 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
                     type="number"
                     step="0.01"
                     min="0"
-                    value={formData.monthlyAmount || ""}
+                    value={formData.monthlyAmount ?? ""}
                     onChange={handleNumberChange}
+                    placeholder={keepPlaceholder("monthlyAmount")}
                     className="bg-white border-slate-300 focus:border-indigo-500 focus:ring-indigo-500"
                   />
+                  {keepHint("monthlyAmount") && (
+                    <p className="text-xs text-slate-500" data-testid="order-term-keep-monthlyAmount">{keepHint("monthlyAmount")}</p>
+                  )}
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="contractLengthMonths" className="text-slate-700">
@@ -1326,6 +1475,9 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
                     onChange={handleNumberChange}
                     className="bg-white border-slate-300 focus:border-indigo-500 focus:ring-indigo-500"
                   />
+                  {keepHint("contractLengthMonths") && (
+                    <p className="text-xs text-slate-500" data-testid="order-term-keep-contractLengthMonths">{keepHint("contractLengthMonths")}</p>
+                  )}
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="rentalAmount" className="text-slate-700">
@@ -1337,10 +1489,14 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
                     type="number"
                     step="0.01"
                     min="0"
-                    value={formData.rentalAmount || ""}
+                    value={formData.rentalAmount ?? ""}
                     onChange={handleNumberChange}
+                    placeholder={keepPlaceholder("rentalAmount")}
                     className="bg-white border-slate-300 focus:border-indigo-500 focus:ring-indigo-500"
                   />
+                  {keepHint("rentalAmount") && (
+                    <p className="text-xs text-slate-500" data-testid="order-term-keep-rentalAmount">{keepHint("rentalAmount")}</p>
+                  )}
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="rentalLengthMonths" className="text-slate-700">
@@ -1356,6 +1512,71 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
                     className="bg-white border-slate-300 focus:border-indigo-500 focus:ring-indigo-500"
                   />
                 </div>
+                {showGiLine && (
+                  <div className="space-y-2">
+                    <Label htmlFor="monthlyGi" className="text-slate-700">
+                      W tym grupa interwencyjna (zł netto)
+                    </Label>
+                    <Input
+                      id="monthlyGi"
+                      name="monthlyGi"
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      data-testid="order-monthly-gi"
+                      value={formData.monthlyGi ?? ""}
+                      placeholder={lineKeep("monthlyGi") != null ? `obowiązuje ${lineKeep("monthlyGi")}` : undefined}
+                      onChange={handleNumberChange}
+                      className="bg-white border-slate-300 focus:border-indigo-500 focus:ring-indigo-500"
+                    />
+                    {lineKeep("monthlyGi") != null ? (
+                      <p className="text-xs text-slate-500" data-testid="order-term-keep-monthlyGi">
+                        Puste = linia GI bez zmian — obowiązuje {formatCurrency(lineKeep("monthlyGi")!)}; reszta abonamentu idzie do ZDW.
+                      </p>
+                    ) : (
+                      <p className="text-xs text-slate-500">
+                        Kwota linii GI {linkedObjectId != null ? "po zmianie" : ""} — liczona osobno; puste = przyrost abonamentu trafi do jednej linii.
+                      </p>
+                    )}
+                  </div>
+                )}
+                {showOfiLine && (
+                  <div className="space-y-2">
+                    <Label htmlFor="monthlyOfi" className="text-slate-700">
+                      W tym ochrona fizyczna (zł netto)
+                    </Label>
+                    <Input
+                      id="monthlyOfi"
+                      name="monthlyOfi"
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      data-testid="order-monthly-ofi"
+                      value={formData.monthlyOfi ?? ""}
+                      placeholder={lineKeep("monthlyOfi") != null ? `obowiązuje ${lineKeep("monthlyOfi")}` : undefined}
+                      onChange={handleNumberChange}
+                      className="bg-white border-slate-300 focus:border-indigo-500 focus:ring-indigo-500"
+                    />
+                    {lineKeep("monthlyOfi") != null && (
+                      <p className="text-xs text-slate-500" data-testid="order-term-keep-monthlyOfi">
+                        Puste = linia OFI bez zmian — obowiązuje {formatCurrency(lineKeep("monthlyOfi")!)}; reszta abonamentu idzie do ZDW.
+                      </p>
+                    )}
+                  </div>
+                )}
+                {termsPreview.length > 0 && (
+                  <div className="col-span-3 rounded-md bg-slate-50 px-2.5 py-2 text-xs" data-testid="order-terms-preview">
+                    <p className="font-medium text-slate-600">Po zapisie (kwoty i warunki):</p>
+                    <ul className="space-y-0.5">
+                      {termsPreview.map((l) => (
+                        <li key={l.text} className={l.warn ? "text-amber-700" : "text-indigo-700"} data-testid="order-terms-preview-line">
+                          {l.warn ? "⚠ " : "• "}
+                          {l.text}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
                 <div className="space-y-2">
                   <Label htmlFor="payerInvoiceEmail" className="text-slate-700">
                     Mail do faktur płatnika
@@ -1474,10 +1695,11 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
           </Button>
           <Button
             onClick={handleSubmit}
-            disabled={loading}
+            disabled={loading || scopeLoading}
             className="bg-indigo-600 hover:bg-indigo-700 text-white"
+            data-testid="order-form-submit"
           >
-            {loading ? "Zapisywanie..." : order ? "Zapisz zmiany" : "Utwórz zlecenie"}
+            {loading ? "Zapisywanie..." : scopeLoading ? "Wczytuję usługi obiektu…" : order ? "Zapisz zmiany" : "Utwórz zlecenie"}
           </Button>
         </DialogFooter>
       </DialogContent>

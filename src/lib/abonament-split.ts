@@ -224,6 +224,30 @@ export function wonMonthlyGain(raw: string | null | undefined): number | null {
 }
 
 /**
+ * T1-Ś3 (test na kartotece 2026-11-26): JEDNO źródło KPI „Wygrane” dla pulpitu/kanbanu
+ * (`src/routes/leads.ts`, `wonMonthlySum`) i lejka analityki (`GET /analytics/lejek`). Wcześniej
+ * nowy obiekt w lejku brał `leads.estimated_monthly` (kwota z wygranej), a pulpit kwotę zlecenia —
+ * po edycji zlecenia liczby się rozjeżdżały. Reguła:
+ *  - istniejący obiekt (`kind ≠ nowy_obiekt`): przyrost z migawki (`wonMonthlyGain`), bez niej — baza;
+ *  - nowy obiekt i brak migawki: baza = abonament ZLECENIA (> 0), a bez zlecenia abonament szansy.
+ * Kolumny SQL do selecta: `WON_ORDER_MONTHLY_SQL`, `WON_ORDER_CHANGES_SQL` (podzapytania po `leads.order_id`).
+ */
+export const WON_ORDER_MONTHLY_SQL: SQL = sql`(select o.monthly_amount from orders o where o.id = leads.order_id and o.monthly_amount > 0)`;
+export const WON_ORDER_CHANGES_SQL: SQL = sql`(select coalesce(o.service_changes, ${EMPTY_CHANGES_JSON}) from orders o where o.id = leads.order_id and o.kind = 'zmiana')`;
+
+export function wonLeadMonthly(r: {
+  kind: string | null;
+  wonChanges: string | null;
+  orderChanges: string | null;
+  orderMonthly: number | null;
+  estimatedMonthly: number | null;
+}): number {
+  const om = Number(r.orderMonthly ?? 0);
+  const base = om > 0 ? om : Number(r.estimatedMonthly ?? 0) || 0;
+  return r.kind !== "nowy_obiekt" ? wonMonthlyGain(r.wonChanges ?? r.orderChanges) ?? base : base;
+}
+
+/**
  * Te same wyrażenia w SQL — do filtrów, sortowania i agregatów. Nazwy kolumn
  * piszemy DOSŁOWNIE (`objects.monthly_zdw`), bo drizzle 0.36 renderuje
  * interpolowaną kolumnę bez kwalifikatora tabeli, a w podzapytaniu skorelowanym

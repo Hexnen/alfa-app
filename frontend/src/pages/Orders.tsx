@@ -79,6 +79,7 @@ import { cn } from "@/lib/utils";
 import { usePerms } from "@/auth/permissions";
 import { ReadOnlyBanner } from "@/components/ReadOnlyBanner";
 import { WarningsList } from "@/components/ui/warnings-list";
+import { camerasCount } from "@/lib/calendar-labels";
 
 const orderStatuses = [
   { value: "all", label: "Wszystkie" },
@@ -332,7 +333,24 @@ export function Orders() {
     try {
       // Backend wymaga echa `updatedAt` wersji, którą użytkownik miał na
       // ekranie — bez tego odrzuca zapis (428).
-      await updateOrder(editingOrder.id, data, editingOrder.updatedAt);
+      const res = await updateOrder(editingOrder.id, data, editingOrder.updatedAt);
+      /*
+       * Kontrakt ekipy L: PUT zwraca `warnings[]`, a zmiana warunków zlecenia JUŻ wprowadzonego
+       * zeruje `appliedAt` — przycisk „Wprowadź do kartoteki” wraca na karcie zlecenia. Mówimy o tym
+       * wprost (lista odświeża się niżej, karta zlecenia przy wejściu).
+       */
+      // S-1 (test T3-S): PUT zwraca ostrzeżenia w `data.warnings` (jak POST); starszy backend miał je tylko na górze odpowiedzi.
+      const warns = [...warningsOf(res.data?.warnings?.length ? res.data : (res as { warnings?: string[] }))];
+      const reopened = !!editingOrder.appliedAt && res.data != null && res.data.appliedAt == null;
+      // S2-3 (test S2): backend mówi o tym samym też słowami „przywrócone… do wprowadzenia” / „Wprowadź do kartoteki” — bez dubla.
+      if (reopened && !warns.some((w) => /wprowadzon|do wprowadzenia|wprowadź/i.test(w))) {
+        warns.unshift(
+          "Zlecenie było już wprowadzone do kartoteki — wprowadź zmianę ponownie („Wprowadź do kartoteki” na karcie zlecenia)."
+        );
+      }
+      setCreatedWarnings(
+        warns.length ? { orderNumber: res.data?.orderNumber ?? editingOrder.orderNumber ?? "", warnings: warns } : null
+      );
     } catch (err) {
       if ((err as { status?: number }).status === 409) {
         // Ktoś zapisał zlecenie w międzyczasie. Odświeżamy listę (świeże
@@ -709,7 +727,7 @@ export function Orders() {
                       {order.isCameraInstallation && (
                         <Badge variant="outline" className="text-xs">
                           <Camera className="w-3 h-3 mr-1" />
-                          {order.cameraCount || 0} kamer
+                          {camerasCount(order.cameraCount || 0)}
                         </Badge>
                       )}
                       {order.megaphoneCount ? (

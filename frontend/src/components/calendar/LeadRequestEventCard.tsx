@@ -16,9 +16,9 @@ import { useCallback, useEffect, useState } from "react";
 import { CheckCircle2, ExternalLink, Loader2, MapPin, PencilRuler, Wrench } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { usePerms } from "@/auth/permissions";
-import { getMonitoringProjects, leadRequestsApi, type LeadRequestBrief, type MonitoringProject } from "@/lib/api";
+import { apiErrorCode, apiErrorText, getMonitoringProjects, leadRequestsApi, type LeadRequestBrief, type MonitoringProject } from "@/lib/api";
 import { serviceLabel } from "@/lib/serviceRegistry";
-import { pillClass } from "@/lib/calendar-labels";
+import { pillClass, camerasCount } from "@/lib/calendar-labels";
 import { cn, formatDate, joinAddress } from "@/lib/utils";
 
 const designerHref = (id: number) => `/monitoring/designer.html?id=${id}`;
@@ -33,6 +33,7 @@ export function LeadRequestEventCard({ eventId }: { eventId: number }) {
   const [attachOpen, setAttachOpen] = useState(false);
   const [candidates, setCandidates] = useState<MonitoringProject[] | null>(null);
   const [attachId, setAttachId] = useState<string>("");
+  const [confirmEmpty, setConfirmEmpty] = useState(false);
 
   const load = useCallback(async () => {
     if (!allowed) return;
@@ -51,6 +52,9 @@ export function LeadRequestEventCard({ eventId }: { eventId: number }) {
   if (!allowed || !item) return null;
   const l = item.lead;
   const pending = item.status === "pending";
+  /** K4: projekt założony/podpięty, ale technik jeszcze nie oznaczył go jako gotowego. */
+  const drafting = pending && item.projectId != null;
+  const draftProject = drafting ? item.projects.find((p) => p.id === item.projectId) ?? null : null;
 
   const create = async (projectId?: number) => {
     setBusy(true);
@@ -58,6 +62,8 @@ export function LeadRequestEventCard({ eventId }: { eventId: number }) {
     // Nowa karta otwierana SYNCHRONICZNIE z kliknięcia (blokery popupów), adres po odpowiedzi.
     const win = projectId == null ? window.open("about:blank", "_blank") : null;
     try {
+      // K4: projekt nie zamyka prośby (od ekipy K2 to domyślne zachowanie backendu) — technik oznacza
+      // projekt jako gotowy, gdy coś narysuje.
       const res = await leadRequestsApi.createProject(item.id, projectId != null ? { projectId } : {});
       const p = res.data?.project;
       if (p && win) win.location.href = designerHref(p.id);
@@ -66,7 +72,22 @@ export function LeadRequestEventCard({ eventId }: { eventId: number }) {
       await load();
     } catch (e) {
       win?.close();
-      setError(e instanceof Error ? e.message : "Nie udało się założyć projektu.");
+      setError(apiErrorText(e, "Nie udało się założyć projektu."));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const markDone = async (force = false) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await leadRequestsApi.markDone(item.id, force ? { force: true } : {});
+      setConfirmEmpty(false);
+      await load();
+    } catch (e) {
+      if (apiErrorCode(e) === "PROJECT_EMPTY") setConfirmEmpty(true);
+      else setError(apiErrorText(e, "Nie udało się oznaczyć projektu jako gotowego."));
     } finally {
       setBusy(false);
     }
@@ -100,7 +121,7 @@ export function LeadRequestEventCard({ eventId }: { eventId: number }) {
         <Wrench className="h-4 w-4 text-amber-700 dark:text-amber-300" aria-hidden />
         Prośba handlowca o projekt CCTV
         <span className={pillClass(pending ? "amber" : item.status === "done" ? "emerald" : "muted", { compact: true })}>
-          {pending ? "czeka" : item.status === "done" ? "projekt gotowy" : "wycofana"}
+          {drafting ? "w przygotowaniu" : pending ? "czeka" : item.status === "done" ? "projekt gotowy" : "wycofana"}
         </span>
       </p>
       <dl className="grid gap-x-3 gap-y-1 text-xs sm:grid-cols-[100px_1fr]">
@@ -132,7 +153,7 @@ export function LeadRequestEventCard({ eventId }: { eventId: number }) {
             <dt className="text-muted-foreground">Usługi</dt>
             <dd>
               {l.services.map((s) => serviceLabel(s)).join(", ")}
-              {l.cameraCount != null ? ` · ok. ${l.cameraCount} kamer` : ""}
+              {l.cameraCount != null ? ` · ok. ${camerasCount(l.cameraCount)}` : ""}
             </dd>
           </>
         )}
@@ -167,7 +188,31 @@ export function LeadRequestEventCard({ eventId }: { eventId: number }) {
         </ul>
       )}
 
-      {pending && canWrite && (
+      {drafting && canWrite && (
+        <div className="space-y-1.5" data-testid="lead-request-drafting">
+          <p className="text-xs text-muted-foreground">
+            Projekt jest podpięty{draftProject ? ` (${camerasCount(draftProject.cameras)})` : ""}. Handlowiec widzi go jako „w
+            przygotowaniu”, dopóki nie oznaczysz go jako gotowego (to też zamknie to zadanie).
+          </p>
+          {confirmEmpty ? (
+            <div className="flex flex-wrap items-center gap-2" role="alert">
+              <span className="text-xs text-amber-800 dark:text-amber-300">Projekt jest pusty — przekazać go mimo to?</span>
+              <Button type="button" size="sm" variant="outline" className="h-11 md:h-8" disabled={busy} onClick={() => void markDone(true)} data-testid="lead-request-done-force">
+                Tak, przekaż pusty
+              </Button>
+              <Button type="button" size="sm" variant="ghost" className="h-11 md:h-8" disabled={busy} onClick={() => setConfirmEmpty(false)}>
+                Wróć do rysowania
+              </Button>
+            </div>
+          ) : (
+            <Button type="button" size="sm" className="h-11 md:h-8" disabled={busy} onClick={() => void markDone()} data-testid="lead-request-done">
+              {busy ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <CheckCircle2 className="mr-1.5 h-4 w-4" />}
+              Oznacz projekt jako gotowy
+            </Button>
+          )}
+        </div>
+      )}
+      {pending && !drafting && canWrite && (
         <div className="flex flex-wrap items-center gap-2">
           <Button type="button" size="sm" className="h-11 md:h-8" disabled={busy} onClick={() => void create()} data-testid="lead-request-create-project">
             {busy ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <PencilRuler className="mr-1.5 h-4 w-4" />}
@@ -180,7 +225,7 @@ export function LeadRequestEventCard({ eventId }: { eventId: number }) {
           )}
         </div>
       )}
-      {pending && canWrite && attachOpen && (
+      {pending && !drafting && canWrite && attachOpen && (
         <div className="flex flex-wrap items-center gap-2" data-testid="lead-request-attach">
           <select
             className={cn("h-11 min-w-0 flex-1 rounded-md border border-input bg-background px-2 text-sm md:h-8")}

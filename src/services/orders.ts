@@ -270,6 +270,19 @@ export function orderObjectServices(body: OrderInput): ObjectServiceInput[] {
 }
 
 /**
+ * T1-W1: usługi wynikające z przełączników zlecenia (montaż kamer → kamery, wideo recepcja → wideorecepcja,
+ * grupa interwencyjna → GI). Dla zlecenia na ISTNIEJĄCY obiekt to część stanu docelowego (patrz
+ * `createOrderInTransactionSync`); `PUT /orders` używa tej samej mapy przy przełączeniu flagi.
+ */
+export function orderFlagServices(f: { isCameraInstallation?: boolean | null; videoReception?: boolean | null; interventionGroup?: boolean | null }): ServiceKey[] {
+  return [
+    ...(f.isCameraInstallation ? (["kamery"] as const) : []),
+    ...(f.videoReception ? (["wideorecepcja"] as const) : []),
+    ...(f.interventionGroup ? (["gi"] as const) : []),
+  ];
+}
+
+/**
  * Data przesunięta o N miesięcy (`2026-01-31` + 1 mies. → `2026-02-28`).
  * Przewidywane zakończenie obiektu ze zlecenia to start usługi + długość umowy.
  */
@@ -394,7 +407,7 @@ export function createOrderInTransactionSync(
     return {
       ok: false,
       status: 400,
-      error: "Either select an existing contractor or create a new one",
+      error: "Wybierz kontrahenta z kartoteki albo zaznacz założenie nowego",
     };
   }
 
@@ -403,7 +416,7 @@ export function createOrderInTransactionSync(
     return {
       ok: false,
       status: 400,
-      error: "Either select an existing object or create a new one",
+      error: "Wybierz obiekt z kartoteki albo zaznacz założenie nowego",
     };
   }
 
@@ -414,14 +427,37 @@ export function createOrderInTransactionSync(
     return {
       ok: false,
       status: 400,
-      error: "Installation type is required when creating a new object",
+      error: "Przy zakładaniu obiektu podaj typ instalacji (nowa albo przejęcie)",
     };
   }
 
   // Zakres usług zlecenia: lista z body albo odtworzona z flag `objectHas*`.
   // Liczona RAZ — trafia i na zlecenie (JSON), i do zakładanego obiektu, więc
   // dwa wyliczenia mogłyby się rozjechać na dacie „dziś” o północy.
-  const orderPeriods = orderObjectServices(body);
+  let orderPeriods = orderObjectServices(body);
+  /*
+   * T1-W1 (test na kartotece 2026-11-26): zlecenie biura na ISTNIEJĄCY obiekt z JAWNYM zakresem usług (OrderForm
+   * wysyła pełny stan docelowy: usługi obiektu ∪ dopisane) — przełączniki „montaż kamer”, „wideo recepcja”
+   * i „grupa interwencyjna” należą do tego zakresu; gdy klient ich nie przysłał jako okresów, dopisujemy je —
+   * zlecenie, mail, migawka „było → będzie” i „Wprowadź do kartoteki” mówią wtedy to samo.
+   * PUSTY zakres (`[]`/brak — stary kształt formularza i klienci API) zostaje bez dopisywania: model ADV-L1/L2
+   * („przełącznik na zleceniu serwisowym to nie zmiana usług”) — zamiast ciszy ostrzeżenie niżej.
+   * Nowy obiekt (zakres = okresy zakładanego obiektu) i wygrana z szansy (własna migawka) bez zmian.
+   */
+  if (!body.createObject && source === "internal" && !options.skipServiceChanges && orderPeriods.length > 0) {
+    const extra = orderFlagServices(body).filter((k) => !orderPeriods.some((p) => normalizeServiceKey(p.service) === k));
+    if (extra.length) {
+      const startDate = body.serviceStartDate || body.installationStartDate || todayIso();
+      orderPeriods = [
+        ...orderPeriods,
+        ...extra.map((k) =>
+          k === "kamery"
+            ? { service: k, startDate, endDate: null, cameraCount: body.cameraCount ?? null }
+            : { service: k, startDate, endDate: null }
+        ),
+      ];
+    }
+  }
   const orderServicesJson = orderPeriods.length > 0 ? JSON.stringify(orderPeriods) : null;
 
   let contractorId: number;
@@ -476,21 +512,24 @@ export function createOrderInTransactionSync(
   }
 
   // Step 1: Handle contractor (create new or use existing)
+  // K2 (bughunt 2026-11-K): NIP z kartoteki przy `createContractor` — biuro (źródło wewnętrzne)
+  // PODPINA istniejącego kontrahenta zamiast 409 po wypełnieniu całego formularza (jak „Użyj tego”).
+  // Formularz publiczny dostaje 409 z kodem — jego trasa sama wybiera istniejącego (src/routes/public.ts).
+  let reuseByNip: { id: number } | undefined;
   if (body.createContractor) {
-    // Check if NIP already exists (inside transaction for consistency)
-    const checkNipStmt = sqlite.prepare(
-      "SELECT id FROM contractors WHERE nip = ? LIMIT 1"
-    );
-    const existingContractor = checkNipStmt.get(normalizedNip);
-
-    if (existingContractor) {
+    reuseByNip = sqlite
+      .prepare("SELECT id FROM contractors WHERE nip = ? ORDER BY active DESC, id ASC LIMIT 1")
+      .get(normalizedNip) as { id: number } | undefined;
+    if (reuseByNip && source !== "internal") {
       return {
         ok: false,
         status: 409,
-        error:
-          "Contractor with this NIP already exists. Use the existing contractor instead.",
+        code: "CONTRACTOR_NIP_EXISTS",
+        error: "Kontrahent z tym NIP-em jest już w kartotece — wybierz istniejącego zamiast zakładać nowego",
       };
     }
+  }
+  if (body.createContractor && !reuseByNip) {
 
     // Create new contractor using raw SQL for transaction support
     const insertContractorStmt = sqlite.prepare(`
@@ -513,27 +552,28 @@ export function createOrderInTransactionSync(
     createdContractor = true;
   } else {
     // Use existing contractor
+    if (reuseByNip) body.payerContractorId = reuseByNip.id;
     if (!body.payerContractorId) {
       return {
         ok: false,
         status: 400,
-        error: "Contractor ID is required when not creating a new contractor",
+        error: "Wybierz kontrahenta (płatnika) z kartoteki albo zaznacz założenie nowego",
       };
     }
 
     // Verify contractor exists
     const checkContractorStmt = sqlite.prepare(
-      "SELECT id, nip, name FROM contractors WHERE id = ? LIMIT 1"
+      "SELECT id, nip, name, active FROM contractors WHERE id = ? LIMIT 1"
     );
     const contractor = checkContractorStmt.get(body.payerContractorId) as
-      | { id: number; nip: string; name: string }
+      | { id: number; nip: string; name: string; active: number }
       | undefined;
 
     if (!contractor) {
       return {
         ok: false,
         status: 400,
-        error: "Selected contractor not found",
+        error: "Wybrany kontrahent nie istnieje (mógł zostać usunięty) — wybierz go ponownie",
       };
     }
 
@@ -544,6 +584,12 @@ export function createOrderInTransactionSync(
     // Nazwa też z kartoteki (przegląd Faz 0–1, D1): inna nazwa przy FK klienta A
     // dawała zlecenie „Zupełnie Inna Firma SA” z NIP-em i FK klienta A.
     body.payerName = contractor.name;
+    // T1-Ś5: kontrahent w archiwum — ostrzeżenie, nie blokada (zlecenie go nie reaktywuje).
+    if (source === "internal" && !options.skipServiceChanges && !contractor.active) {
+      warnings.push(
+        `Kontrahent „${contractor.name}” jest w archiwum — zlecenie go nie przywraca; jeśli wraca do współpracy, przywróć go w kartotece kontrahentów`
+      );
+    }
   }
 
   // Step 2: Handle object (create new or use existing)
@@ -737,7 +783,7 @@ export function createOrderInTransactionSync(
       return {
         ok: false,
         status: 400,
-        error: "Object ID is required when not creating a new object",
+        error: "Wybierz obiekt z kartoteki albo zaznacz założenie nowego",
       };
     }
 
@@ -748,7 +794,7 @@ export function createOrderInTransactionSync(
       return {
         ok: false,
         status: 400,
-        error: "Selected object not found",
+        error: "Wybrany obiekt nie istnieje (mógł zostać usunięty) — wybierz go ponownie",
       };
     }
 
@@ -771,6 +817,13 @@ export function createOrderInTransactionSync(
 
     objectId = body.objectId;
 
+    // T1-Ś5: obiekt nieaktywny — ostrzeżenie, nie blokada (zlecenie ani „Wprowadź do kartoteki” nie zmieniają statusu).
+    if (source === "internal" && !options.skipServiceChanges && object.status === "inactive") {
+      warnings.push(
+        `Obiekt „${object.name}” jest nieaktywny — zlecenie ani „Wprowadź do kartoteki” nie zmieniają jego statusu (analityka go nie liczy); jeśli wraca do obsługi, zmień status w kartotece obiektu`
+      );
+    }
+
     /*
      * I3 (bughunt 2026-11): zlecenie biura na ISTNIEJĄCY obiekt niesie „było → będzie” jak zlecenie
      * z wygranej — ten sam przycisk „Wprowadź do kartoteki” (kartoteka NIE zmienia się teraz).
@@ -780,13 +833,36 @@ export function createOrderInTransactionSync(
     if (!options.skipServiceChanges && source === "internal") {
       // I6: stan zakontraktowany z OKRESÓW (cache flag to stan „na dziś”).
       const before = objectServiceState(withContractedServiceFlags(db, object));
-      const services = orderPeriods
-        .map((p) => normalizeServiceKey(p.service))
-        .filter((k): k is ServiceKey => !!k);
+      // T1-W1: zakres = okresy zlecenia ∪ przełączniki (orderPeriods ma już dopisane usługi z przełączników).
+      const services = [
+        ...new Set(orderPeriods.map((p) => normalizeServiceKey(p.service)).filter((k): k is ServiceKey => !!k)),
+      ];
       const kameryPeriod = orderPeriods.find((p) => p.service === "kamery");
       let cams = body.cameraCount ?? kameryPeriod?.cameraCount ?? null;
       if (cams != null && before.services.includes("kamery") && before.cameraCount != null && cams < before.cameraCount) {
+        // T1-Ś1: reguła „stan docelowy, mniej = bez zmiany” zostaje, ale już nie po cichu.
+        warnings.push(
+          `Liczba kamer na zleceniu (${cams}) jest mniejsza niż w kartotece (${before.cameraCount}) — zlecenie nie zmniejsza liczby kamer; zmniejszenie zrób w kartotece obiektu (zakończ okres)`
+        );
         cams = before.cameraCount;
+      }
+      // T1-W1: pusty zakres + przełącznik usługi, której obiekt nie ma — nic nie dopisujemy (ADV-L1/L2), ale mówimy to.
+      if (!body.objectServices?.length) {
+        const ignored = orderFlagServices(body).filter((k) => !before.services.includes(k));
+        if (ignored.length) {
+          warnings.push(
+            `Zaznaczono ${ignored.map((k) => `„${SERVICE_BY_KEY[k]?.label ?? k}”`).join(", ")}, ale zlecenie nie ma zakresu usług — usługa nie trafi do kartoteki przez „Wprowadź do kartoteki”; dopisz ją w zakresie zlecenia (odśwież formularz) albo w kartotece obiektu`
+          );
+        }
+      }
+      // T1-W1: jawny zakres usług bez usługi, którą obiekt ma — zlecenie usług nie zdejmuje (jak ADV-L2-4).
+      if (body.objectServices && body.objectServices.length > 0) {
+        const dropped = before.services.filter((s) => !services.includes(s));
+        if (dropped.length) {
+          warnings.push(
+            `Zlecenie nie zdejmuje usług z kartoteki (zakończ okres w kartotece obiektu): ${dropped.map((s) => SERVICE_BY_KEY[s]?.label ?? s).join(", ")}`
+          );
+        }
       }
       try {
         const ch = computeServiceChanges(before, {
@@ -868,7 +944,9 @@ export function createOrderInTransactionSync(
         body.contactPhone,
         body.contactEmail || null,
         body.isCameraInstallation ? 1 : 0,
-        body.cameraCount || null,
+        // ADV-L11 (bughunt 2026-11-ADV-L): 0 kamer (arkusz wygranej) = 0 także na zleceniu — obiekt i okres
+        // dostają 0, a `|| null` gubiło zero. Puste pole formularza przychodzi jako null/undefined.
+        body.cameraCount ?? null,
         body.megaphoneCount || null,
         body.vtoolsOfferNumber || null,
         body.internetIncluded ? 1 : 0,
@@ -906,13 +984,20 @@ export function createOrderInTransactionSync(
   }
 
   if (!orderInsert) {
-    throw new Error("Could not generate a unique order number");
+    throw new Error("Nie udało się nadać unikalnego numeru zlecenia — spróbuj ponownie");
   }
 
   orderId = Number(orderInsert.lastInsertRowid);
-  if (pendingChanges) {
-    // I3: zlecenie „zmiana” na istniejącym obiekcie z migawką do „Wprowadź do kartoteki”.
-    sqlite.prepare("UPDATE orders SET kind = 'zmiana', service_changes = ? WHERE id = ?").run(pendingChanges, orderId);
+  if (!options.skipServiceChanges) {
+    /*
+     * I3: zlecenie „zmiana” na istniejącym obiekcie z migawką do „Wprowadź do kartoteki”.
+     * L3 (bughunt 2026-11-L): rodzaj ZAWSZE jawny — `zmiana` przy istniejącym obiekcie (także gdy przy
+     * przyjęciu nic się nie zmienia; późniejsza edycja w `PUT /orders` policzy wtedy „było → będzie”),
+     * `nowy_obiekt` przy obiekcie założonym z tego zlecenia. `NULL` zostaje tylko w starych wierszach.
+     * Wygrana z szansy (`skipServiceChanges`) ustawia rodzaj sama.
+     */
+    const kind = createdObject ? "nowy_obiekt" : source === "internal" ? "zmiana" : null;
+    if (kind) sqlite.prepare("UPDATE orders SET kind = ?, service_changes = ? WHERE id = ?").run(kind, pendingChanges, orderId);
   }
 
   /*

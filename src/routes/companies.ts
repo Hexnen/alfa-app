@@ -238,7 +238,7 @@ app.post("/", async (c) => {
 });
 
 // Edycja spółki (zmiana nazwy przepisuje wiersze kadrowe)
-app.put("/:id", async (c) => {
+app.put("/:id{[0-9]+}", async (c) => {
   const id = parseInt(c.req.param("id"));
   const body = await c.req.json<Record<string, unknown>>();
 
@@ -320,7 +320,7 @@ app.put("/:id", async (c) => {
 });
 
 // Kasowanie tylko dla spółki bez obiektów i bez śladu w kadrach
-app.delete("/:id", async (c) => {
+app.delete("/:id{[0-9]+}", async (c) => {
   const id = parseInt(c.req.param("id"));
   const existing = await db
     .select()
@@ -357,7 +357,7 @@ app.delete("/:id", async (c) => {
  * (pełna nazwa, REGON, KRS, adres, status VAT). Ten sam walidator, co przy
  * kontrahentach — tylko wołany dla wiersza słownika, a nie z formularza.
  */
-app.post("/:id/lookup", async (c) => {
+app.post("/:id{[0-9]+}/lookup", async (c) => {
   const id = parseInt(c.req.param("id"));
   const existing = await db
     .select()

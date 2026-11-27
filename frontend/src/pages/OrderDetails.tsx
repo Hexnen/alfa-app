@@ -33,6 +33,7 @@ import { usePerms } from "@/auth/permissions";
 import { ReadOnlyBanner } from "@/components/ReadOnlyBanner";
 import { RichText } from "@/components/RichText";
 import { OrderApplyToObject } from "@/components/OrderApplyToObject";
+import { camerasCount } from "@/lib/calendar-labels";
 
 const orderStatusLabels: Record<string, string> = {
   new: "Nowe",
@@ -305,7 +306,7 @@ export function OrderDetails() {
                       <Camera className="h-4 w-4" />
                       Instalacja kamer
                     </dt>
-                    <dd className="font-medium">{order.cameraCount || 0} kamer</dd>
+                    <dd className="font-medium">{camerasCount(order.cameraCount || 0)}</dd>
                   </div>
                 )}
                 {order.megaphoneCount ? (

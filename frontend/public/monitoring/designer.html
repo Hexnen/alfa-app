@@ -737,6 +737,8 @@ body.tpl-ro #btnNewTpl,body.tpl-ro #btnSaveAsTpl,body.tpl-ro #tplForm,body.tpl-r
 .tpl-ro-note{display:none}
 /* W6 (R5): tryb podglądu (konto bez prawa zapisu projektu) — narzędzia edycji schowane, pola nieaktywne, nic się nie zapisuje */
 .ro-badge{display:none}
+.lr-done-badge{display:inline-flex;align-items:center;gap:.35rem;padding:.2rem .55rem;border:1px solid rgba(52,211,153,.45);border-radius:999px;color:#34d399;font-size:11.5px;white-space:nowrap}   /* K4: projekt z prośby oznaczony jako gotowy */
+#btnLeadReqDone{white-space:nowrap}
 body.ro-mode .ro-badge{display:inline-flex;align-items:center;gap:.35rem;padding:.2rem .55rem;border:1px solid rgba(251,191,36,.45);border-radius:999px;color:#fbbf24;font-size:11.5px;white-space:nowrap}
 body.ro-mode .toolbar,body.ro-mode #btnSaveObjPin,body.ro-mode #btnDelObjPin,body.ro-mode #btnOptions,body.ro-mode #btnLoad,body.ro-mode #btnAddPlan,
 body.ro-mode #btnNewTpl,body.ro-mode #btnSaveAsTpl,body.ro-mode #tplForm,body.ro-mode #tplTable [data-a],body.ro-mode #fApplyTpl,
@@ -755,6 +757,9 @@ body.ro-mode .plan-overlay{pointer-events:none!important}
   max-width:min(720px,94vw);padding:.5rem .8rem;border:1px solid rgba(248,113,113,.55);border-radius:var(--r-sm);background:rgba(40,12,16,.96);color:#fecaca;font-size:12.5px;box-shadow:var(--sh-2)}
 .save-banner .sb-msg{flex:1 1 260px}
 .save-banner .btn{font-size:12px}
+/* D3 (T3-3): rozstrzyganie konfliktu (okno + odkładanie kopii) — edycja zablokowana jawnie, nic nie przepada po cichu */
+#syncLock{position:fixed;inset:0;z-index:4990;display:flex;align-items:flex-end;justify-content:center;padding-bottom:70px;background:rgba(2,6,23,.28);cursor:progress}
+#syncLock .sl-msg{display:flex;align-items:center;gap:.5rem;padding:.5rem .85rem;border:1px solid var(--line);border-radius:var(--r-sm);background:var(--panel);color:var(--txt);font-size:12.5px;box-shadow:var(--sh-2)}
 .info-count{margin-top:.3rem;font-family:var(--font-mono);font-size:10.5px;color:var(--muted);text-align:right}
 .info-count.over{color:#f87171}
 .field-invalid{border-color:#f87171!important;box-shadow:0 0 0 1px rgba(248,113,113,.45)!important}
@@ -1479,7 +1484,7 @@ select.dd-native{position:absolute!important;width:1px!important;height:1px!impo
             <button class="btn primary" id="btnSnapSave">Zapisz wersję</button>
           </div>
           <div id="snapList"></div>
-          <p class="hint" style="margin-top:.8rem">Nazwane wersje projektu zapisywane trwale (maks. 30). Przywrócenie nie zmienia widoku mapy, podkładu ani planów — i trafia do historii, więc Ctrl+Z je cofa.</p>
+          <p class="hint" style="margin-top:.8rem">Nazwane wersje projektu zapisywane trwale (maks. 30). Kopie odkładane automatycznie przy łączeniu zmian dwóch osób („Moja wersja przed…”, „Wersja innej osoby…”) mają osobny limit 20 — najstarsza automatyczna ustępuje nowej, Twoje nazwane wersje zostają. Przywrócenie nie zmienia widoku mapy, podkładu ani planów — i trafia do historii, więc Ctrl+Z je cofa.</p>
         </div>
 
         <!-- HISTORIA -->
@@ -1692,7 +1697,8 @@ const ICON={
  grip:'<svg viewBox="0 0 24 24"><circle cx="9" cy="6" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="6" r="1.4" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="9" cy="18" r="1.4" fill="currentColor" stroke="none"/><circle cx="15" cy="18" r="1.4" fill="currentColor" stroke="none"/></svg>',
  lock:'<svg viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
  arrowLeft:'<svg viewBox="0 0 24 24"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg>',
- lockOpen:'<svg viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>'
+ lockOpen:'<svg viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/></svg>',
+ checkCircle:'<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></svg>'
 };
 function ico(k,cls){return '<span class="ico '+(cls||'')+'">'+(ICON[k]||'')+'</span>';}
 /* Faza 3: „← Szansa” w nagłówku, gdy designer otwarto z karty szansy (?back=). Przed wyjściem dopycha
@@ -1936,7 +1942,13 @@ function uiModal(opts){
   if(input){ input.value=opts.defaultValue!=null?opts.defaultValue:''; if(opts.placeholder)input.placeholder=opts.placeholder; }
   const actions=card.querySelector('.modal-actions');
   let done=false;
-  const close=val=>{ if(done)return; done=true; document.removeEventListener('keydown',onKey,true); overlay.remove(); resolve(val); };
+  const close=val=>{ if(done)return; done=true; document.removeEventListener('keydown',onKey,true); document.removeEventListener('keyup',onKeyUp,true); overlay.remove(); resolve(val); };
+  // D4 (T4-2): okno otwarte SAMOCZYNNIE (konflikt wersji, błąd zapisu, kopia do przywrócenia…) nie może zostać „wybrane”
+  // klawiszem z rozpędu pisania: fokus na neutralnej karcie (nie na przycisku), Enter/Spacja ignorowane przez UI_GUARD_MS
+  // od otwarcia, przy autopowtórzeniu i gdy klawisz był wciśnięty przed otwarciem (keyup Spacji bez keydown w oknie).
+  const guard=!!opts.guard, openedAt=Date.now(), downIn=new Set();
+  if(guard){ overlay.dataset.guard='1'; card.tabIndex=-1; card.style.outline='none'; }
+  const btnIn=a=>!!(a&&a.tagName==='BUTTON'&&card.contains(a));
   // przycisk anuluj (pomijamy w alert)
   if(opts.mode!=='alert'){
    const cancel=document.createElement('button'); cancel.className='btn'; cancel.textContent=opts.cancelText||'Anuluj';
@@ -1949,17 +1961,49 @@ function uiModal(opts){
   actions.appendChild(ok);
   const onKey=e=>{
    if(e.key==='Escape'){ e.preventDefault(); e.stopPropagation(); if(!opts.noDismiss)close(opts.cancelValue); }
-   else if(e.key==='Enter'){ if(input&&document.activeElement===input){ e.preventDefault(); close(input.value); } else if(document.activeElement!==input){ e.preventDefault(); close(opts.prompt?(input?input.value:''):true); } }
+   else if(guard&&(e.key==='Enter'||e.key===' ')){
+    const a=document.activeElement;
+    if(e.key===' '&&a&&a.tagName==='INPUT'&&card.contains(a))return;   // spacja w polu okna (uiPrompt) — zwykły znak
+    e.preventDefault(); e.stopPropagation();
+    if(e.repeat||Date.now()-openedAt<UI_GUARD_MS)return;
+    if(e.key===' '){ downIn.add(e.code||' '); return; }                    // Spacja „klika” dopiero na keyup (jak natywnie)
+    if(input&&a===input)close(input.value); else if(btnIn(a))a.click();      // Enter tylko na przycisku/polu okna, nie „w ciemno”
+   }
+   else if(e.key==='Enter'){ if(input&&document.activeElement===input){ e.preventDefault(); close(input.value); } else if(btnIn(document.activeElement)){ /* natywnie: Enter klika przycisk z fokusem (np. „Anuluj”) */ } else if(document.activeElement!==input){ e.preventDefault(); close(opts.prompt?(input?input.value:''):true); } }
+  };
+  const onKeyUp=e=>{
+   if(!guard||e.key!==' ')return;
+   const a=document.activeElement; if(a&&a.tagName==='INPUT'&&card.contains(a))return;
+   e.preventDefault(); e.stopPropagation();
+   const k=e.code||' '; if(!downIn.has(k))return;                              // keyup bez keydown w oknie (wciśnięta przed otwarciem)
+   downIn.delete(k); if(btnIn(a))a.click();
   };
   document.addEventListener('keydown',onKey,true);
+  document.addEventListener('keyup',onKeyUp,true);
   overlay.addEventListener('mousedown',e=>{ if(e.target===overlay&&!opts.noDismiss) close(opts.cancelValue); });   // noDismiss: wybór obowiązkowy (np. konflikt wersji — Esc nie może znaczyć „nadpisz”)
   overlay.appendChild(card); document.body.appendChild(overlay);
-  requestAnimationFrame(()=>{ if(input){input.focus();input.select();} else ok.focus(); });
+  requestAnimationFrame(()=>{ if(input){input.focus();input.select();} else if(guard)card.focus({preventScroll:true}); else ok.focus(); });
  });
 }
-function uiConfirm(message,opts){ opts=opts||{}; return uiModal({message,title:opts.title,okText:opts.okText||'Usuń',cancelText:opts.cancelText||'Anuluj',danger:opts.danger,cancelValue:false}); }
+const UI_GUARD_MS=800;
+// auto:true = okno otwierane samoczynnie (bez akcji użytkownika) → strażnik klawiszy (D4/T4-2)
+function uiConfirm(message,opts){ opts=opts||{}; return uiModal({message,title:opts.title,okText:opts.okText||'Usuń',cancelText:opts.cancelText||'Anuluj',danger:opts.danger,cancelValue:false,guard:!!opts.auto}); }
 function uiPrompt(message,defaultValue,opts){ opts=opts||{}; return uiModal({message,prompt:true,defaultValue,title:opts.title,okText:opts.okText||'OK',cancelText:opts.cancelText||'Anuluj',placeholder:opts.placeholder,cancelValue:null}); }
-function uiAlert(message,opts){ opts=opts||{}; return uiModal({message,mode:'alert',title:opts.title,okText:opts.okText||'OK',cancelValue:undefined}).then(()=>{}); }
+function uiAlert(message,opts){ opts=opts||{}; return uiModal({message,mode:'alert',title:opts.title,okText:opts.okText||'OK',cancelValue:undefined,guard:!!opts.auto}).then(()=>{}); }
+/* D4 (T4-1): JEDNA bramka edycji — przy otwartym oknie modalnym (każdym .modal-overlay: konflikt, potwierdzenia, import planu,
+   postęp wgrywania) albo w trakcie rozstrzygania konfliktu (SRV.conflict, nakładka #syncLock) żaden skrót edycyjny ani klik
+   poza oknem nie działa, niezależnie od fokusu. W oknie: Tab/Shift+Tab, Enter/Spacja/Esc na jego elementach, pisanie w jego polach. */
+function editLocked(){
+  let c=false; try{ c=!!SRV.conflict; }catch(_){}
+  return c||!!document.querySelector('.modal-overlay');
+}
+/* D4 (T4-6): pole z fokusem zniknęło przy scaleniu (element usunęła druga osoba) → litery z rozpędu pisania nie odpalają skrótów,
+   dopóki trwa pisanie (1,5 s od ostatniego klawisza) */
+const LOST_FIELD_MS=1500; let lostFieldUntil=0;
+function shortcutsOff(){
+  if(Date.now()<lostFieldUntil){ lostFieldUntil=Date.now()+LOST_FIELD_MS; return true; }
+  return editLocked();
+}
 /* === /FUNDAMENT === */
 
 /* ============ KAMERA ============ */
@@ -2079,7 +2123,7 @@ function camIcon(cam){
   const pt=cam._petal||null;
   if(pt&&pt.count){   // reprezentant zwiniętej grupy (>4) => kółeczko z liczbą kamer (ten sam format numeru co pinezki)
     return L.divIcon({className:'',iconSize:[26,26],iconAnchor:[13,13],
-      html:`<div class="cam-cluster" title="${esc(pt.count)} kamer w tym miejscu — przybliż, aby rozłożyć" style="background:${safeColor(cam.color,CAM_COLOR)}"><span>${esc(pt.count)}</span></div>`});
+      html:`<div class="cam-cluster" title="${esc(camsPl(pt.count))} w tym miejscu — przybliż, aby rozłożyć" style="background:${safeColor(cam.color,CAM_COLOR)}"><span>${esc(pt.count)}</span></div>`});
   }
   // Klaster: PRZESUŃ (translate) całą łezkę pionowo w stronę SWOJEJ kamery — liczy się bliskość korpusu, nie obrót czubka.
   // Pojedyncza: obrót wrappera wokół czubka (transform-origin 12px 28.97px z CSS), by numer uciekał OD pola widzenia.
@@ -2662,6 +2706,7 @@ function selectSectionCams(gid){          // klik w licznik sekcji: zaznacz / od
   list.forEach(c=>all?camSel.delete(c.id):camSel.add(c.id)); camRangeSet.clear();
   camAnchor=all?(camSelList().slice(-1)[0]||null):(list[list.length-1]||null); markSel(); refreshList();   // kotwica na ostatniej ZAznaczonej
 }
+const camsPl=n=>{const d=n%10,s=n%100;return n+' '+(n===1?'kamera':(d>=2&&d<=4&&!(s>=12&&s<=14))?'kamery':'kamer');};   // K5: odmiana liczebnika
 const plKamer=n=>{const d=n%10,s=n%100;return n===1?'zaznaczona kamera':(d>=2&&d<=4&&!(s>=12&&s<=14))?'zaznaczone kamery':'zaznaczonych kamer';};
 function updateCamSelBar(){
   const bar=el('camSelBar'); if(!bar)return;
@@ -2875,7 +2920,7 @@ function refreshList(){
     }
     const name=document.createElement('input'); name.className='mini grp-name'; name.draggable=false;
     if(g){
-      name.value=g.name; name.title='Nazwa grupy';
+      name.value=g.name; name.title='Nazwa grupy'; name.dataset.sk='grp:'+g.id;   // D3: klucz do odtworzenia fokusu po scaleniu
       name.oninput=()=>{g.name=name.value;};
       name.onchange=save;
       name.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();name.blur();}else if(e.key==='Escape'){e.preventDefault();name.value=g.name;name.blur();}});
@@ -2988,7 +3033,7 @@ function refreshPoints(){
     const td1=document.createElement('td'); td1.innerHTML=`<span class="pt-dot" style="background:${t.bg}">${ico(t.icon)}</span>`;
     td1.style.cursor='pointer'; td1.onclick=()=>map.panTo([p.lat,p.lng]);
     const td2=document.createElement('td');
-    const inp=document.createElement('input'); inp.className='mini'; inp.value=p.name;
+    const inp=document.createElement('input'); inp.className='mini'; inp.value=p.name; inp.dataset.sk='pt:'+p.id;
     inp.oninput=()=>{p.name=inp.value;p.marker.setTooltipContent(esc(p.name));}; inp.onchange=save;
     inp.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();inp.blur();}else if(e.key==='Escape'){e.preventDefault();inp.value=p.name;inp.blur();}});
     td2.appendChild(inp);
@@ -3156,7 +3201,7 @@ function zoneRow(z){
   grip.ondragend=()=>{draggedZone=null;tr.classList.remove('dragging');document.querySelectorAll('.drop-into').forEach(x=>x.classList.remove('drop-into'));};
   const sw=document.createElement('span'); sw.className='swatch'; sw.style.background=z.color; sw.style.cursor='pointer';
   sw.onclick=()=>selectZone(z);
-  const inp=document.createElement('input'); inp.className='mini'; inp.value=z.name; inp.draggable=false;
+  const inp=document.createElement('input'); inp.className='mini'; inp.value=z.name; inp.draggable=false; inp.dataset.sk='zone:'+z.id;
   inp.oninput=()=>{z.name=inp.value;z.poly.setTooltipContent(zoneTooltip(z));};
   inp.onchange=save;
   inp.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();inp.blur();}else if(e.key==='Escape'){e.preventDefault();inp.value=z.name;z.poly.setTooltipContent(zoneTooltip(z));inp.blur();}});
@@ -3506,9 +3551,9 @@ function histPlanOps(from,to){
 /* ADV2-D11 (R8): po „Wczytaj jego wersję” — plan przeskalowany w tej sesji „z elementami” nie pasuje do wczytanych elementów
    (te są sprzed przesunięcia, a skala planu poszła osobnym PUT /overlays). Proponujemy cofnięcie skali; decyzja trafia do
    historii jako jeden krok (Ctrl+Z wraca do mojej wersji razem ze skalą). */
-async function planOpsAfterReload(){
+async function planOpsAfterReload(opsIn){   // T2: opsIn = operacje planów sprzed wczytania (historia jest potem czyszczona — T2-3)
   if(READONLY)return;
-  const ops=histStack.slice(0,histPos).map(h=>h.planOp).filter(Boolean);
+  const ops=opsIn||histStack.slice(0,histPos).map(h=>h.planOp).filter(Boolean);
   const seen=new Set(), todo=[];
   for(let j=ops.length-1;j>=0;j--){
     const op=ops[j], ov=planOpTarget(op); if(!ov||seen.has(ov))continue; seen.add(ov);
@@ -3517,9 +3562,9 @@ async function planOpsAfterReload(){
   if(!todo.length)return;
   const ok=await uiConfirm('W tej sesji plan'+(todo.length>1?'y ':' ')+todo.map(t=>'„'+t.ov.name+'”').join(', ')+' przeskalowano razem z elementami („Przesuń z planem”). '
     +'Wczytana wersja ma elementy sprzed tego przesunięcia, a skala planu została nowa — kamery mogą nie trafiać w rysunek. Przywrócić skalę planu sprzed przesunięcia?',
-    {title:'Skala planu a wczytana wersja',okText:'Przywróć skalę planu',cancelText:'Zostaw nową skalę'});
+    {title:'Skala planu a wczytana wersja',okText:'Przywróć skalę planu',cancelText:'Zostaw nową skalę',auto:true});
   if(!ok)return;
-  const top=histStack[histPos], canRec=top&&!top.planOp&&todo.length===1;   // wpis historii niesie jedną operację planu
+  const top=histStack[histPos], canRec=!opsIn&&top&&!top.planOp&&todo.length===1;   // wpis historii niesie jedną operację planu
   todo.forEach(({ov,op})=>{ const cur=ovGeo(ov); ovGeoApply(ov,op.before); if(canRec)top.planOp={ov,dbId:ov.dbId,data:ov.data,before:cur,after:ovGeo(ov)}; });
   renderPlans();
   showToast('Przywrócono skalę planu sprzed przesunięcia.',5000);
@@ -3530,7 +3575,8 @@ function planScaleEnd(ov){
   ov._scaleT=setTimeout(()=>{ const s0=ov._scale0; ov._scale0=null; if(s0)askMoveWithPlan(ov,s0); },700);   // stepper/kółko = seria zmian → jedno pytanie
 }
 async function askMoveWithPlan(ov,s0){
-  if(READONLY)return;
+  if(READONLY||ov._gone||!overlays.includes(ov))return;   // D3 (T3-9): plan usunięty przez inną osobę
+  if(SERVER&&ov._putWait){ await Promise.race([ov._putWait,new Promise(r=>setTimeout(r,8000))]); if(ov._gone||!overlays.includes(ov))return; }   // najpierw wynik zapisu planu (404 = usunięty)
   const k=(ov.ne[0]-ov.sw[0])/((s0.ne[0]-s0.sw[0])||1);
   if(!(k>0)||Math.abs(k-1)<1e-4)return;
   const sel=planElemsInside(ov,s0.sw,s0.ne);
@@ -3539,7 +3585,7 @@ async function askMoveWithPlan(ov,s0){
   const ok=await uiConfirm('Skala planu „'+ov.name+'” zmieniła się ×'+k.toLocaleString('pl-PL',{maximumFractionDigits:2})+'. Na planie leżą elementy ('+parts.join(', ')+'). '
     +'Przesunąć je razem z rysunkiem, żeby zostały w tych samych miejscach budynku? Zasięgi kamer w metrach policzą się w nowej skali.',
     {title:'Elementy na planie',okText:'Przesuń z planem',cancelText:'Zostaw na miejscu'});
-  if(ok)applyPlanTransform(sel,planCenter(ov),k,ov,s0);
+  if(ok&&!ov._gone)applyPlanTransform(sel,planCenter(ov),k,ov,s0);
 }
 function applyPlanTransform(sel,c1,k,ov,s0){
   const c0=sel.c, tf=(lat,lng)=>[c1[0]+(lat-c0[0])*k, c1[1]+(lng-c0[1])*k];
@@ -3582,7 +3628,7 @@ async function deleteOverlay(ov){
     try{ r=await fetch('/api/monitoring/overlays/'+ov.dbId,{method:'DELETE'}); j=await r.json().catch(()=>({})); }catch(e){}
     if(!r||!r.ok){
       if(r&&r.status===401){ SRV.err=SRV.err||{kind:'auth',msg:'sesja wygasła — zaloguj się w nowej karcie'}; showSaveBanner('auth'); refreshSaveStatus(); }
-      uiAlert('Nie udało się usunąć planu „'+ov.name+'”: '+ovErrMsg(r,j)+'. Plan zostaje w projekcie.',{title:'Plan nie został usunięty'});
+      uiAlert('Nie udało się usunąć planu „'+ov.name+'”: '+ovErrMsg(r,j)+'. Plan zostaje w projekcie.',{title:'Plan nie został usunięty',auto:true});
       return;
     }
   }
@@ -3615,7 +3661,7 @@ function renderPlans(){
     const row=document.createElement('div'); row.className='plan-row'+(ov===selectedOverlay?' sel':'');
     row.onclick=e=>{if(e.target.closest('input,button'))return;selectOverlay(ov);};
     const head=document.createElement('div'); head.className='pr-head';
-    const nm=document.createElement('input'); nm.className='mini'; nm.value=ov.name; nm.title='Nazwa planu';
+    const nm=document.createElement('input'); nm.className='mini'; nm.value=ov.name; nm.title='Nazwa planu'; nm.dataset.sk='ov:'+(ov.dbId!=null?ov.dbId:overlays.indexOf(ov));
     nm.oninput=()=>{ov.name=nm.value;}; nm.onchange=()=>persistOverlay(ov,{name:1});
     const lck=document.createElement('button'); lck.className='icon-btn'+(ov.locked?' lock-on':''); lck.innerHTML=ov.locked?ICON.lock:ICON.lockOpen;
     lck.title=ov.locked?'Odblokuj plan':'Zablokuj plan (bez przesuwania/skalowania/obrotu)';
@@ -3628,7 +3674,10 @@ function renderPlans(){
     if(SERVER&&(ov._saveErr||ov._creating||!ov.dbId)){   // J6: plan bez potwierdzenia serwera — widać to i da się ponowić
       const st=document.createElement('div'); st.className='plan-unsaved'+(ov._saveErr?' err':'');
       const tx=document.createElement('span'); tx.textContent=ov._saveErr?'Niezapisany: '+ov._saveErr:'Zapisywanie planu…'; st.appendChild(tx);
-      if(ov._saveErr&&!READONLY){ const rb=document.createElement('button'); rb.className='btn'; rb.innerHTML=ico('save')+' Ponów'; rb.title='Wyślij plan na serwer jeszcze raz'; rb.onclick=()=>retryOverlay(ov); st.appendChild(rb); }
+      // K8 (bughunt 2026-11-K): plan odrzucony jako za duży (413 / PROJECT_TOO_LARGE) — „Ponów” z tym samym plikiem nie przejdzie;
+      // zamiast niego podpowiedź: usuń plan (×) i wgraj mniejszy plik.
+      if(ov._saveErr&&!READONLY&&ov._tooBig){ const hn=document.createElement('span'); hn.className='plan-unsaved-hint'; hn.textContent=' Usuń ten plan (×) i wgraj mniejszy plik.'; st.appendChild(hn); }
+      else if(ov._saveErr&&!READONLY){ const rb=document.createElement('button'); rb.className='btn'; rb.innerHTML=ico('save')+' Ponów'; rb.title='Wyślij plan na serwer jeszcze raz'; rb.onclick=()=>retryOverlay(ov); st.appendChild(rb); }
       row.appendChild(st);
     }
     row.appendChild(planSliderField('Przezroczystość',Math.round(ov.opacity*100),0,100,' %',v=>setOverlayOpacity(ov,v/100),()=>persistOverlay(ov,{opacity:1}),true));
@@ -4353,20 +4402,36 @@ function ovErrMsg(r,j){
 }
 function ovFail(ov,r,j,what){
   ov._saveErr=ovErrMsg(r,j);
+  ov._tooBig=!!r&&(r.status===413||!!(j&&j.code==='PROJECT_TOO_LARGE'));   // K8: trwały błąd rozmiaru — bez „Ponów”
   if(r&&r.status===401){ showSaveBanner('auth'); }
   renderPlans(); refreshSaveStatus();
   const msg='Nie udało się '+what+' planu „'+ov.name+'”: '+ov._saveErr+'.';
-  if(ov._lastAlert!==msg){ ov._lastAlert=msg; uiAlert(msg+' Plan jest oznaczony jako niezapisany — ponów w zakładce Plany.',{title:'Plan nie jest zapisany'}); }
+  if(ov._lastAlert!==msg){ ov._lastAlert=msg; uiAlert(msg+(ov._tooBig?' Ten plik nie zmieści się na serwerze — usuń plan w zakładce Plany i wgraj mniejszy (niższa rozdzielczość, inny format).':' Plan jest oznaczony jako niezapisany — ponów w zakładce Plany.'),{title:'Plan nie jest zapisany',auto:true}); }
+}
+/* D3 (T3-9): PUT planu → 404 = plan usunęła w międzyczasie inna osoba. Zamiast „ponów w zakładce Plany” (zawsze 404) plan znika
+   z karty z jasnym komunikatem; pytanie „Przesunąć elementy z planem?” dla tego planu już się nie pojawia (ov._gone). */
+function ovGone(ov){
+  if(ov._gone)return; ov._gone=true;
+  clearTimeout(ov._putTimer); ov._pending=null; clearTimeout(ov._scaleT); ov._scale0=null;
+  if(ov.layer)map.removeLayer(ov.layer);
+  overlays=overlays.filter(x=>x!==ov);
+  if(selectedOverlay===ov){ selectedOverlay=null; clearPlanHandles(); }
+  if(calib&&calib.ov===ov){ try{ endCalib(); }catch(_){ calib=null; } }
+  renderPlans(); refreshSaveStatus();
+  uiAlert('Plan „'+ov.name+'” został w międzyczasie usunięty przez inną osobę, więc zmian tego planu (np. kalibracji) nie da się zapisać. Plan zniknął z projektu; jeśli jest potrzebny, wgraj go ponownie albo przywróć z innej karty.',{title:'Plan usunięty przez inną osobę',auto:true});
 }
 function debouncePut(ov,body,now){
   ov._pending=Object.assign(ov._pending||{},body);
   clearTimeout(ov._putTimer);
+  if(!ov._putWait){ let res; ov._putWait=new Promise(r=>{ res=r; }); ov._putDone=()=>{ ov._putWait=null; res(); }; }   // D3: askMoveWithPlan czeka na wynik
   ov._putTimer=setTimeout(()=>{
-    const b=ov._pending; ov._pending=null; if(!b||!ov.dbId)return;
+    const b=ov._pending; ov._pending=null; if(!b||!ov.dbId){ if(ov._putDone)ov._putDone(); return; }
     fetch('/api/monitoring/overlays/'+ov.dbId,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)})
       .then(r=>r.json().catch(()=>({})).then(j=>({r,j})),()=>({r:null,j:{}}))
+      .then(({r,j})=>{ if(ov._putDone&&!ov._pending)ov._putDone(); return {r,j}; })
       .then(({r,j})=>{
-        if(r&&r.ok){ ov._saveErr=null; ov._lastAlert=''; renderPlans(); refreshSaveStatus(); return; }
+        if(r&&r.ok){ ov._saveErr=null; ov._tooBig=false; ov._lastAlert=''; renderPlans(); refreshSaveStatus(); return; }
+        if(r&&r.status===404){ ovGone(ov); return; }   // D3 (T3-9): plan usunięty przez inną osobę — ponawianie nic nie da
         ov._pending=Object.assign(b,ov._pending||{});   // niewysłane pola wracają do kolejki (ponowienie wyśle je razem z nowymi)
         ovFail(ov,r,j,'zapisać zmian');
       });
@@ -4398,7 +4463,7 @@ function createOverlayRecord(ov){
     .then(({r,j})=>{
       ov._creating=false;
       if(!(r&&r.ok&&j&&j.data&&j.data.id!=null)){ ovFail(ov,r,j,'zapisać'); return; }   // J6: plan zostaje „niezapisany” z „Ponów”
-      ov.dbId=j.data.id; ov._saveErr=null; ov._lastAlert='';
+      ov.dbId=j.data.id; ov._saveErr=null; ov._tooBig=false; ov._lastAlert='';
       renderPlans(); refreshSaveStatus();
       // dosynchronizuj ewentualne zmiany sprzed powrotu POST
       persistOverlay(ov,{name:1,opacity:1,rotation:1,visible:1,locked:1,geom:1});
@@ -4458,6 +4523,12 @@ document.getElementById('btnAddArea').onclick=()=>{if(mode==='area'&&areaKind===
 document.getElementById('btnAddAreaMain').onclick=()=>{if(mode==='area'&&areaKind==='main')finishArea();else{areaKind='main';setMode('area');}};
 
 map.on('click',e=>{
+  // Kliknięcie przycisku leżącego nad mapą (panel warstw „Podpisy”, „Widoczność”…) nie może stawiać kamery/punktu pod nim.
+  // Enter przy zogniskowanym przycisku w obrębie mapy (np. „Podpisy”) albo znaczniku to też „click” — przy rysowaniu Enter ma
+  // (bez sprawdzania event.detail — Leaflet na ekranach dotykowych syntetyzuje kliknięcia z detail=0)
+  // tylko zakończyć obrys/pomiar, nie dokładać wierzchołka w miejscu przycisku (sesje T2: obszar z 5. punktem)
+  const oe=e.originalEvent;
+  if(mode&&oe&&(/^key/.test(oe.type)||(oe.target&&oe.target.closest&&oe.target.closest('button,input,select,textarea,label,.leaflet-control'))))return;
   if(mode==='addcam'){
     if(!aiming){ aiming={latlng:e.latlng}; showGhost(e.latlng,0,true); }                          // 1. klik = miejsce kamery, teraz celujemy
     else{ const at=aiming.latlng; aiming=null; hideGhost(); addCamera(at,ghostAz); setMode(null); } // 2. klik = zatwierdź kierunek i postaw
@@ -4492,6 +4563,7 @@ document.addEventListener('contextmenu',e=>{
 },true);
 
 document.addEventListener('keydown',e=>{
+  if(shortcutsOff())return;   // D4 (T4-1/T4-6): okno modalne / konflikt / pole usunięte przy scaleniu — żadnych skrótów
   const typing=/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName);
   if(e.key==='Escape'){setMode(null);deselectOverlay();return;}
   if(typing||READONLY)return;   // W6: podgląd — bez skrótów edycji (Delete, obrót, tryby)
@@ -4705,7 +4777,7 @@ function localQuotaWarn(e){
   const msg=quota?'Brak miejsca w pamięci przeglądarki — zmiany NIE są zapisywane':'Zapis w przeglądarce nie działa — zmiany NIE są zapisywane';
   const first=!LOCAL_ERR; LOCAL_ERR=msg; refreshSaveStatus();
   if(first)uiAlert(msg+'. Żeby nie stracić pracy: pobierz projekt jako plik (Plik → „Zapisz projekt (JSON)”) albo usuń duże plany. '
-    +'Projekt założony w alfa-app (Projekty → nowy projekt) zapisuje się na serwerze bez tego limitu.',{title:'Projekt lokalny się nie zapisuje'});
+    +'Projekt założony w alfa-app (Projekty → nowy projekt) zapisuje się na serwerze bez tego limitu.',{title:'Projekt lokalny się nie zapisuje',auto:true});
 }
 function localSave(){
   const o=serialize();
@@ -4766,8 +4838,8 @@ function viewSave(){
   try{ const v=JSON.stringify(viewSnapshot()); if(v!==viewLast){ localStorage.setItem(VIEW_KEY,v); viewLast=v; } }catch(e){}
 }
 /* odtworzenie zapamiętanego lokalnie widoku po wczytaniu projektu z serwera (bez animacji — ADV2-D7) */
-function viewRestore(){
-  let v=null; try{ v=JSON.parse(localStorage.getItem(VIEW_KEY)||'null'); }catch(e){}
+function viewRestore(v0){   // v0: gotowy viewSnapshot() (K3: ciche wczytanie cudzej wersji zostawia bieżący kadr)
+  let v=v0||null; if(!v){ try{ v=JSON.parse(localStorage.getItem(VIEW_KEY)||'null'); }catch(e){} }
   if(!v||typeof v!=='object')return;
   const c=safeLatLng(v.center);
   if(c)map.setView(c,numOr(v.zoom,map.getZoom(),1,22),{animate:false});
@@ -4813,8 +4885,8 @@ function refreshSaveStatus(){
   else if(MISC_ERR){ kind='err'; msg=MISC_ERR; }
   else{
     const bad=ovUnsaved().filter(o=>o._saveErr);
-    if(bad.length){ kind='err'; msg='Plan „'+bad[0].name+'” nie jest zapisany — '+bad[0]._saveErr+'. Ponów w zakładce Plany.'; }
-    else if(SRV.inflight||SRV.dirty||ovUnsaved().length){ kind='dirty'; msg=SRV.inflight?'Zapisywanie…':'Niezapisane zmiany — zapis za chwilę'; }
+    if(bad.length){ kind='err'; msg='Plan „'+bad[0].name+'” nie jest zapisany — '+bad[0]._saveErr+(bad[0]._tooBig?'. Usuń go w zakładce Plany i wgraj mniejszy plik.':'. Ponów w zakładce Plany.'); }
+    else if(SRV.inflight||SRV.dirty||SRV.sync||ovUnsaved().length){ kind='dirty'; msg=SRV.inflight?'Zapisywanie…':SRV.sync?'Łączenie ze zmianami innej osoby…':'Niezapisane zmiany — zapis za chwilę'; }
   }
   if(READONLY&&SERVER&&kind!=='err'){ kind='ok'; msg='Tylko podgląd — zmiany nie są zapisywane'; }
   if(s.dataset.state!==kind){ s.innerHTML=ST_ICO[kind]; s.classList.remove('flash'); void s.offsetWidth; s.classList.add('flash'); }
@@ -4848,7 +4920,15 @@ function showSaveBanner(kind){
 }
 /* sent=true: stan poszedł keepalive przy zamykaniu karty — wynik nieznany (then nie zdąży się wykonać); przy następnym
    otwarciu porównujemy go z serwerem (ADV2-D2). */
-function srvPendingStore(body,sent){ const k=pendKey(); if(!k)return; try{localStorage.setItem(k,JSON.stringify({base:SRV.ver,t:Date.now(),uid:ME_ID,sent:!!sent,body}));}catch(e){} }
+/* D3 (T3-5): kopia niesie też TREŚĆ bazy (lastSrv = stan serwera o znaczniku `base`) — po zamknięciu karty powrót scala trójstronnie
+   zamiast okna „różni się” dla wszystkiego. Brak miejsca w localStorage → kopia bez bazy (jak dawniej: okno przy każdej różnicy). */
+function srvPendingStore(body,sent){
+  const k=pendKey(); if(!k)return;
+  const rec={base:SRV.ver,t:Date.now(),uid:ME_ID,sent:!!sent,body};
+  const baseState=!SRV.noBase&&SRV.ver&&lastSrv?lastSrv:null;
+  try{ localStorage.setItem(k,JSON.stringify(baseState?{...rec,baseState}:rec)); }
+  catch(e){ if(baseState){ try{ localStorage.setItem(k,JSON.stringify(rec)); }catch(_){} } }
+}
 function srvPendingClear(){ const k=pendKey(); if(!k)return; try{localStorage.removeItem(k);}catch(e){} }
 /* ADV2-D10: sprzątanie kopii — tego projektu: stara (bez konta), cudza i przeterminowana; innych projektów: przeterminowane */
 function srvPendingSweep(){
@@ -4876,10 +4956,15 @@ function serverSave(){
   if(!READY||READONLY)return;
   const dirty=srvKey(serialize())!==lastSrv;   // save() co 4 s bez zmian nie może migać „niezapisane”; sam widok to nie zmiana (ADV2-D1)
   if(dirty!==SRV.dirty){ SRV.dirty=dirty; refreshSaveStatus(); }
-  if(!dirty&&!SRV.err)return;
+  if(!dirty){ srvDirtySince=0; if(!SRV.err)return; }
+  else if(!srvDirtySince)srvDirtySince=Date.now();
   clearTimeout(srvTimer);
-  srvTimer=setTimeout(()=>srvFlush(false),600);
+  // D4 (T4-4): zwłokę 600 ms resetuje każdy znak — przy ciągłym pisaniu zapis stałby bez końca. Twardy limit: najpóźniej
+  // SRV_MAX_DEFER_MS od pierwszej niezapisanej zmiany zapis idzie od razu (sam PUT nie rusza pola ani kursora).
+  const due=srvDirtySince&&!SRV.sync&&!SRV.inflight&&Date.now()-srvDirtySince>=SRV_MAX_DEFER_MS;   // przy SRV.sync zapis i tak czeka na scalenie (T4-4, opis w raporcie D4)
+  srvTimer=setTimeout(()=>srvFlush(false),due?0:600);
 }
+const SRV_MAX_DEFER_MS=10000; let srvDirtySince=0;
 /* J1: właściwy zapis stanu. force=true: ponowienie/klik/wyjście (omija odstęp backoffu i blokadę trwałego błędu).
    keepalive=true: zamykanie karty — żądanie przeżyje stronę (tylko do KEEPALIVE_MAX bajtów). Zwraca true po 2xx. */
 function srvFlush(force,keepalive){
@@ -4892,8 +4977,9 @@ function srvFlush(force,keepalive){
     refreshSaveStatus(); return Promise.resolve(true);
   }
   SRV.dirty=true;
-  const kaOk=!!keepalive&&utf8Len(body)<=KEEPALIVE_MAX;   // ADV2-D3: bajty, nie znaki
+  const kaOk=!!keepalive&&utf8Len(body)<=KEEPALIVE_MAX&&!SRV.sync;   // ADV2-D3: bajty, nie znaki
   srvPendingStore(body,kaOk);
+  if(SRV.sync){ srvSyncKick(0); refreshSaveStatus(); return Promise.resolve(false); }   // T2: najpierw scalenie z nowszą wersją serwera
   if(SRV.inflight){ if(SRV.inflight!==key)SRV.again=true; refreshSaveStatus(); return SRV.inflightP.then(()=>false); }
   if(!force&&SRV.retryAt>Date.now()){ refreshSaveStatus(); return Promise.resolve(false); }   // czekamy na zaplanowane ponowienie
   if(!force&&SRV.failedBody===key){ refreshSaveStatus(); return Promise.resolve(false); }   // ten sam stan i tak nie przejdzie
@@ -4910,7 +4996,7 @@ function srvFlush(force,keepalive){
   SRV.inflightP=req.then(r=>r.json().catch(()=>({})).then(j=>({r,j})),()=>({r:null,j:{}})).then(({r,j})=>{
     SRV.inflight=null;
     if(r&&r.ok&&j.success!==false){
-      lastSrv=key; if(j.dataVersion)SRV.ver=j.dataVersion;
+      lastSrv=key; SRV.noBase=false; if(j.dataVersion)SRV.ver=j.dataVersion; srvDirtySince=0;
       SRV.retryN=0; SRV.retryAt=0; clearTimeout(SRV.retryTimer); SRV.err=null; SRV.failedBody=null; SRV.lastAlert='';
       showSaveBanner(null);
       const again=SRV.again; SRV.again=false;
@@ -4920,7 +5006,7 @@ function srvFlush(force,keepalive){
     }
     SRV.again=false;
     const st=r?r.status:0;
-    if(st===409&&j.code==='VERSION_CONFLICT'){ srvConflict(j); return false; }
+    if(st===409&&j.code==='VERSION_CONFLICT'){ SRV.sync=true; refreshSaveStatus(); srvSyncKick(0); return false; }   // T2: scalenie (okno tylko przy kolizji)
     if(st===401){ SRV.err={kind:'auth',msg:'sesja wygasła — zaloguj się w nowej karcie'}; showSaveBanner('auth'); srvScheduleRetry(); return false; }
     if(!r||st>=500||st===408||st===429){
       SRV.err={kind:'retry',msg:r?'serwer odpowiedział błędem '+st:'brak połączenia z serwerem'};
@@ -4933,71 +5019,566 @@ function srvFlush(force,keepalive){
       :(j.error?String(j.error):'błąd zapisu (HTTP '+st+')');
     SRV.err={kind:'perm',msg};
     refreshSaveStatus();
-    if(SRV.lastAlert!==msg){ SRV.lastAlert=msg; uiAlert('Nie udało się zapisać projektu: '+msg+'. Zmiany zostają w tej karcie.',{title:'Zapis nie powiódł się'}); }
+    if(SRV.lastAlert!==msg){ SRV.lastAlert=msg; uiAlert('Nie udało się zapisać projektu: '+msg+'. Zmiany zostają w tej karcie.',{title:'Zapis nie powiódł się',auto:true}); }
     return false;
   });
   return SRV.inflightP;
 }
-/* J2: serwer ma nowszą wersję niż ta, na której pracujemy — nigdy cichego nadpisania */
-async function srvConflict(j){
-  if(SRV.conflict)return;
-  SRV.conflict=true; refreshSaveStatus();
-  let when='';
-  if(j.updatedAt){ const d=new Date(j.updatedAt); if(!isNaN(d))when=' ('+d.toLocaleDateString('pl-PL')+' '+d.toLocaleTimeString('pl-PL',{hour12:false,hour:'2-digit',minute:'2-digit'})+')'; }
-  const choice=await uiModal({title:'Projekt zmienił ktoś inny',
-    message:'Ten projekt zapisano w innej karcie albo zrobiła to inna osoba'+when+', już po tym, jak go otworzyłeś — Twoje ostatnie zmiany nie zostały zapisane. '
-      +'„Wczytaj jego wersję” pokaże zapisany projekt (Twoją wersję odłożę w zakładce „Wersje”). „Nadpisz moją” zapisze Twój stan w miejsce tamtego.',
-    okText:'Wczytaj jego wersję',cancelText:'Nadpisz moją',cancelValue:'mine',noDismiss:true});
-  if(choice===true){ await srvReloadTheirs(); return; }
-  // ADV2-D6 (R8): zanim nadpiszemy, wersja drugiej osoby trafia do „Wersji” (symetria z „Wczytaj jego wersję”)
-  let theirs=null, kept=false, why='';
-  try{
-    const r=await fetch('/api/monitoring/'+PROJECT_ID,{cache:'no-store'});
-    if(!r.ok)throw new Error('HTTP '+r.status);
-    theirs=(await r.json()).data;
-    if(!theirs||typeof theirs!=='object')throw new Error('pusta odpowiedź');
-    if(!(typeof theirs.data==='string'&&theirs.data.trim()))kept=true;   // na serwerze nie ma jeszcze stanu — nie ma czego odkładać
-    else{
-      const stamp=new Date().toLocaleString('pl-PL',{hour12:false});
-      const rec=await snapApi('/'+PROJECT_ID+'/snapshots',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'Wersja innej osoby sprzed nadpisania ('+stamp+')',data:theirs.data})});
-      snaps.unshift({id:rec.id,name:rec.name,createdAt:rec.createdAt||new Date().toISOString()}); renderSnaps(); kept=true;
-    }
-  }catch(e){ why=String(e&&e.message||e); }
-  if(!kept){
-    const go=await uiModal({title:'Nie udało się odłożyć tamtej wersji',
-      message:'Nie udało się zapisać wersji drugiej osoby w zakładce „Wersje” ('+why+'). Jeśli nadpiszesz teraz, jej zmiany przepadną bez kopii.',
-      okText:'Nadpisz mimo to',cancelText:'Wczytaj jego wersję',cancelValue:false,danger:true,noDismiss:true});
-    if(go!==true){ await srvReloadTheirs(); return; }
-  }
-  SRV.ver=(theirs&&theirs.dataVersion)||j.dataVersion||null; SRV.conflict=false; SRV.retryAt=0;
-  const ok=await srvFlush(true);
-  if(ok&&kept)showToast('Zapisano Twoją wersję. Poprzednia (drugiej osoby) jest w zakładce „Wersje”.',7000);
+/* ============ T2 (ekipa T2): współpraca dwóch osób — scalanie zamiast okna, odraczanie wczytania, bez cichej utraty ============
+   Model:
+   - BAZA scalania = ostatni stan potwierdzony przez serwer (lastSrv — klucz treści bez widoku, ustawiany po 2xx/wczytaniu).
+   - Gdy serwer ma nowszą wersję (lekki GET /version albo 409 przy zapisie) → SRV.sync: zapis wstrzymany, a gdy użytkownik
+     NIC nie robi (designerBusy() puste: brak okna, przeciągania, rysowania, pisania) — pełny GET i scalenie trójstronne
+     baza/moja/cudza po id elementów i po polach. Bez kolizji: wczytanie wyniku i zapis bez pytania (base = wersja serwera).
+     Okno tylko przy kolizji na TYM SAMYM elemencie/polu (albo kopii bez znanej bazy) — wtedy wybór dotyczy wyłącznie
+     kolidujących miejsc, a przegrywająca strona trafia do „Wersji” (kopia automatyczna z rotacją po stronie serwera).
+   - Czynność w toku nigdy nie jest przerywana: wczytanie czeka do jej końca; czynność kończąca się zmianą jest po prostu
+     „moją zmianą” w scaleniu (T2-1).
+   - Po wczytaniu cudzej wersji historia cofania zaczyna się od nowa — Ctrl+Z cofa tylko własne akcje wykonane PO wczytaniu,
+     nigdy cudzej pracy na serwerze (T2-3). */
+let ptrDown=false, lastKeyAt=0;
+['pointerdown','mousedown','touchstart'].forEach(ev=>document.addEventListener(ev,()=>{ ptrDown=true; },{capture:true,passive:true}));
+['pointerup','pointercancel','mouseup','touchend','touchcancel','dragend','drop'].forEach(ev=>document.addEventListener(ev,()=>{ ptrDown=false; },{capture:true,passive:true}));
+window.addEventListener('blur',()=>{ ptrDown=false; });
+document.addEventListener('keydown',()=>{ lastKeyAt=Date.now(); },{capture:true,passive:true});
+let lastPtrAt=0; ['pointermove','pointerdown'].forEach(ev=>document.addEventListener(ev,()=>{ lastPtrAt=Date.now(); },{capture:true,passive:true}));
+/* czynność w toku — wtedy nie podmieniamy stanu pod rękami (pusty tekst = można) */
+function designerBusy(){
+  if(document.querySelector('.modal-overlay'))return 'okno';
+  if(ptrDown||document.body.classList.contains('leaflet-dragging'))return 'przeciąganie';
+  if(areaPts.length||measurePts.length||aiming||rotating||(calib&&calib.pts&&calib.pts.length))return 'rysowanie';
+  if(dragCams.length||dragGrp||(typeof draggedZone!=='undefined'&&draggedZone))return 'przeciąganie';
+  if(mode&&Date.now()-lastPtrAt<3000)return 'narzędzie';   // wybrane narzędzie (obszar, pomiar, kamera…) i ruch myszy — zaraz pierwszy klik
+  // D3 (T3-1/T3-2): pisanie w polu tekstowym = czynność w toku, dopóki od ostatniego znaku nie minie TYPING_IDLE_MS
+  // (klawisz/wklejenie W TYM polu; skrót wciśnięty na mapie się nie liczy). Potem scalenie i tak przyjdzie — z zachowanym
+  // fokusem, kursorem (przesuniętym o tekst wstawiony przed nim) i wpisaną treścią (syncCaptureUi/syncRestoreUi).
+  const a=document.activeElement;
+  if(a&&a===lastTypeEl&&isTextField(a)&&Date.now()-lastTypeAt<TYPING_IDLE_MS)return 'pisanie';
+  return '';
 }
-async function srvReloadTheirs(){
-  let kept=false;
+const TYPING_IDLE_MS=5000;
+let lastTypeAt=0, lastTypeEl=null;
+function isTextField(a){
+  if(!a||a===document.body)return false;
+  if(a.isContentEditable||a.tagName==='TEXTAREA')return true;
+  return a.tagName==='INPUT'&&/^(text|search|url|email|tel|number|)$/i.test(a.getAttribute('type')||'');
+}
+['keydown','input','paste','compositionupdate'].forEach(ev=>document.addEventListener(ev,e=>{
+  const t=e.target; if(isTextField(t)){ lastTypeAt=Date.now(); lastTypeEl=t; }
+},{capture:true,passive:true}));
+/* --- scalanie trójstronne (czyste funkcje na kształcie serialize() bez widoku) --- */
+function mCanon(v){
+  if(v===undefined)return 'u';
+  if(v===null||typeof v!=='object')return JSON.stringify(v);
+  if(Array.isArray(v))return '['+v.map(mCanon).join(',')+']';
+  return '{'+Object.keys(v).filter(k=>v[k]!==undefined).sort().map(k=>JSON.stringify(k)+':'+mCanon(v[k])).join(',')+'}';
+}
+/* b/m/t: baza/moja/cudza; hasBase=false (kopia bez znanej bazy) → każda różnica to kolizja */
+function mPick(b,m,t,hasBase){
+  const cm=mCanon(m), ct=mCanon(t);
+  if(cm===ct)return {v:m};
+  if(hasBase){ const cb=mCanon(b); if(cm===cb)return {v:t}; if(ct===cb)return {v:m}; }
+  return {col:true};
+}
+/* tekst (opis obiektu, notatki) — D5 (T5-1/T5-2): scalanie ZACHOWAWCZE. Zmiana każdej strony względem bazy to jedna „wyspa”
+   [a,z) bazy + wstawiony tekst (wspólny prefiks/sufiks, granice nigdy w środku pary surogatów — emoji). Wynik automatyczny
+   TYLKO, gdy wyspy są rozłączne i oddziela je co najmniej jeden niezmieniony znak bazy. Wszystko inne — stykające się albo
+   nakładające zakresy, ten sam punkt wstawienia (dwa dopiski w jednym miejscu), usunięcie fragmentu, w którym/przy którym
+   druga osoba pisze — to KOLIZJA (null → zwykłe okno, przegrana wersja w „Wersjach”), nigdy cichy wynik.
+   Czysta funkcja (bez DOM); test własnościowy: scripts/test-bughunt-11-d3.ts wycina ją po znacznikach poniżej. */
+/*MERGETEXT-BEGIN*/
+function mergeText(b,m,t){
+  if(typeof b!=='string'||typeof m!=='string'||typeof t!=='string')return null;
+  if(m===t)return m;
+  if(m===b)return t;
+  if(t===b)return m;
+  const hi=c=>c>=0xD800&&c<=0xDBFF, lo=c=>c>=0xDC00&&c<=0xDFFF;
+  const reg=s=>{
+    const n=Math.min(b.length,s.length);
+    let p=0; while(p<n&&b.charCodeAt(p)===s.charCodeAt(p))p++;
+    if(p>0&&hi(b.charCodeAt(p-1)))p--;                          // nie rozcinaj pary surogatów na początku wyspy
+    let q=0; while(q<n-p&&b.charCodeAt(b.length-1-q)===s.charCodeAt(s.length-1-q))q++;
+    if(q>0&&lo(b.charCodeAt(b.length-q)))q--;                   // …ani na końcu
+    return {a:p,z:b.length-q,ins:s.slice(p,s.length-q)};
+  };
+  const M=reg(m), T=reg(t);
+  const join=(x,y)=>b.slice(0,x.a)+x.ins+b.slice(x.z,y.a)+y.ins+b.slice(y.z);   // x przed y, rozdzielone
+  if(M.z<T.a)return join(M,T);
+  if(T.z<M.a)return join(T,M);
+  return null;
+}
+/*MERGETEXT-END*/
+const MERGE_TEXT_FIELDS=new Set(['info','notes']);
+const MERGE_COLL=[['cameras','Kamera'],['points','Punkt'],['cables','Kabel'],['zones','Obszar'],['camGroups','Grupa kamer']];
+const MERGE_SCALAR={info:'Opis obiektu',pricePerM:'Cena kabla za metr',slack:'Zapas kabla',objPin:'Pinezka obiektu',autoRenumber:'Auto-numeracja kamer',layerToggles:'Warstwy',perim:'Ustawienia perymetru'};
+const MERGE_FIELD={__pos:'położenie',lat:'położenie',lng:'położenie',pts:'kształt',len:'długość',area:'powierzchnia',name:'nazwa',label:'nazwa',num:'numer',type:'typ',az:'kierunek',fov:'kąt widzenia',range:'zasięg',height:'wysokość',color:'kolor',group:'grupa',notes:'notatki',model:'model',kind:'rodzaj',tilt:'pochylenie'};
+function mLabel(kind,e){
+  const n=e&&(e.name||e.label);
+  return kind+(n?' „'+String(n).slice(0,60)+'”':'');
+}
+function mNormPts(s){   // stare projekty: nvrs[] → points (tak robi loadState)
+  if(!s||!Array.isArray(s.nvrs)||!s.nvrs.length)return s||{};
+  const o={...s}; o.points=[...(Array.isArray(s.points)?s.points:[]),...s.nvrs.map(n=>({...n,type:'nvr'}))]; delete o.nvrs; return o;
+}
+function mOrder(bIds,mIds,tIds,hasBase){
+  const inAll=new Set(tIds.filter(id=>mIds.includes(id)&&(!hasBase||bIds.includes(id))));
+  const f=a=>a.filter(id=>inAll.has(id)).join('|');
+  let prim=tIds, sec=mIds;
+  if(hasBase&&f(mIds)!==f(bIds)&&f(tIds)===f(bIds)){ prim=mIds; sec=tIds; }   // tylko ja zmieniłem kolejność
+  const out=prim.slice();
+  sec.forEach((id,i)=>{
+    if(out.includes(id))return;
+    let at=-1; for(let j=i-1;j>=0;j--){ const k=out.indexOf(sec[j]); if(k>=0){ at=k; break; } }
+    out.splice(at+1,0,id);
+  });
+  return out;
+}
+/* D3 (T3-4): nazwa domyślna „K<num>” jest POCHODNĄ numeru — zmiana nazwy z domyślnej na domyślną (renumeracja) to nie edycja
+   nazwy. Nazwa nadana ręcznie zawsze wygrywa z taką pochodną, a zmiana samego numeru (i domyślnej nazwy) nigdy nie blokuje
+   usunięcia kamery przez drugą osobę. */
+const camAutoName=e=>!!e&&typeof e.name==='string'&&e.name==='K'+e.num;
+function camRenumOnly(b,e){   // e różni się od b wyłącznie numerem (i domyślną nazwą, która za nim idzie)
+  const st=x=>{ const c={...x}; if(camAutoName(x))c.name='\u0000auto'; delete c.num; return c; };
+  return mCanon(st(b))===mCanon(st(e));
+}
+/* D3 (T3-10): kształt (pts) po wierzchołkach — przesunięcia RÓŻNYCH wierzchołków, albo wstawienie/usunięcie wierzchołków
+   po jednej stronie i przesunięcia po drugiej, łączą się; inaczej null (kolizja „kształt”) */
+function mergePts(b,m,t){
+  if(!Array.isArray(b)||!Array.isArray(m)||!Array.isArray(t))return null;
+  const eq=(x,y)=>mCanon(x)===mCanon(y);
+  const byIdx=(m2,t2)=>{ const o=[]; for(let i=0;i<b.length;i++){ const r=mPick(b[i],m2[i],t2[i],true); if(r.col)return null; o.push(r.v); } return o; };
+  if(m.length===b.length&&t.length===b.length)return byIdx(m,t);
+  const splice=(ch,mv)=>{   // ch: strona, która wstawiła/usunęła wierzchołki (bez przesunięć), mv: strona z przesunięciami (ta sama liczba co baza)
+    let p=0; while(p<b.length&&p<ch.length&&eq(b[p],ch[p]))p++;
+    let q=0; while(q<b.length-p&&q<ch.length-p&&eq(b[b.length-1-q],ch[ch.length-1-q]))q++;
+    if(p+q!==b.length&&p+q!==ch.length)return null;   // zmiana w więcej niż jednym miejscu
+    for(let i=p;i<b.length-q;i++)if(!eq(b[i],mv[i]))return null;   // usunięty wierzchołek przesunięty po drugiej stronie
+    return mv.slice(0,p).concat(ch.slice(p,ch.length-q),mv.slice(b.length-q));
+  };
+  if(t.length===b.length&&m.length!==b.length)return splice(m,t);
+  if(m.length===b.length&&t.length!==b.length)return splice(t,m);
+  return null;
+}
+/* D3 (T3-4/T3-6): porządki po scaleniu — duplikaty numerów (dwie osoby dodały „K7”) dostaje NOWY numer tylko kamera,
+   której nie ma jeszcze na serwerze (dodana lokalnie), deterministycznie; kamery serwera zachowują numer i nazwę.
+   Odwołania do nieistniejących elementów (perimeterZone usuniętego obszaru) są czyszczone. */
+function mergeTidy(out,theirs){
+  const cams=Array.isArray(out.cameras)?out.cameras:null;
+  if(cams&&out.autoRenumber!==false){
+    const tNum=new Map((Array.isArray(theirs.cameras)?theirs.cameras:[]).filter(c=>c&&c.id!=null).map(c=>[String(c.id),c.num]));
+    const used=new Set(cams.map(c=>c&&c.num));
+    const holder=new Map();
+    const rank=c=>tNum.has(String(c.id))?(tNum.get(String(c.id))===c.num?0:1):2;   // 0: numer jak na serwerze
+    const order=cams.map((c,i)=>({c,i})).filter(x=>x.c&&typeof x.c==='object').sort((a,b)=>rank(a.c)-rank(b.c)||String(a.c.id).localeCompare(String(b.c.id))||a.i-b.i);
+    for(const {c,i} of order){
+      if(!holder.has(c.num)){ holder.set(c.num,c); continue; }
+      let n=1; while(used.has(n))n++; used.add(n);
+      const nc={...c,num:n}; if(camAutoName(c))nc.name='K'+n;
+      cams[i]=nc; holder.set(n,nc);
+    }
+  }
+  if(cams&&Array.isArray(out.zones)){
+    const zid=new Set(out.zones.filter(z=>z&&z.id!=null).map(z=>String(z.id)));
+    cams.forEach((c,i)=>{ if(c&&c.perimeterZone!=null&&!zid.has(String(c.perimeterZone))){ const nc={...c}; delete nc.perimeterZone; cams[i]=nc; } });
+  }
+  if(cams&&Array.isArray(out.camGroups)){
+    const gid=new Set(out.camGroups.filter(g=>g&&g.id!=null).map(g=>String(g.id)));
+    cams.forEach((c,i)=>{ if(c&&c.group!=null&&!gid.has(String(c.group))){ cams[i]={...c,group:null}; } });
+  }
+  return out;
+}
+const MERGE_OBJ_KEYS=new Set(['layerToggles','perim']);   // D3 (T3-8): obiekty ustawień scalane po kluczach
+function mergeStates(base,mine,theirs,prefer){
+  const hasBase=!!base;
+  base=mNormPts(base||{}); mine=mNormPts(mine||{}); theirs=mNormPts(theirs||{});
+  const out={}, cols=[];
+  const keys=new Set([...Object.keys(base),...Object.keys(mine),...Object.keys(theirs)]);
+  const autoRen=(mine.autoRenumber!==false)||(theirs.autoRenumber!==false);
+  for(const [k,kind] of MERGE_COLL){
+    keys.delete(k);
+    if(base[k]===undefined&&mine[k]===undefined&&theirs[k]===undefined)continue;
+    const arrOf=s=>Array.isArray(s[k])?s[k]:[];
+    const idx=s=>{ const m=new Map(); arrOf(s).forEach((e,i)=>{ if(e&&typeof e==='object')m.set(String(e.id!=null?e.id:'#'+i),e); }); return m; };
+    const B=idx(base), M=idx(mine), T=idx(theirs);
+    const order=mOrder([...B.keys()],[...M.keys()],[...T.keys()],hasBase);
+    const res=[];
+    for(const id of order){
+      let b=B.get(id), m=M.get(id), t=T.get(id);
+      const r=mPick(b,m,t,hasBase);
+      if(!r.col){ if(r.v!==undefined)res.push(r.v); continue; }
+      if(hasBase&&b&&m&&t){   // obie strony zmieniły ten sam element — scalanie po polach
+        const o={}, fc=[];
+        const isCam=k==='cameras', bA=isCam&&camAutoName(b), mA=isCam&&camAutoName(m), tA=isCam&&camAutoName(t);
+        let autoName=false, ptsMerged=false;
+        const pos=e=>{ const c={...e}; if('lat' in c||'lng' in c){ c.__pos=[c.lat,c.lng]; delete c.lat; delete c.lng; } return c; };   // położenie = jedno pole (nie łączymy lat jednej osoby z lng drugiej)
+        b=pos(b); m=pos(m); t=pos(t);
+        for(const f of new Set([...Object.keys(b),...Object.keys(m),...Object.keys(t)])){
+          const fr=mPick(b[f],m[f],t[f],true);
+          if(!fr.col){ if(fr.v!==undefined)o[f]=fr.v; continue; }
+          if(MERGE_TEXT_FIELDS.has(f)){ const tx=mergeText(b[f],m[f],t[f]); if(tx!=null){ o[f]=tx; continue; } }
+          if(f==='num'&&isCam&&autoRen){ o[f]=t[f]; continue; }   // numery: duplikaty porządkuje mergeTidy
+          if(f==='name'&&isCam&&bA){   // D3 (T3-4): renumeracja (domyślna → domyślna) przegrywa z nazwą nadaną ręcznie
+            if(mA&&!tA){ o[f]=t[f]; continue; }
+            if(tA&&!mA){ o[f]=m[f]; continue; }
+            if(mA&&tA){ autoName=true; continue; }   // obie domyślne — nazwa pójdzie za wybranym numerem
+          }
+          if(f==='pts'&&k==='zones'){ const pm=mergePts(b[f],m[f],t[f]); if(pm){ o[f]=pm; ptsMerged=true; continue; } }   // D3 (T3-10)
+          if(f==='len'&&k==='cables'||f==='area'&&k==='zones'){ o[f]=(prefer==='mine'?m:t)[f]; continue; }   // pochodne kształtu
+          fc.push(f); const v=(prefer==='mine'?m:t)[f]; if(v!==undefined)o[f]=v;
+        }
+        if(autoName)o.name='K'+o.num;
+        if(ptsMerged&&typeof polygonArea==='function')o.area=polygonArea(o.pts);
+        if(o.__pos){ o.lat=o.__pos[0]; o.lng=o.__pos[1]; } delete o.__pos;
+        if(fc.length)cols.push({coll:k,id,label:mLabel(kind,m),what:[...new Set(fc.map(f=>MERGE_FIELD[f]||f))].join(', '),field:true});
+        res.push(o); continue;
+      }
+      // D3 (T3-4): usunięcie po jednej stronie, a po drugiej tylko renumeracja (numer + domyślna nazwa) → usunięcie wygrywa
+      if(hasBase&&b&&k==='cameras'&&autoRen&&(!m!==!t)&&camRenumOnly(b,m||t))continue;
+      const what=!hasBase?'różni się':(!m?'usunięty u Ciebie, zmieniony u drugiej osoby':!t?'zmieniony u Ciebie, usunięty u drugiej osoby':'dodany u obu z tym samym id');
+      cols.push({coll:k,id,label:mLabel(kind,m||t),what});
+      const v=prefer==='mine'?m:t; if(v!==undefined)res.push(v);
+    }
+    out[k]=res;
+  }
+  keys.delete('seq');
+  { const sb=base.seq||{}, sm=mine.seq||{}, st=theirs.seq||{}; const mx=(a,b)=>Math.max(+a||0,+b||0);
+    if(base.seq||mine.seq||theirs.seq){ const pt={}; [sm.pt||{},st.pt||{}].forEach(o=>Object.keys(o).forEach(t=>{ pt[t]=mx(pt[t],o[t]); }));
+      out.seq={cam:mx(sm.cam,st.cam),pt,zone:mx(sm.zone,st.zone)}; if(sm.grp!=null||st.grp!=null)out.seq.grp=mx(sm.grp,st.grp); void sb; } }
+  for(const k of keys){
+    const r=mPick(base[k],mine[k],theirs[k],hasBase);
+    if(!r.col){ if(r.v!==undefined)out[k]=r.v; continue; }
+    if(hasBase&&MERGE_TEXT_FIELDS.has(k)){ const tx=mergeText(base[k],mine[k],theirs[k]); if(tx!=null){ out[k]=tx; continue; } }
+    const isObj=v=>v==null||(typeof v==='object'&&!Array.isArray(v));
+    if(hasBase&&MERGE_OBJ_KEYS.has(k)&&isObj(base[k])&&isObj(mine[k])&&isObj(theirs[k])){   // D3 (T3-8): po kluczach
+      const ob=base[k]||{}, om=mine[k]||{}, ot=theirs[k]||{}, o={}, fc=[];
+      for(const f of new Set([...Object.keys(ob),...Object.keys(om),...Object.keys(ot)])){
+        const fr=mPick(ob[f],om[f],ot[f],true);
+        if(!fr.col){ if(fr.v!==undefined)o[f]=fr.v; continue; }
+        // D5 (T5-4): bieżący wybór obszaru w panelu Perymetr to stan widoku użytkownika, nie treść projektu — bez okna, zostaje
+        // mój wybór (scalony wynik zapisuję jako ostatni, więc druga osoba wczyta go zwyczajnie: „ostatni zapis wygrywa”)
+        if(k==='perim'&&f==='zone'){ if(om[f]!==undefined)o[f]=om[f]; continue; }
+        fc.push(f); const v=(prefer==='mine'?om:ot)[f]; if(v!==undefined)o[f]=v;
+      }
+      out[k]=o;
+      if(fc.length)cols.push({coll:k,id:k,label:MERGE_SCALAR[k]||k,what:fc.join(', '),field:true});
+      continue;
+    }
+    cols.push({coll:k,id:k,label:MERGE_SCALAR[k]||k,what:'',field:hasBase});
+    const v=(prefer==='mine'?mine:theirs)[k]; if(v!==undefined)out[k]=v;
+  }
+  mergeTidy(out,theirs);
+  return {state:out,collisions:cols};
+}
+/* --- stan interfejsu, który ma przeżyć podmianę stanu (kadr, zaznaczenie, kursor w polu) --- */
+function syncCaptureUi(){
+  const a=document.activeElement;
+  let f=null;
+  if(a&&/^(INPUT|TEXTAREA)$/.test(a.tagName)&&(a.id||a.dataset.sk)){
+    let s=null,e=null,dir=null; try{ s=a.selectionStart; e=a.selectionEnd; dir=a.selectionDirection; }catch(_){}
+    f={id:a.id||null,sk:a.dataset.sk||null,v:a.value,s,e,dir,typing:a===lastTypeEl&&Date.now()-lastTypeAt<60000};
+  }
+  return {view:viewSnapshot(),cam:selected?selected.id:null,zone:selectedZone?selectedZone.id:null,focus:f};
+}
+/* D3 (T3-1): pozycja kursora po podmianie tekstu pola: przed zmienionym fragmentem zostaje, za nim przesuwa się o różnicę
+   długości (np. druga osoba dopisała coś NA POCZĄTKU opisu — kursor dalej stoi tam, gdzie pisałem) */
+function syncMapCaret(oldV,newV,pos){
+  if(pos==null)return null;
+  if(oldV===newV)return pos;
+  let p=0; const n=Math.min(oldV.length,newV.length); while(p<n&&oldV[p]===newV[p])p++;
+  let q=0; while(q<n-p&&oldV[oldV.length-1-q]===newV[newV.length-1-q])q++;
+  if(pos<=p)return pos;
+  const fb=pos>=oldV.length-q?newV.length-(oldV.length-pos):newV.length-q;   // kursor w środku zmienionego fragmentu → na jego koniec
+  // D4: zmiany w DWÓCH miejscach naraz (np. dopisek drugiej osoby na początku i na końcu, a ja piszę na końcu) — wspólny
+  // prefiks/sufiks obejmuje wtedy cały środek i kursor uciekał na koniec, za cudzy dopisek (sesje losowe: „[B25863 [A54]15]”).
+  // Kursor szukamy po tekście tuż przed nim i tuż za nim; z kilku trafień — najbliższe dotychczasowemu wynikowi.
+  const ctxL=oldV.slice(Math.max(0,pos-24),pos), ctxR=oldV.slice(pos,pos+24), ctx=ctxL+ctxR;
+  if(ctxL.length>=4){
+    let best=-1;
+    for(let i=newV.indexOf(ctx);i>=0;i=newV.indexOf(ctx,i+1)){ const c=i+ctxL.length; if(best<0||Math.abs(c-fb)<Math.abs(best-fb))best=c; }
+    if(best>=0)return best;
+  }
+  return fb;
+}
+let syncLostNote='';   // D4 (T4-6): komunikat o usuniętym polu doklejany do toastu scalenia (jeden element toastu)
+const syncToast=(m,ms)=>{ const n=syncLostNote; syncLostNote=''; showToast(n?n+' '+m:m,n?Math.max(ms,8000):ms); };
+function syncRestoreUi(u){
+  viewRestore(u.view);
+  const c=u.cam!=null?cameras.find(x=>x.id===u.cam):null;
+  if(c){ selected=c; el('camEmpty').style.display='none'; el('camEdit').style.display='block'; syncForm(c); updateSelHandles(); cameras.forEach(x=>updateCam(x)); markSel(); }
+  const z=u.zone!=null?zones.find(x=>x.id===u.zone):null;
+  if(z){ selectedZone=z; try{ refreshZones(); refreshZoneEdit(); }catch(e){} }
+  if(u.focus){
+    const F=u.focus;
+    let e=F.id?document.getElementById(F.id):null;
+    if(!e&&F.sk){ try{ e=document.querySelector('[data-sk="'+CSS.escape(F.sk)+'"]'); }catch(_){ e=null; } }
+    if(e&&e.offsetParent!==null){
+      try{
+        if(document.activeElement!==e)e.focus({preventScroll:true});
+        const nv=e.value;
+        if(F.s!=null&&typeof nv==='string'){
+          const s=syncMapCaret(F.v,nv,F.s), en=syncMapCaret(F.v,nv,F.e);
+          e.setSelectionRange(Math.min(s,en),Math.max(s,en),F.dir||'none');
+        }
+        if(F.typing){ lastTypeEl=e; }   // dalsze pisanie w odtworzonym polu dalej odracza scalenie
+      }catch(_){}
+    } else {
+      // D4 (T4-6): pole z fokusem zniknęło (element usunęła druga osoba) — fokus nie ma dokąd wrócić; litery pisane dalej
+      // z rozpędu nie mogą przełączać narzędzi (g/k/n…) ani usuwać (Delete), więc chwilowo wyłączamy skróty i mówimy, co się stało
+      lostFieldUntil=Date.now()+LOST_FIELD_MS;
+      syncLostNote=F.typing?'Element, w którym pisałeś, usunęła w międzyczasie inna osoba — wpisanego tekstu nie ma już gdzie zapisać.'
+        :'Element, który edytowałeś, usunęła w międzyczasie inna osoba.';
+      showToast(syncLostNote,7000);
+    }
+  }
+}
+function syncLoadMerged(state,mineFull){
+  const full={...state,center:mineFull.center,zoom:mineFull.zoom,base:mineFull.base,camNoneCollapsed:mineFull.camNoneCollapsed};
+  if(Array.isArray(full.camGroups)){ const col=new Map((mineFull.camGroups||[]).map(g=>[String(g.id),!!g.collapsed])); full.camGroups=full.camGroups.map(g=>({...g,collapsed:col.get(String(g.id))||false})); }
+  loadState(full);
+  // D3 (T3-4): BEZ renumberCameras() — przenumerowanie wszystkich zmieniało kamery drugiej osoby (numer i nazwę „K<n>”) i dawało
+  // niezasadne okna; duplikaty numerów (obie strony dodały „K5”) rozstrzyga już mergeTidy: nowy numer dostaje tylko kamera lokalna.
+}
+/* kopia automatyczna (rotowana na serwerze, nie zjada limitu wersji nazwanych) */
+async function snapAuto(name,data){
   try{
-    const o=serialize(); delete o.overlays;
-    const stamp=new Date().toLocaleString('pl-PL',{hour12:false});
-    const rec=await snapApi('/'+PROJECT_ID+'/snapshots',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:'Moja wersja przed wczytaniem cudzej ('+stamp+')',data:JSON.stringify(o)})});
-    snaps.unshift({id:rec.id,name:rec.name,createdAt:rec.createdAt||new Date().toISOString()}); renderSnaps(); kept=true;
-  }catch(e){}
+    const rec=await snapApi('/'+PROJECT_ID+'/snapshots',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,data,auto:true})});
+    const gone=new Set((rec.rotated||[]).map(String));
+    snaps=snaps.filter(s=>!gone.has(String(s.id)));
+    snaps.unshift({id:rec.id,name:rec.name||name,createdAt:rec.createdAt||new Date().toISOString(),auto:true}); renderSnaps();
+    return {ok:true};
+  }catch(e){ return {ok:false,why:String(e&&e.message||e)}; }
+}
+/* awaryjnie (kopii nie da się odłożyć na serwerze): plik JSON pobierany przez przeglądarkę — nigdy cicha utrata */
+function syncDownload(label,stateJson){
+  try{
+    const blob=new Blob([stateJson],{type:'application/json'});
+    const a=document.createElement('a'); a.href=URL.createObjectURL(blob);
+    a.download='monitoring-'+(PROJECT_NAME||'projekt').toLowerCase().replace(/[^a-z0-9ąćęłńóśźż]+/gi,'-')+'-'+label+'-'+(()=>{ const d=new Date(),p=n=>String(n).padStart(2,'0'); return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+'-'+p(d.getHours())+'-'+p(d.getMinutes()); })()+'.json';   // D5 (T5-5): czas lokalny
+    document.body.appendChild(a); a.click(); a.remove(); return true;
+  }catch(e){ return false; }
+}
+/* D5 (T4-7/T5-5): znaczniki z SQLite („YYYY-MM-DD HH:MM:SS”, UTC bez strefy) → Date w UTC; pokazujemy czas LOKALNY przeglądarki */
+function tsDate(x){ const s=typeof x==='string'&&/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(x)?x.replace(' ','T')+'Z':x; return new Date(s||''); }
+const syncWhen=x=>{ const d=tsDate(x); return isNaN(d)?'':d.toLocaleTimeString('pl-PL',{hour12:false,hour:'2-digit',minute:'2-digit'}); };
+let syncTimer=null, syncRunning=false;
+SRV.sync=false; SRV.noBase=false;
+/* D3 (T3-3): od wykrycia kolizji do końca scalenia (okno wyboru, odkładanie kopii w „Wersjach” — na wolnym łączu sekundy)
+   edycja jest zablokowana: nakładka łapie kliknięcia (mapa, panel), a skróty (Ctrl+Z, Delete, litery) są wyłączone poza oknem.
+   Wynik liczony jest ze stanu sprzed okna, więc zmiana z tego czasu przepadłaby po cichu — lepiej jej nie dopuścić. */
+function syncLock(on){
+  let d=document.getElementById('syncLock');
+  if(!on){ if(d)d.remove(); return; }
+  if(d)return;
+  d=document.createElement('div'); d.id='syncLock'; d.className='no-print'; d.setAttribute('role','status'); d.setAttribute('aria-live','polite');
+  const m=document.createElement('div'); m.className='sl-msg'; m.innerHTML=ico('lock');
+  const t=document.createElement('span'); t.textContent='Łączenie wersji — edycja wstrzymana do końca rozstrzygania konfliktu…'; m.appendChild(t);
+  d.appendChild(m);
+  ['pointerdown','mousedown','click','dblclick','contextmenu','wheel','touchstart'].forEach(ev=>d.addEventListener(ev,e=>{ e.preventDefault(); e.stopPropagation(); },{passive:false}));
+  document.body.appendChild(d);
+  try{ document.querySelectorAll('.dd-list').forEach(x=>{ x.style.display='none'; }); }catch(_){}
+  const a=document.activeElement; if(a&&a!==document.body&&!a.closest('.modal-overlay')){ try{ a.blur(); }catch(_){} }
+}
+/* D4 (T4-1): blokada klawiszy przy KAŻDYM oknie modalnym i w trakcie konfliktu (editLocked) — pierwsza w kolejce (window, capture).
+   Dawniej przepuszczała wszystko z celem w oknie, więc przy fokusie na przycisku okna działały Delete, Ctrl+Z i litery narzędzi. */
+window.addEventListener('keydown',e=>{
+  if(!editLocked())return;
+  if(e.key==='Tab')return;                                                     // poruszanie się po oknie
+  const t=e.target, inModal=!!(t&&t.closest&&t.closest('.modal-overlay'));
+  if(inModal){
+    if(isTextField(t)||t.tagName==='SELECT'||t.tagName==='INPUT')return;      // pola okna (uiPrompt, kalibracja, import planu) — zwykłe pisanie
+    if(!(e.ctrlKey||e.metaKey||e.altKey)&&(e.key==='Enter'||e.key===' '||e.key==='Escape'||/^Arrow/.test(e.key)))return;   // aktywacja przycisków / obsługa okna
+  } else {
+    const g=document.querySelector('.modal-overlay[data-guard]');
+    if(e.key==='Escape'&&!SRV.conflict)return;                                 // Esc zamyka zwykłe okno (uiModal słucha na document)
+    if(e.key==='Enter'&&!SRV.conflict&&!g)return;                              // zwykłe okno: Enter = OK jak dawniej
+  }
+  e.preventDefault(); e.stopImmediatePropagation();
+},true);
+/* …i wskaźnika: klik/kółko/menu poza oknem nic nie robi (nakładki zasłaniają ekran — to zabezpieczenie na wypadek elementów nad nimi) */
+['pointerdown','mousedown','click','dblclick','contextmenu','wheel','touchstart'].forEach(ev=>window.addEventListener(ev,e=>{
+  if(!e.isTrusted||!editLocked())return;   // tylko prawdziwe kliki — programowe a.click() (np. pobranie kopii JSON w syncDownload) przechodzą
+  const t=e.target; if(t&&t.closest&&t.closest('.modal-overlay,.dd-list,#uiTip,.save-banner'))return;
+  e.preventDefault(); e.stopImmediatePropagation();
+},{capture:true,passive:false}));
+function srvSyncKick(delay){ clearTimeout(syncTimer); syncTimer=setTimeout(srvSyncRun,delay==null?0:delay); }
+async function srvSyncRun(){
+  if(!SRV.sync||syncRunning||!SERVER||!READY)return;
+  if(SRV.conflict||_printing||SRV.inflight||designerBusy()){ srvSyncKick(400); return; }   // czynność w toku — wczytanie poczeka (T2-1)
+  syncRunning=true;
+  let p=null;
   try{
     const r=await fetch('/api/monitoring/'+PROJECT_ID,{cache:'no-store'});
-    if(!r.ok)throw new Error('HTTP '+r.status);
-    const p=(await r.json()).data;
-    loadState(p.data&&p.data.trim()?JSON.parse(p.data):{});
-    // ADV2-D5 (R8): plany niepotwierdzone przez serwer (POST/PUT z błędem, „Ponów”) ZOSTAJĄ; potwierdzone odświeżamy z API
-    await reloadServerOverlays();
-    updateCounts();
-    SRV.ver=p.dataVersion||null; lastSrv=srvKey(serialize());
-    SRV.conflict=false; SRV.err=null; SRV.failedBody=null; SRV.dirty=false; SRV.retryAt=0; srvPendingClear();
-    histLastPush=0; histRecord(); refreshSaveStatus();
-    planOpsAfterReload();   // ADV2-D11: plan przeskalowany „z elementami” w tej sesji, a wczytane elementy są sprzed przesunięcia
-    showToast(kept?'Wczytano zapisaną wersję. Twoja jest w zakładce „Wersje” (Ctrl+Z też ją przywraca).':'Wczytano zapisaną wersję (Ctrl+Z przywraca Twoją).',7000);
-  }catch(e){
-    SRV.conflict=false; SRV.err={kind:'retry',msg:'nie udało się wczytać aktualnej wersji'}; refreshSaveStatus();
-    uiAlert('Nie udało się wczytać aktualnej wersji projektu ('+(e&&e.message||e)+'). Twoje zmiany zostają w tej karcie — spróbuj ponownie za chwilę.');
+    if(r.ok)p=(await r.json().catch(()=>({}))).data;
+  }catch(e){}
+  syncRunning=false;
+  if(!p||typeof p!=='object'){ SRV.sync=false; if(!READONLY)serverSave(); refreshSaveStatus(); return; }   // brak sieci/sesji — zapis sam pokaże błąd i ponowi
+  if(SRV.conflict||_printing||SRV.inflight||designerBusy()){ srvSyncKick(400); return; }   // w trakcie pobierania ktoś zaczął czynność — świeży GET później
+  await srvApplyRemote(p);
+}
+async function srvApplyRemote(p){
+  const theirsVer=p.dataVersion||null;
+  if(theirsVer&&theirsVer===SRV.ver&&!SRV.noBase){ SRV.sync=false; if(!READONLY)serverSave(); refreshSaveStatus(); return; }
+  let raw={}; try{ raw=p.data&&p.data.trim()?JSON.parse(p.data):{}; }catch(e){ raw={}; }
+  const mineFull=serialize(); delete mineFull.overlays;
+  const mineKey=srvKey(mineFull);
+  const clean=READONLY||(!SRV.noBase&&mineKey===lastSrv);
+  const ui=syncCaptureUi();
+  const planOps=histStack.slice(0,histPos+1).map(h=>h.planOp).filter(Boolean);
+  loadState(raw);
+  const theirsKey=srvKey(serialize());
+  if(clean||theirsKey===mineKey){
+    srvFinishApply(ui,theirsVer,theirsKey);
+    if(theirsKey!==mineKey)syncToast('Wczytano zmiany innej osoby'+(syncWhen(p.updatedAt)?' (zapis z '+syncWhen(p.updatedAt)+')':'')+'.',5000); else syncLostNote='';
+    return;
   }
+  const base=SRV.noBase||!lastSrv?null:JSON.parse(lastSrv);
+  const mine=JSON.parse(mineKey), theirs=JSON.parse(theirsKey);
+  const first=mergeStates(base,mine,theirs,null);
+  if(!first.collisions.length){
+    syncLoadMerged(first.state,mineFull);
+    srvFinishApply(ui,theirsVer,theirsKey);
+    try{ perimTwinsWarn(perimTwins(base,mine,theirs,first.state)); }catch(_){}   // D4 (T4-3)
+    syncToast('Połączono Twoje zmiany ze zmianami innej osoby'+(syncWhen(p.updatedAt)?' (zapis z '+syncWhen(p.updatedAt)+')':'')+'.',5000);
+    // ADV2-D11: druga osoba ruszyła elementy, a ja wcześniej przesunąłem/przeskalowałem plan — zapytaj o skalę planu
+    if(planOps.length&&MERGE_COLL.some(([k])=>JSON.stringify(first.state[k]||[])!==JSON.stringify(mine[k]||[])))planOpsAfterReload(planOps);
+    return;
+  }
+  // KOLIZJA na tym samym elemencie/polu — pokaż mój stan i zapytaj tylko o kolidujące miejsca
+  loadState(mineFull); syncRestoreUi(ui);
+  SRV.conflict=true; syncLock(true); refreshSaveStatus();
+  const list=first.collisions.slice(0,6).map(c=>c.label+(c.what?' ('+c.what+')':'')).join('; ')+(first.collisions.length>6?' i '+(first.collisions.length-6)+' więcej':'');
+  const when=syncWhen(p.updatedAt);
+  let prefer=null, forced=null;
+  for(;;){
+    const choice=forced?(forced==='theirs'):await uiModal({title:'Projekt zmienił ktoś inny',
+      message:(base?'Ty i inna osoba'+(when?' (zapis z '+when+')':'')+' zmieniliście te same miejsca projektu: ':'Kopia Twoich zmian powstała na starszej wersji projektu, a projekt zmieniono'+(when?' (zapis z '+when+')':'')+'. Różnice: ')
+        +list+'. '+(base?'Pozostałe zmiany obu stron połączę automatycznie. ':'')
+        +'„Wczytaj jego wersję” — w tych miejscach zostanie wersja drugiej osoby (Twoją odłożę w zakładce „Wersje”). „Nadpisz moją” — zostanie Twoja (jego odłożę w „Wersjach”).',
+      okText:'Wczytaj jego wersję',cancelText:'Nadpisz moją',cancelValue:'mine',noDismiss:true,guard:true});   // D4 (T4-2): samoczynne — fokus na karcie, bez wyboru „z rozpędu”
+    const wasForced=!!forced; prefer=choice===true?'theirs':'mine'; forced=null;
+    const stamp=new Date().toLocaleString('pl-PL',{hour12:false});
+    const loser=prefer==='theirs'?{name:'Moja wersja przed wczytaniem cudzej ('+stamp+')',data:JSON.stringify(mineFull),file:'moja-wersja'}
+      :{name:'Wersja innej osoby sprzed nadpisania ('+stamp+')',data:(p.data&&p.data.trim())?p.data:'',file:'wersja-innej-osoby'};
+    if(!loser.data)break;   // po drugiej stronie nie było jeszcze stanu — nie ma czego odkładać
+    const kept=await snapAuto(loser.name,loser.data);
+    if(kept.ok){ loser.kept=true; break; }
+    // wybrane z okna awarii („Wczytaj jego wersję”), a „Wersje” dalej nie działają — Twoja wersja idzie do pliku, bez kolejnego pytania
+    if(wasForced){ loser.file=syncDownload(loser.file,loser.data)?loser.file:null; loser.downloaded=true; break; }
+    const go=await uiModal({title:'Nie udało się odłożyć '+(prefer==='theirs'?'Twojej wersji':'tamtej wersji'),
+      message:'Nie udało się zapisać '+(prefer==='theirs'?'Twojej wersji':'wersji drugiej osoby')+' w zakładce „Wersje” ('+kept.why+'). '
+        +'Jeśli przejdziesz dalej, przeglądarka pobierze ją jako plik JSON (Plik → „Wczytaj projekt” przywraca), bo w projekcie kopii nie będzie.',
+      okText:prefer==='theirs'?'Wczytaj mimo to':'Nadpisz mimo to',
+      // ADV2-D6: przy „Nadpisz” bezpiecznym wyjściem jest „Wczytaj jego wersję” (wtedy odkładam Twoją wersję)
+      cancelText:prefer==='theirs'?'Wróć do wyboru':'Wczytaj jego wersję',cancelValue:prefer==='theirs'?false:'theirs',danger:true,noDismiss:true,guard:true});
+    if(go==='theirs'){ forced='theirs'; continue; }
+    if(go===true){ loser.file=syncDownload(loser.file,loser.data)?loser.file:null; loser.downloaded=true; break; }
+  }
+  const res=mergeStates(base,mine,theirs,prefer);
+  const ui2=syncCaptureUi(); if(!ui2.focus&&ui.focus)ui2.focus=ui.focus;   // D3: fokus/kursor sprzed okna wraca po decyzji
+  syncLoadMerged(res.state,mineFull);
+  srvFinishApply(ui2,theirsVer,theirsKey);
+  try{ perimTwinsWarn(perimTwins(base,mine,theirs,res.state)); }catch(_){}   // D4 (T4-3)
+  syncToast((prefer==='theirs'
+    ?'W kolidujących miejscach jest wersja drugiej osoby, reszta połączona. Twoja poprzednia wersja jest w zakładce „Wersje”.'
+    :'Zachowano Twoją wersję kolidujących miejsc, reszta połączona. Wersja drugiej osoby jest w zakładce „Wersje”.'),8000);
+  if(prefer==='theirs'&&res.collisions.some(c=>c.coll!=='info'&&MERGE_COLL.some(m=>m[0]===c.coll)))planOpsAfterReload(planOps);   // ADV2-D11
+}
+/* D4 (T4-3, decyzja właściciela: ostrzeżenie zamiast blokady). Dwie osoby ułożyły perymetr tego samego obszaru niezależnie (np. jedna
+   bez łączności) → po scaleniu obszar ma oba komplety. Kryterium: w wyniku scalenia obszar Z ma kamery perymetru (perimeterZone=Z)
+   dodane PO MOJEJ stronie (są u mnie, nie ma ich w bazie) ORAZ dodane PO CUDZEJ stronie (są u drugiej osoby, nie ma ich w bazie).
+   Jedno ułożenie z dowolnej strony (także ponowne, które zastępuje stary komplet) tego nie spełnia. Nic nie usuwamy — pasek z „Pokaż”. */
+function perimTwins(base,mine,theirs,out){
+  if(!base||!out)return [];
+  const inB=new Set((base.cameras||[]).map(c=>String(c.id)));
+  const added=(st,z)=>(st.cameras||[]).filter(c=>c&&c.perimeterZone!=null&&String(c.perimeterZone)===z&&!inB.has(String(c.id))).map(c=>String(c.id));
+  const res=[];
+  for(const zn of out.zones||[]){
+    const z=String(zn.id); const now=(out.cameras||[]).filter(c=>c&&c.perimeterZone!=null&&String(c.perimeterZone)===z);
+    const ids=new Set(now.map(c=>String(c.id)));
+    const a=added(mine,z).filter(id=>ids.has(id)), t=added(theirs,z).filter(id=>ids.has(id));
+    if(a.length&&t.length)res.push({zone:z,name:zn.name||'obszar',ids:[...ids],a,t});
+  }
+  return res;
+}
+/* D5 (T5-3): pasek żyje do zamknięcia „×” albo do usunięcia dubla — scalenie, które go nie wykrywa, NIE zdejmuje go.
+   Wpis obszaru znika, gdy w projekcie nie ma już kamer perymetru tego obszaru z jednej z dwóch stron (ponowne „Ułóż perymetr”,
+   usunięcie kamer); przegląd przy każdym scaleniu i każdej zmianie (save). */
+let perimWarnList=[];
+function perimTwinsLive(list){
+  const zOf=new Map(cameras.filter(c=>c&&c.perimeterZone!=null).map(c=>[String(c.id),String(c.perimeterZone)]));
+  return (list||[]).filter(x=>{
+    const live=ids=>(ids||[]).some(id=>zOf.get(String(id))===x.zone);
+    return live(x.a)&&live(x.t)&&zones.some(z=>String(z.id)===x.zone);
+  }).map(x=>({...x,ids:x.ids.filter(id=>zOf.get(String(id))===x.zone)}));
+}
+function perimTwinsPrune(){
+  if(!perimWarnList.length)return;
+  const nl=perimTwinsLive(perimWarnList);
+  if(nl.length===perimWarnList.length&&nl.every((x,i)=>x.ids.length===perimWarnList[i].ids.length))return;
+  perimTwinsWarn(null,true);
+}
+function perimTwinsWarn(list,prune){
+  const byZone=new Map(perimWarnList.map(x=>[x.zone,x]));
+  (list||[]).forEach(x=>{ const o=byZone.get(x.zone); byZone.set(x.zone,o?{...x,a:[...new Set([...o.a,...x.a])],t:[...new Set([...o.t,...x.t])]}:x); });
+  if(!list&&!prune)return;
+  perimWarnList=perimTwinsLive([...byZone.values()]);
+  let d=document.getElementById('perimWarn'); if(d)d.remove();
+  if(!perimWarnList.length)return;
+  list=perimWarnList;
+  d=document.createElement('div'); d.id='perimWarn'; d.className='no-print'; d.setAttribute('role','status');
+  d.style.cssText='position:fixed;top:54px;left:50%;transform:translateX(-50%);z-index:4800;display:flex;align-items:center;gap:.6rem;flex-wrap:wrap;max-width:min(720px,94vw);padding:.5rem .8rem;border:1px solid rgba(251,191,36,.6);border-radius:var(--r-sm);background:rgba(44,32,8,.96);color:#fde68a;font-size:12.5px;box-shadow:var(--sh-2)';
+  const m=document.createElement('span'); m.style.flex='1 1 260px';
+  m.textContent=list.map(x=>'Obszar «'+x.name+'» ma kamery perymetru z dwóch rozmieszczeń ('+x.ids.length+' szt.)').join('; ')+' — sprawdź, czy się nie dublują, zanim zrobisz ofertę.';
+  const show=document.createElement('button'); show.className='btn'; show.style.fontSize='12px'; show.textContent='Pokaż';
+  show.onclick=()=>{
+    const ids=new Set(list.flatMap(x=>x.ids)); const cs=cameras.filter(c=>ids.has(String(c.id))); if(!cs.length)return;
+    camSel.clear(); camRangeSet.clear(); cs.forEach(c=>camSel.add(c.id)); camAnchor=cs[cs.length-1];
+    try{ activateTab('cam'); }catch(_){}
+    markSel(); refreshList();
+    try{ map.fitBounds(L.latLngBounds(cs.map(c=>[c.lat,c.lng])).pad(0.4),{maxZoom:19}); }catch(_){}
+  };
+  const x=document.createElement('button'); x.className='btn'; x.style.fontSize='12px'; x.textContent='×'; x.title='Zamknij'; x.onclick=()=>{ d.remove(); perimWarnList=[]; };
+  d.append(m,show,x); document.body.appendChild(d);
+}
+function srvFinishApply(ui,ver,theirsKey){
+  SRV.ver=ver; lastSrv=theirsKey; SRV.noBase=false; SRV.sync=false; SRV.conflict=false;
+  syncLock(false);
+  SRV.err=null; SRV.failedBody=null; SRV.retryN=0; SRV.retryAt=0; clearTimeout(SRV.retryTimer); showSaveBanner(null);
+  syncRestoreUi(ui);
+  updateCounts(); updateInfoCount();
+  try{ perimTwinsPrune(); }catch(_){}   // D5 (T5-3): dubel usunięty u drugiej osoby → pasek znika
+  // T2-3: historia od nowa — Ctrl+Z nie może po cichu cofnąć (i zapisać na serwerze) cudzej pracy; wpis bazowy = stan po wczytaniu
+  histStack=[]; histPos=-1; histLastPush=0; histRecord();
+  if(srvKey(serialize())===lastSrv){ SRV.dirty=false; srvPendingClear(); }
+  else if(!READONLY){ SRV.dirty=true; serverSave(); }   // wynik scalenia ≠ wersja serwera → zapis z base = ta wersja
+  refreshSaveStatus();
+}
+/* K3: LEKKIE sprawdzanie wersji (GET /:id/version, bez stanu): przy powrocie do karty/focus, co SRV_POLL_MS przy widocznej
+   karcie i przy ruchu kursora/klawiszu (najwyżej raz na SRV_POLL_ACTIVE_MS). T2: wykryta nowsza wersja → SRV.sync (scalenie,
+   gdy użytkownik skończy czynność) — także wtedy, gdy mam niezapisane zmiany: scalenie PRZED zapisem zamiast 409 i okna. */
+const SRV_POLL_MS=20000, SRV_POLL_ACTIVE_MS=5000;
+let srvPollAt=0, srvPolling=false;
+async function srvPoll(force){
+  if(!SERVER||!READY||_printing||SRV.conflict||SRV.sync||srvPolling)return;
+  if(document.visibilityState!=='visible')return;
+  const now=Date.now();
+  if(now-srvPollAt<(force?1000:SRV_POLL_ACTIVE_MS))return;
+  srvPollAt=now; srvPolling=true;
+  try{
+    const r=await fetch('/api/monitoring/'+PROJECT_ID+'/version',{cache:'no-store'});
+    if(!r.ok)return;
+    const j=await r.json().catch(()=>null);
+    const v=j&&j.data&&typeof j.data.dataVersion==='string'?j.data.dataVersion:null;
+    if(!v||v===SRV.ver||SRV.inflight||SRV.conflict)return;   // w locie: odpowiedź PUT (200 albo 409) sama rozstrzygnie
+    SRV.sync=true; refreshSaveStatus(); srvSyncKick(0);
+  }catch(e){}
+  finally{ srvPolling=false; }
+}
+if(SERVER){
+  setInterval(()=>{ srvPoll(true); },SRV_POLL_MS);
+  window.addEventListener('focus',()=>{ srvPoll(true); });
+  document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==='visible')srvPoll(true); });
+  ['pointermove','keydown','touchstart'].forEach(ev=>document.addEventListener(ev,()=>{ srvPoll(false); },{passive:true,capture:true}));
 }
 /* zamykanie/ukrywanie karty: wyślij od razu (keepalive), bez 600 ms zwłoki. false = nie dało się wysłać (za duży stan / inny zapis w locie). */
 function srvUnloadFlush(){
@@ -5008,13 +5589,13 @@ function srvUnloadFlush(){
   if(SRV.inflight===key||SRV.unloadSent===key)return true;   // kopia już zapisana (z flagą sent) — kolejne pagehide/visibilitychange jej nie nadpisują
   const big=utf8Len(body)>KEEPALIVE_MAX;
   srvPendingStore(body,!SRV.inflight&&!big);   // kopia PRZED wysyłką — strona może zniknąć w trakcie
-  if(SRV.inflight||big)return false;   // ADV2-D3: za duży na keepalive → przeglądarka zapyta „opuścić stronę?”
+  if(SRV.inflight||big||SRV.sync)return false;   // ADV2-D3; T2: czeka scalenie — kopia zostaje, przeglądarka zapyta: za duży na keepalive → przeglądarka zapyta „opuścić stronę?”
   SRV.unloadSent=key;
   srvFlush(true,true);
   return true;
 }
 let _printing=false;   // trwa przygotowanie wydruku — zrzuty przestawiają mapę na dziesiątki sekund, taki widok nie może trafić do zapisu
-function save(){viewSave(); if(READONLY){updateCounts();return;} if(_printing)return;updateCounts();localSave(); if(SERVER)serverSave(); histRecord();}
+function save(){viewSave(); if(READONLY){updateCounts();return;} if(_printing)return;updateCounts();localSave(); if(SERVER)serverSave(); histRecord(); try{ perimTwinsPrune(); }catch(_){}}
 /* autozapis na żywo: przy każdej zmianie (save()), dodatkowo co 4 s i przy zamknięciu karty */
 window.addEventListener('beforeunload',e=>{
   if(READONLY||_printing)return;
@@ -5162,6 +5743,7 @@ document.addEventListener('keydown',e=>{
   if(!(e.ctrlKey||e.metaKey)||e.altKey)return;
   const t=document.activeElement;                        // w polach tekstowych zostaje natywne undo
   if(t&&(/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)||t.isContentEditable))return;
+  if(shortcutsOff()){ if(/^[zy]$/i.test(e.key))e.preventDefault(); return; }   // D4 (T4-1): Ctrl+Z/Y przy oknie/konflikcie nic nie cofa
   const k=e.key.toLowerCase();
   if(k==='z'&&!e.shiftKey){e.preventDefault();histUndo();}
   else if(k==='y'||(k==='z'&&e.shiftKey)){e.preventDefault();histRedo();}
@@ -5193,12 +5775,12 @@ function renderSnaps(){
   el('snapCount').textContent=snaps.length;
   const list=el('snapList');
   if(!snaps.length){list.innerHTML='<p class="hint" style="margin:0">Brak zapisanych wersji. Nazwij bieżący stan i kliknij „Zapisz wersję”.</p>';return;}
-  const fmt=t=>{const d=new Date(t);return isNaN(d)?'':d.toLocaleDateString('pl-PL')+' '+d.toLocaleTimeString('pl-PL',{hour12:false,hour:'2-digit',minute:'2-digit'});};
+  const fmt=t=>{const d=tsDate(t);return isNaN(d)?'':d.toLocaleDateString('pl-PL')+' '+d.toLocaleTimeString('pl-PL',{hour12:false,hour:'2-digit',minute:'2-digit'});};
   list.innerHTML=snaps.map(s=>{
     const c=s.counts?' · '+esc(s.counts.cam)+' kam · '+esc(s.counts.pt)+' pkt · '+esc(s.counts.zone)+' obszary':'';
     return '<div class="snap-item" data-id="'+snapEsc(s.id)+'">'
       +'<span class="snap-name">'+snapEsc(s.name)+'</span>'
-      +'<span class="snap-meta">'+esc(fmt(s.createdAt))+c+'</span>'
+      +'<span class="snap-meta">'+esc(fmt(s.createdAt))+c+(s.auto?' · kopia automatyczna':'')+'</span>'
       +'<div class="snap-acts">'
       +'<button class="btn" data-act="restore" title="Przywróć tę wersję projektu">Przywróć</button>'
       +'<button class="btn" data-act="rename" title="Zmień nazwę wersji">Zmień nazwę</button>'
@@ -5273,7 +5855,7 @@ async function snapDelete(s){
 function snapLoad(){
   if(SERVER){
     snapApi('/'+PROJECT_ID+'/snapshots').then(list=>{
-      snaps=(Array.isArray(list)?list:[]).slice().sort((a,b)=>new Date(b.createdAt)-new Date(a.createdAt));
+      snaps=(Array.isArray(list)?list:[]).slice().sort((a,b)=>tsDate(b.createdAt)-tsDate(a.createdAt));
       renderSnaps();
     }).catch(()=>{}); // brak sesji/sieci — panel zostaje pusty
   }else{
@@ -6198,20 +6780,84 @@ async function offerPendingRestore(p){
   if(pk==null){ srvPendingClear(); return; }
   if(pk===lastSrv){ srvPendingClear(); return; }   // serwer ma już ten stan
   let d; try{ d=JSON.parse(pend.body); }catch(e){ srvPendingClear(); return; }
-  const fmt=x=>{ const t=new Date(x); return isNaN(t)?'':t.toLocaleDateString('pl-PL')+' '+t.toLocaleTimeString('pl-PL',{hour12:false,hour:'2-digit',minute:'2-digit'}); };
+  const fmt=x=>{ const t=tsDate(x); return isNaN(t)?'':t.toLocaleDateString('pl-PL')+' '+t.toLocaleTimeString('pl-PL',{hour12:false,hour:'2-digit',minute:'2-digit'}); };
   const when=pend.t?' z '+fmt(pend.t):'';
   const moved=!pend.base||!p.dataVersion||pend.base!==p.dataVersion;
+  const hasBase=!!pend.base&&typeof pend.baseState==='string'&&!!pend.baseState&&(()=>{ try{ return !!JSON.parse(pend.baseState); }catch(e){ return false; } })();   // D3 (T3-5)
   const srvWhen=p.updatedAt?fmt(p.updatedAt):'';
   let msg='W tej przeglądarce jest kopia Twoich zmian tego projektu'+when+', która różni się od wersji na serwerze. ';
   if(!moved)msg+='Serwer nie potwierdził jej zapisu (np. karta zamknięta bez połączenia albo po wygaśnięciu sesji). Przywrócić te zmiany?';
   else msg+=(pend.sent?'Karta była zamykana w trakcie zapisu — zmiany mogły dotrzeć na serwer, ale projekt':'Projekt')
-    +' na serwerze został od tego czasu zmieniony'+(srvWhen?' ('+srvWhen+')':'')+'. Jeśli przywrócisz kopię, przed zapisem zapytam, którą wersję zachować — nic nie zostanie nadpisane bez Twojej decyzji.';
-  const ok=await uiConfirm(msg,{title:'Niezapisane zmiany w tej przeglądarce',okText:'Przywróć moje zmiany',cancelText:'Odrzuć kopię'});
+    +' na serwerze został od tego czasu zmieniony'+(srvWhen?' ('+srvWhen+')':'')+'. '
+    +(hasBase?'Jeśli przywrócisz kopię, połączę ją ze zmianami innych osób — zapytam tylko o miejsca zmienione po obu stronach.'
+      :'Jeśli przywrócisz kopię, przed zapisem zapytam, którą wersję zachować — nic nie zostanie nadpisane bez Twojej decyzji.');
+  const ok=await uiConfirm(msg,{title:'Niezapisane zmiany w tej przeglądarce',okText:'Przywróć moje zmiany',cancelText:'Odrzuć kopię',auto:true});
   if(!ok){ srvPendingClear(); return; }
   delete d.overlays;                      // SERVER: plany żyją w osobnej tabeli
   loadState(d);                            // plany w karcie zostają (ADV2-D5)
-  if(moved)SRV.ver=pend.base||'0000000000000000';   // wersja bazowa KOPII → serwer odpowie 409, jeśli ktoś zmienił projekt
+  // wersja bazowa KOPII → 409, jeśli ktoś zmienił projekt. D3 (T3-5): znana treść bazy → scalanie trójstronne (okno tylko przy kolizji);
+  // kopia bez bazy (starszy format / brak miejsca) → każda różnica to pytanie (T2).
+  if(moved){ SRV.ver=pend.base||'0000000000000000'; if(hasBase){ lastSrv=pend.baseState; SRV.noBase=false; } else SRV.noBase=true; }
   save();
+}
+
+/* ============ K4 (ekipa K2): projekt z prośby handlowca → „Oznacz projekt jako gotowy” ============ */
+// Założenie projektu z prośby NIE zamyka prośby ani zadania: handlowiec widzi „w przygotowaniu”, dopóki technik nie
+// oznaczy projektu jako gotowego (POST /monitoring/lead-requests/:rid/done; to zamyka też zadanie w kalendarzu).
+// Przycisk tylko dla konta z `technical/projekty: edit` (albo admina) i tylko, gdy do TEGO projektu jest oczekująca prośba.
+async function leadRequestDoneInit(p,me){
+  if(!SERVER||!p||p.leadId==null||READONLY||!me)return;
+  const perms=me.permissions||{};
+  if(!(me.role==='admin'||perms['technical/projekty']==='edit'))return;
+  let req=null;
+  try{
+    const r=await fetch('/api/monitoring/lead-requests?status=pending',{cache:'no-store'});
+    if(!r.ok)return;
+    const items=(((await r.json())||{}).data||{}).items||[];
+    req=items.find(x=>x&&x.projectId!=null&&String(x.projectId)===String(p.id))||null;
+  }catch(_){ return; }
+  if(!req)return;
+  const b=document.createElement('button');
+  b.type='button'; b.className='btn primary no-print'; b.id='btnLeadReqDone';
+  b.title='Prośba handlowca o projekt: handlowiec widzi ten projekt jako „w przygotowaniu”, dopóki nie oznaczysz go jako gotowego. Oznaczenie zamyka też zadanie w kalendarzu technicznym.';
+  b.innerHTML=ico('checkCircle')+' Oznacz projekt jako gotowy';
+  const post=async force=>{
+    const r=await fetch('/api/monitoring/lead-requests/'+req.id+'/done',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(force?{force:true}:{})});
+    let j=null; try{ j=await r.json(); }catch(_){}
+    return {status:r.status,code:j&&j.code,error:(j&&j.error)||('HTTP '+r.status)};
+  };
+  b.addEventListener('click',async()=>{
+    if(b.disabled)return;
+    b.disabled=true;
+    try{
+      // Najpierw POTWIERDZONY zapis — backend ocenia treść projektu (kamery, punkty…) po stronie serwera.
+      let saved=true;
+      try{
+        if(SRV.inflightP)await Promise.race([SRV.inflightP,new Promise(r=>setTimeout(r,3000))]);
+        saved=await Promise.race([srvFlush(true),new Promise(r=>setTimeout(()=>r(false),4000))]);
+        if(saved&&srvKey(serialize())!==lastSrv)saved=false;
+      }catch(_){ saved=false; }
+      if(!saved){ await uiAlert('Ostatnie zmiany nie zapisały się jeszcze na serwerze'+(SRV.err?' ('+SRV.err.msg+')':'')+' — poczekaj na zapis i spróbuj ponownie.',{title:'Projekt niezapisany'}); return; }
+      let res=await post(false);
+      if(res.status===409&&res.code==='PROJECT_EMPTY'){
+        const go=await uiConfirm('Projekt jest pusty (bez kamer i elementów). Handlowiec zobaczy go jako gotowy i może zrobić z niego ofertę. Przekazać go mimo to?',
+          {title:'Pusty projekt',okText:'Tak, przekaż pusty',cancelText:'Wróć do rysowania'});
+        if(!go)return;
+        res=await post(true);
+      }
+      if(res.status>=200&&res.status<300){
+        const done=document.createElement('span');
+        done.className='lr-done-badge no-print'; done.id='leadReqDoneBadge';
+        done.innerHTML=ico('checkCircle')+' Projekt gotowy — handlowiec go widzi';
+        b.replaceWith(done);
+        showToast('Projekt oznaczony jako gotowy — zadanie w kalendarzu zamknięte.',5000);
+        return;
+      }
+      await uiAlert(res.error,{title:'Nie udało się oznaczyć projektu jako gotowego'});
+    }finally{ b.disabled=false; }
+  });
+  const anchor=document.getElementById('roBadge')||document.getElementById('projName');
+  if(anchor&&anchor.parentNode)anchor.parentNode.insertBefore(b,anchor.nextSibling);
 }
 
 /* ============ START ============ */
@@ -6244,6 +6890,7 @@ async function initProject(){
       loadOverlays();
       histInit();
       offerPendingRestore(p);
+      leadRequestDoneInit(p,me);   // K4 (ekipa K2): „Oznacz projekt jako gotowy” dla projektu z prośby handlowca
       return;
     }
     document.getElementById('projName').textContent='⚠️ Nie znaleziono projektu #'+PROJECT_ID;
@@ -6257,7 +6904,7 @@ async function initProject(){
     try{
       const {d,missing}=await localResolvePlans(JSON.parse(raw));
       loadState(d);updateCounts();updateInfoCount();markStatus(true);histInit();
-      if(missing)uiAlert('Nie znaleziono '+missing+' plan(ów) w pamięci przeglądarki (wyczyszczone dane witryny?). Reszta projektu jest wczytana.');
+      if(missing)uiAlert('Nie znaleziono '+missing+' plan(ów) w pamięci przeglądarki (wyczyszczone dane witryny?). Reszta projektu jest wczytana.',{auto:true});
       return;
     }catch(e){}
   }
@@ -6265,7 +6912,23 @@ async function initProject(){
   refreshList(); refreshPoints(); refreshCable(); refreshZones(); renderPlans(); updateCounts(); updateInfoCount(); markStatus(true);
   histInit();
 }
-initProject();
+/* D4 (decyzja właściciela): designer jest narzędziem na komputer. Na wąskim ekranie (< 900 px — poniżej tego panel boczny
+   zasłania większość mapy) albo na urządzeniu wyłącznie dotykowym (pointer:coarse bez żadnego precyzyjnego wskaźnika) pokazujemy
+   RAZ NA SESJĘ komunikat; podgląd działa dalej, układu nie zmieniamy. Czeka, aż zniknie inne okno (np. „Niezapisane zmiany…”). */
+function pcNotice(){
+  let narrow=false;
+  try{ narrow=window.innerWidth<900||(matchMedia('(pointer:coarse)').matches&&!matchMedia('(any-pointer:fine)').matches); }catch(_){ narrow=window.innerWidth<900; }
+  if(!narrow)return;
+  try{ if(sessionStorage.getItem('mon_pc_notice'))return; }catch(_){}
+  let n=0;
+  const tryShow=()=>{
+    if(document.querySelector('.modal-overlay')&&n++<120){ setTimeout(tryShow,500); return; }
+    try{ sessionStorage.setItem('mon_pc_notice','1'); }catch(_){}
+    uiModal({title:'Designer działa na komputerze',message:'Designer działa na komputerze. Na telefonie możesz obejrzeć projekt, ale edycja może działać nieprawidłowo.',mode:'alert',okText:'Rozumiem',cancelValue:undefined});
+  };
+  tryShow();
+}
+initProject().catch(()=>{}).then(()=>{ try{ pcNotice(); }catch(_){} });
 
 /* ============ SZABLONY KAMER — biblioteka /api/camera-models ============ */
 /* Globalna (niezależna od projektu) lista standardowych modeli kamer.
@@ -6288,7 +6951,7 @@ initProject();
 
   async function apiList(){
     const r=await fetch('/api/camera-models',{cache:'no-store'});
-    if(!r.ok)throw new Error('http '+r.status);
+    if(!r.ok)throw Object.assign(new Error('http '+r.status),{status:r.status});
     return (await r.json()).data||[];
   }
   async function apiSave(body,id){
@@ -6407,7 +7070,11 @@ initProject();
     catch(e){
       templates=cacheGet();
       const s=el('tplStatus'); s.style.display='block';
-      s.textContent=templates.length?'⚠️ Offline — pokazuję kopię lokalną':'⚠️ Brak połączenia z biblioteką szablonów';
+      // K6 (bughunt 2026-11-K): 403 to brak uprawnienia do biblioteki, nie brak połączenia
+      const noPerm=e&&(e.status===403||e.status===401);
+      s.textContent=noPerm
+        ?(templates.length?'Biblioteka szablonów niedostępna dla Twojego konta — pokazuję kopię lokalną (poproś admina o dostęp do „Szablony”)':'Biblioteka szablonów niedostępna dla Twojego konta — poproś admina o dostęp do zakładki „Szablony”. Kamery dodasz i tak, z ręcznymi parametrami.')
+        :(templates.length?'⚠️ Offline — pokazuję kopię lokalną':'⚠️ Brak połączenia z biblioteką szablonów');
       s.classList.add('warn'); el('tplEmpty').style.display='none';
     }
     render();

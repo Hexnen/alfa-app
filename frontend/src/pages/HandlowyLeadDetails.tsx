@@ -352,11 +352,22 @@ export function HandlowyLeadDetails() {
   const activityCount =
     buckets.overdue.length + buckets.today.length + buckets.upcoming.length + buckets.done.length;
 
-  /** Telefon „do klienta”: decydent (gwiazdka) → pierwszy kontakt z numerem → prospekt. */
+  /**
+   * Telefon „do klienta”. K1 (bughunt 2026-11-K): najpierw osoba TEJ szansy (kontakt z `leadId`
+   * tej szansy — u stałego klienta każda budowa ma swoją), potem kontakt na obiekcie wskazany
+   * w szansie i telefon wpisany w szansie, dopiero potem kontakty klienta: decydent (gwiazdka) → pierwszy z numerem.
+   */
   const phone = useMemo(() => {
     if (!lead) return null;
     const withPhone = lead.contacts.filter((c) => c.phone);
-    return (withPhone.find((c) => c.isPrimary) ?? withPhone[0])?.phone ?? lead.prospectPhone ?? null;
+    const own = withPhone.filter((c) => c.leadId === lead.id);
+    const site = lead.siteContactId != null ? withPhone.find((c) => c.id === lead.siteContactId) : undefined;
+    return (
+      (own.find((c) => c.isPrimary) ?? own[0] ?? site)?.phone ??
+      lead.prospectPhone ??
+      (withPhone.find((c) => c.isPrimary) ?? withPhone[0])?.phone ??
+      null
+    );
   }, [lead]);
 
   if (loading && !lead) {
@@ -389,7 +400,9 @@ export function HandlowyLeadDetails() {
   const closed = isClosedStage(lead.stage);
   const hasOrder = lead.orderId != null;
   const openOffers = lead.offers.filter((o) => o.status === "draft" || o.status === "sent");
+  // K7: główny „Wygrana” bierze ofertę wysłaną, a gdy otwarta jest dokładnie jedna — tę jedną.
   const sentOffer = lead.offers.find((o) => o.status === "sent") ?? null;
+  const primaryWinOffer = sentOffer ?? (openOffers.length === 1 ? openOffers[0] : null);
   const draftOffer = lead.offers.find((o) => o.status === "draft") ?? null;
   /** Wygraną da się jeszcze zrobić: szansa otwarta albo wygrana bez zlecenia (dokończenie). */
   const canWin = editable && !hasOrder && lead.stage !== "przegrany";
@@ -409,7 +422,7 @@ export function HandlowyLeadDetails() {
     }
     if (!editable || lead.stage === "przegrany") return null;
     if (lead.stage === "negocjacje" || (lead.stage === "oferta" && sentOffer)) {
-      return { key: "win", label: lead.kind === "odnowienie" ? "Wygrana — zmień warunki" : "Wygrana — utwórz zlecenie", icon: Trophy, onClick: () => openWin(sentOffer?.id ?? null) };
+      return { key: "win", label: lead.kind === "odnowienie" ? "Wygrana — zmień warunki" : "Wygrana — utwórz zlecenie", icon: Trophy, onClick: () => openWin(primaryWinOffer?.id ?? null) };
     }
     if (lead.stage === "oferta" && draftOffer) {
       return { key: "draft", label: "Dokończ ofertę", icon: FileText, onClick: () => openOffer(draftOffer.id) };
@@ -466,7 +479,7 @@ export function HandlowyLeadDetails() {
     { key: "move", label: "Przenieś do…", icon: ArrowRightLeft, onClick: () => setMoveOpen(true) },
     ...(primary?.key !== "offer" ? [{ key: "offer", label: "Nowa oferta", icon: FilePlus2, onClick: newOffer, mobileOnly: true }] : []),
     ...(canWin && primary?.key !== "win" && primary?.key !== "resume"
-      ? [{ key: "win", label: lead.kind === "odnowienie" ? "Wygrana — zmień warunki" : "Wygrana — utwórz zlecenie", icon: Trophy, onClick: () => openWin(sentOffer?.id ?? null), mobileOnly: true }]
+      ? [{ key: "win", label: lead.kind === "odnowienie" ? "Wygrana — zmień warunki" : "Wygrana — utwórz zlecenie", icon: Trophy, onClick: () => openWin(primaryWinOffer?.id ?? null), mobileOnly: true }]
       : []),
     ...(!closed ? [{ key: "lost", label: "Przegrana…", icon: XCircle, onClick: () => setLostOpen(true), mobileOnly: true }] : []),
     { key: "edit", label: "Edytuj szansę", icon: Pencil, onClick: () => setEditOpen(true) },
@@ -496,7 +509,7 @@ export function HandlowyLeadDetails() {
               </Button>
             )}
             {canWin && primary?.key !== "win" && primary?.key !== "resume" && (
-              <Button size="sm" variant="outline" onClick={() => openWin(sentOffer?.id ?? null)} data-testid="lead-mark-won">
+              <Button size="sm" variant="outline" onClick={() => openWin(primaryWinOffer?.id ?? null)} data-testid="lead-mark-won">
                 <Trophy className="mr-1.5 h-4 w-4 text-emerald-600" />
                 Wygrana
               </Button>
@@ -654,7 +667,7 @@ export function HandlowyLeadDetails() {
         editable={editable}
         onSaved={() => void load()}
         onAdvance={(s) => void setStage(s)}
-        onWin={() => openWin(sentOffer?.id ?? null)}
+        onWin={() => openWin(primaryWinOffer?.id ?? null)}
         onOpenSheet={(target, items) => stageMove.openGate(lead, target, items)}
         onAction={(kind) => (kind === "createOffer" ? newOffer() : setEditOpen(true))}
       />
@@ -834,7 +847,7 @@ export function HandlowyLeadDetails() {
                       <OfferRow
                         key={o.id}
                         offer={o}
-                        canWin={canWin && (o.status === "draft" || o.status === "sent")}
+                        canWin={canWin && openOffers.length > 1 && (o.status === "draft" || o.status === "sent")} /* K7: przy jednej ofercie wystarcza główny „Wygrana” */
                         onOpen={() => openOffer(o.id)}
                         onWin={() => openWin(o.id)}
                       />

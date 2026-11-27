@@ -13,7 +13,7 @@ import {
 } from "../db/schema.js";
 import { nextActivityByLead, rottingOf } from "../lib/sales-leads.js";
 import { leadVisibleSql, salesScope, type SalesScope } from "../lib/sales-scope.js";
-import { EMPTY_CHANGES_JSON, moneyOrZero, wonMonthlyGain } from "../lib/abonament-split.js";
+import { moneyOrZero, WON_ORDER_CHANGES_SQL, WON_ORDER_MONTHLY_SQL, wonLeadMonthly } from "../lib/abonament-split.js";
 import { getUser } from "../middleware/auth.js";
 import {
   ENDING_SOON_DEFAULT_DAYS,
@@ -1579,7 +1579,9 @@ app.get("/lejek", (c) => {
         // `won_changes`; rozbudowa/dosprzedaż: `orders.service_changes` zlecenia „zmiana”).
         kind: schema.leads.kind,
         wonChanges: schema.leads.wonChanges,
-        orderChanges: sql<string | null>`(select coalesce(o.service_changes, ${EMPTY_CHANGES_JSON}) from orders o where o.id = leads.order_id and o.kind = 'zmiana')`,
+        orderChanges: sql<string | null>`${WON_ORDER_CHANGES_SQL}`,
+        // T1-Ś3: abonament zlecenia (nowy obiekt po edycji zlecenia) — jak pulpit/kanban.
+        orderMonthly: sql<number | null>`${WON_ORDER_MONTHLY_SQL}`,
         createdAt: schema.leads.createdAt,
         wonAt: schema.leads.wonAt,
         lostReason: schema.leads.lostReason,
@@ -1594,11 +1596,12 @@ app.get("/lejek", (c) => {
         )
       )
       .all()
-      .map(({ estimatedMonthly, kind, wonChanges, orderChanges, ...rest }) => ({
+      .map(({ estimatedMonthly, kind, wonChanges, orderChanges, orderMonthly, ...rest }) => ({
         ...rest,
+        // T1-Ś3: wygrana — jedna funkcja z pulpitem/kanbanem (`wonLeadMonthly`); otwarte etapy — szacunek szansy.
         monthly:
-          rest.stage === "wygrany" && kind !== "nowy_obiekt"
-            ? wonMonthlyGain(wonChanges ?? orderChanges) ?? estimatedMonthly
+          rest.stage === "wygrany"
+            ? wonLeadMonthly({ kind, wonChanges, orderChanges, orderMonthly, estimatedMonthly })
             : estimatedMonthly,
       }));
 

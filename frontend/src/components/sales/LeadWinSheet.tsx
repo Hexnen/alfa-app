@@ -61,8 +61,10 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Section } from "@/components/ui/section";
+import { WarningsList } from "@/components/ui/warnings-list";
 import { usePerms } from "@/auth/permissions";
 import {
+  apiErrorBody,
   apiErrorCode,
   apiErrorMissing,
   apiErrorMissingItems,
@@ -76,6 +78,7 @@ import {
   type LeadWinResult,
   type LeadWinValues,
   type WinSource,
+  warningsOf,
 } from "@/lib/api";
 import { INVOICE_ISSUERS, OBJECT_KINDS } from "@/lib/orderIntakeSteps";
 import { OFFER_STATUS_META } from "@/components/offers/offersShared";
@@ -84,6 +87,7 @@ import { cn, formatCurrency, formatDate } from "@/lib/utils";
 import { SERVICE_BY_KEY, serviceLabel } from "@/lib/serviceRegistry";
 import { WIN_KEY_FROM_READINESS, endDateAfterChange, monthlyTotalOf, targetFromWinValues } from "@/lib/leadReadiness";
 import { ServiceChangesTable } from "./ServiceChangesTable";
+import { isDirectInput, resolveMapsLink, reverseGeocode } from "@/lib/maps-url";
 import { useBackToClose, useUnloadGuard } from "@/lib/useSheetGuards";
 import { firstOfNextMonth } from "@/lib/leadReadiness";
 
@@ -165,6 +169,15 @@ const SOURCE_LABEL: Record<WinSource, string> = {
 const isEmpty = (v: unknown): boolean =>
   v == null || (typeof v === "string" && v.trim() === "") || (Array.isArray(v) && v.length === 0);
 
+/**
+ * S2-2 (test S2) — lustro `addressOk` z `winGate`: po usunięciu białych i niewidocznych znaków zostaje co najmniej jedna
+ * litera lub cyfra („12”, „7e”, „5/7”, „Łódź” — tak; „.”, „—”, sam ZWSP — nie).
+ */
+const addressOk = (v: unknown): boolean => typeof v === "string" && /[\p{L}\p{N}]/u.test(v);
+const ADDRESS_MSG = "Wpisz adres obiektu — ulica i numer albo miejscowość";
+/** Próg kwoty abonamentu (S-3): poniżej 1 grosza = brak kwoty. */
+const amountOk = (v: unknown): boolean => Number(v) >= 0.01;
+
 const numOrNull = (v: string): number | null => {
   const n = parseFloat(v.replace(",", "."));
   return Number.isFinite(n) ? n : null;
@@ -192,6 +205,7 @@ function WinField({
   miss,
   source,
   req,
+  error,
 }: {
   k: Key;
   label?: string;
@@ -200,6 +214,8 @@ function WinField({
   miss: boolean;
   source?: WinSource;
   req: boolean;
+  /** S2-2: co dokładnie jest nie tak z polem (tekst pod polem, czerwony). */
+  error?: string;
 }) {
   return (
     <div className="min-w-0 space-y-1" data-missing={miss ? "1" : undefined} data-testid={`win-field-${k}`}>
@@ -210,6 +226,11 @@ function WinField({
         {miss && <span className="font-normal">· uzupełnij</span>}
       </Label>
       {children}
+      {miss && error && (
+        <p className="text-[11px] font-medium text-destructive" role="alert" data-testid={`win-error-${k}`}>
+          {error}
+        </p>
+      )}
       {hint && <p className="text-[11px] text-muted-foreground">{hint}</p>}
     </div>
   );
@@ -243,6 +264,8 @@ export function LeadWinSheet({
   const [error, setError] = useState<string | null>(null);
   /** Braki zgłoszone przez backend (400 z `missing`) — doklejane do liczonych lokalnie. */
   const [serverMissing, setServerMissing] = useState<Key[]>([]);
+  /** S2-2: etykiety braków z ostatniej odmowy (`missingItems`) — tekst błędu pod polem. */
+  const [serverLabels, setServerLabels] = useState<Record<string, string>>({});
   /** H6: braki z prefillu (bramka wygranej liczona przez serwer przed pierwszą próbą). */
   const [prefillMissing, setPrefillMissing] = useState<string[]>([]);
   const [attempted, setAttempted] = useState(false);
@@ -267,6 +290,13 @@ export function LeadWinSheet({
   /** 400 `RENEWAL_NO_EXPANSION` — proponujemy zmianę rodzaju na „Rozbudowa” jednym kliknięciem. */
   const [kindFix, setKindFix] = useState(false);
   const [kindFixBusy, setKindFixBusy] = useState(false);
+  /** T2-7: jawne „bez abonamentu” — sama sprzedaż przy usługach abonamentowych (backend: `noSubscription`). */
+  const [noSubscription, setNoSubscription] = useState(false);
+  /** L4 (T1-Ś2): odnowienie z datą zmiany w przyszłości — 409 `APPLY_BEFORE_EFFECTIVE` wymaga jawnego „Zapisz teraz”. */
+  const [early, setEarly] = useState<{ message: string; labels: string[]; effectiveDate: string | null } | null>(null);
+  const confirmEarlyRef = useRef(false);
+  /** T2-4: podpowiedź adresu spod pinezki (ten sam geokoder co formularz obiektu i karta szansy). */
+  const [addrHint, setAddrHint] = useState<{ url: string; street: string; city: string } | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const touchedRef = useRef(touched);
   touchedRef.current = touched;
@@ -369,6 +399,8 @@ export function LeadWinSheet({
     setValues((v) => (v ? { ...v, [key]: value } : v));
     setTouched((t) => (t.has(key) ? t : new Set(t).add(key)));
     setServerMissing((m) => m.filter((x) => x !== key));
+    // S2-1/S2-7: wpisana kwota ≥ 0,01 zł odznacza „bez abonamentu” — koniec sprzeczności „bez abonamentu + 500”.
+    if (key === "monthlyAmount" && amountOk(value)) setNoSubscription(false);
   };
 
   const pickOffer = (id: number | null) => {
@@ -443,14 +475,36 @@ export function LeadWinSheet({
     );
   }, [isRenewal, prefill, canEditChanges, changesAfter, readOnlyAfter]);
 
+  /**
+   * T2-7 + S2-1 (test S2): bramka abonamentu backendu MOŻE zażądać kwoty — nowy obiekt, tryb zlecenia, usługa abonamentowa
+   * w szansie albo w arkuszu (`prefill.subscriptionGate`; starszy backend: wymaganie z prefillu albo usługi arkusza).
+   * Wtedy „bez abonamentu” jest widoczne ZAWSZE — także gdy prefill przyniósł kwotę, którą handlowiec wyczyści albo
+   * zamieni na 0 / 0,004 (wcześniej checkbox zależał tylko od kwoty w chwili otwarcia arkusza, a backend odmawiał
+   * z komunikatem „zaznacz „bez abonamentu””, którego nie było gdzie zaznaczyć).
+   */
+  const subGate =
+    !!prefill &&
+    !!values &&
+    prefill.mode !== "renewal" &&
+    !objectExisting &&
+    !changesViaTable &&
+    !termsLocked &&
+    (!!prefill.subscriptionGate ||
+      !!prefill.required?.includes("monthlyAmount") ||
+      values.objectServices.some((x) => SERVICE_BY_KEY[x.service as keyof typeof SERVICE_BY_KEY]?.subscription));
+  /** Kwota abonamentu w arkuszu poniżej 1 grosza (pusta, 0, 0,004) przy bramce — trzeba wybrać: kwota albo „bez abonamentu”. */
+  const subAmountLow = subGate && !amountOk(values?.monthlyAmount);
+  const subRequired = subAmountLow && !noSubscription;
   /** Wymagane: lista z backendu + przy „bez oferty” abonament (kwota musi skądś przyjść). */
   const required = useMemo(() => {
     const r = new Set<Key>(prefill?.required ?? []);
     // Przy istniejącym obiekcie kwota docelowa jest w tabelce (linie ZDW/OFI/GI).
     if (noOffer && !changesViaTable && !termsLocked) r.add("monthlyAmount");
+    if (subRequired) r.add("monthlyAmount");
+    if (subGate && noSubscription) r.delete("monthlyAmount");
     if (!hasCameras) r.delete("cameraCount");
     return r;
-  }, [prefill, noOffer, hasCameras, changesViaTable, termsLocked]);
+  }, [prefill, noOffer, hasCameras, changesViaTable, termsLocked, subGate, subRequired, noSubscription]);
 
   const missing = useMemo(() => {
     // R9 (ADV3-8): arkusz zablokowany do zapisu (odnowienie z konta handlowca) to podgląd — bez czerwonych braków.
@@ -459,7 +513,13 @@ export function LeadWinSheet({
     for (const k of required) if (isEmpty(values[k])) m.add(k);
     for (const raw of serverMissing) {
       // Backend podaje klucze pól arkusza albo klucze braków bramki (ReadinessItem).
-      const keys = (raw in values ? [raw] : WIN_KEY_FROM_READINESS[raw] ?? []) as Key[];
+      // S2-2: pole wskazane WPROST przez odmowę jest brakiem, dopóki się go nie poprawi (`set` zdejmuje je z listy) —
+      // także niepuste i dotknięte (np. adres „.”, zły e-mail do faktur). Wcześniej takie pole nie robiło się czerwone.
+      if (raw in values) {
+        m.add(raw as Key);
+        continue;
+      }
+      const keys = (WIN_KEY_FROM_READINESS[raw] ?? []) as Key[];
       for (const k of keys) if (isEmpty(values[k]) || !touched.has(k)) m.add(k);
     }
     // H6: przed pierwszą próbą — brak, dopóki puste; typ instalacji serwer przyjmuje
@@ -470,8 +530,48 @@ export function LeadWinSheet({
         if (isEmpty(values[k]) || (k === "objectInstallationType" && !touched.has(k))) m.add(k);
       }
     }
+    // S2-2: adres nowego obiektu bez litery/cyfry („.”, „—”) — ta sama reguła co backend, widoczna przed zapisem.
+    if (required.has("objectAddress") && !addressOk(values.objectAddress)) m.add("objectAddress");
+    if (subGate) {
+      if (noSubscription) m.delete("monthlyAmount");
+      else if (!amountOk(values.monthlyAmount)) m.add("monthlyAmount");   // S-3: < 1 gr = brak kwoty
+    }
     return m;
-  }, [values, required, serverMissing, prefillMissing, touched, writeBlockMessage]);
+  }, [values, required, serverMissing, prefillMissing, touched, writeBlockMessage, subGate, noSubscription]);
+
+  /** S2-2: tekst błędu pod polem — co konkretnie poprawić (wspólny mechanizm dla braków WIN_MISSING). */
+  const errorFor = (k: Key): string | undefined => {
+    if (!values || !missing.has(k)) return undefined;
+    const v = values[k];
+    if (k === "objectAddress") return ADDRESS_MSG;
+    if (k === "monthlyAmount" && subGate) {
+      return "Wpisz kwotę abonamentu (co najmniej 0,01 zł) albo zaznacz „Bez abonamentu” poniżej.";
+    }
+    const label = serverLabels[k];
+    if (!label) return undefined;
+    if (/^(wpisz|uzupełnij|podaj|wybierz|popraw)/i.test(label)) return label;
+    return isEmpty(v) ? `Uzupełnij: ${label}` : `Popraw: ${label}`;
+  };
+
+  // T2-4: nowy obiekt z samą pinezką — adres jest wymagany; podpowiadamy go spod pinezki (cicho, gdy usługa zawiedzie).
+  const pinUrl = !objectExisting && values && isEmpty(values.objectAddress) ? String(values.objectLocationUrl ?? "").trim() : "";
+  useEffect(() => {
+    if (!pinUrl || !isDirectInput(pinUrl)) return;
+    let alive = true;
+    const t = window.setTimeout(async () => {
+      try {
+        const hit = await resolveMapsLink(pinUrl);
+        const g = await reverseGeocode(hit.lat, hit.lng);
+        if (alive && g && (g.street || g.city)) setAddrHint({ url: pinUrl, street: g.street || g.display, city: g.city });
+      } catch {
+        /* podpowiedź to wygoda — adres i tak można wpisać ręcznie */
+      }
+    }, 300);
+    return () => {
+      alive = false;
+      window.clearTimeout(t);
+    };
+  }, [pinUrl]);
 
   const isMissing = (k: Key) => missing.has(k);
   const src = (k: Key): WinSource | undefined => (touched.has(k) ? undefined : prefill?.sources[k]);
@@ -509,7 +609,15 @@ export function LeadWinSheet({
         cameraCount: s.service === "kamery" && touched.has("cameraCount") ? values.cameraCount : s.cameraCount,
       }));
     }
-    const body: LeadWinInput = noOffer ? { ...patch, noOffer: true } : { ...patch, offerId: offerId as number };
+    const body: LeadWinInput & { noSubscription?: boolean } = noOffer ? { ...patch, noOffer: true } : { ...patch, offerId: offerId as number };
+    if (subGate && noSubscription && !amountOk(values.monthlyAmount)) {
+      body.noSubscription = true;   // T2-7
+      body.monthlyAmount = null;    // S2-1: „bez abonamentu” = bez kwoty (kwota < 1 gr nigdy nie idzie jako abonament)
+    }
+    const confirmEarly = confirmEarlyRef.current;
+    confirmEarlyRef.current = false;
+    if (confirmEarly) (body as Record<string, unknown>).confirmEarly = true;   // L4: ten sam body + potwierdzenie
+    setEarly(null);
     // [zm. R3] Bez prawa poprawiania tabelki `changes` nie idzie — stan docelowy wynika z pól arkusza.
     if (canEditChanges && changesAfter && changesTouched.size > 0) {
       const ch: Partial<ServiceState> = {};
@@ -524,11 +632,12 @@ export function LeadWinSheet({
       onWon(res.data);
     } catch (e) {
       const miss = apiErrorMissing(e) as Key[];
+      const items = apiErrorMissingItems(e);
       if (miss.length) {
         setServerMissing(miss);
+        setServerLabels(Object.fromEntries(items.map((i) => [i.key, i.label])));
         setTimeout(focusFirstMissing, 0);
       }
-      const items = apiErrorMissingItems(e);
       if (items.length && values) {
         setExternalItems(items.filter((i) => !(i.key in values) && !WIN_KEY_FROM_READINESS[i.key]));
       }
@@ -562,6 +671,17 @@ export function LeadWinSheet({
         setError(
           `${e instanceof Error ? e.message : "Warunki inne niż w ofercie zatwierdza biuro."}. Pola wróciły do wartości z oferty — inne warunki: popraw ofertę albo poproś biuro.`
         );
+        return;
+      }
+      if (code === "APPLY_BEFORE_EFFECTIVE") {
+        const eb = apiErrorBody(e) ?? {};
+        const ch = (eb.changes ?? null) as { labels?: unknown } | null;
+        setEarly({
+          message: e instanceof Error ? e.message : "Nowe warunki obowiązują od daty w przyszłości — zapis dziś wymaga potwierdzenia.",
+          labels: Array.isArray(ch?.labels) ? (ch!.labels as unknown[]).map(String) : [],
+          effectiveDate: typeof eb.effectiveDate === "string" ? eb.effectiveDate : null,
+        });
+        setError(null);
         return;
       }
       if (code === "NO_CHANGES") {
@@ -654,7 +774,7 @@ export function LeadWinSheet({
   // Klocki pól
   // --------------------------------------------------------------------------
   /** Props pola wspólne dla `WinField` — liczone tutaj, komponent stoi poza renderem (bez remountu inputów). */
-  const fp = (k: Key) => ({ k, miss: isMissing(k), source: src(k), req: required.has(k) || isMissing(k) });
+  const fp = (k: Key) => ({ k, miss: isMissing(k), source: src(k), req: required.has(k) || isMissing(k), error: errorFor(k) });
 
   const text = (
     k: Key,
@@ -675,12 +795,17 @@ export function LeadWinSheet({
     </WinField>
   );
 
-  const num = (k: Key, opts: { decimal?: boolean; suffix?: string; label?: string; hint?: ReactNode } = {}) => (
+  const num = (
+    k: Key,
+    opts: { decimal?: boolean; suffix?: string; label?: string; hint?: ReactNode; disabled?: boolean; placeholder?: string } = {}
+  ) => (
     <WinField {...fp(k)} label={opts.label} hint={opts.hint}>
       <Input
         id={`win-${k}`}
         inputMode={opts.decimal ? "decimal" : "numeric"}
-        className={cn(FIELD_H, "tabular-nums", isMissing(k) && "border-destructive ring-1 ring-destructive/40")}
+        disabled={opts.disabled}
+        placeholder={opts.placeholder}
+        className={cn(FIELD_H, "tabular-nums", isMissing(k) && "border-destructive ring-1 ring-destructive/40", opts.disabled && "bg-muted/50")}
         value={values && values[k] != null ? String(values[k]) : ""}
         onChange={(e) => set(k, numOrNull(e.target.value) as never)}
       />
@@ -853,6 +978,13 @@ export function LeadWinSheet({
               .filter(Boolean)
               .join(" · ")}
           </p>
+          {/* S-1 (Ekipa S): ostrzeżenia z zakładania zlecenia — np. GI obok innych usług bez kwoty „w tym GI”. */}
+          <WarningsList
+            warnings={warningsOf(result)}
+            title="Sprawdź:"
+            className="w-full max-w-md text-left"
+            testId="win-done-warnings"
+          />
         </div>
       );
     }
@@ -1053,8 +1185,41 @@ export function LeadWinSheet({
             keyValue(
               "monthlyAmount",
               values.monthlyAmount != null ? `${formatCurrency(values.monthlyAmount)}/mies.` : "—",
-              num("monthlyAmount", { decimal: true, label: withChanges ? "Abonament po zmianie — łącznie (zł/mies.)" : undefined })
+              num("monthlyAmount", {
+                decimal: true,
+                label: withChanges ? "Abonament po zmianie — łącznie (zł/mies.)" : undefined,
+                disabled: subGate && noSubscription,
+                placeholder: subGate && noSubscription ? "bez abonamentu" : undefined,
+              })
             )}
+          {/* S2-1: „bez abonamentu” zawsze przy bramce abonamentu (nowy obiekt + usługa abonamentowa), nie tylko z prefillu. */}
+          {subGate && (
+            <div className="space-y-1 sm:col-span-2" data-testid="win-subscription-choice">
+              {subRequired && (
+                <p className="text-[11px] text-muted-foreground" data-testid="win-subscription-required">
+                  Usługi są abonamentowe, a{" "}
+                  {selectedOffer && !touched.has("monthlyAmount") ? "wybrana oferta nie ma pozycji miesięcznych" : "kwota abonamentu jest pusta albo poniżej 1 grosza"} —
+                  wpisz abonament albo zaznacz, że to sama sprzedaż. Zlecenie nie powstanie po cichu bez abonamentu.
+                </p>
+              )}
+              <label className="flex min-h-11 cursor-pointer items-center gap-2 text-sm sm:min-h-0">
+                <input
+                  type="checkbox"
+                  className="h-4 w-4"
+                  data-testid="win-no-subscription"
+                  checked={noSubscription}
+                  onChange={(e) => {
+                    const on = e.target.checked;
+                    setNoSubscription(on);
+                    // Zaznaczenie czyści kwotę (i blokuje pole) — „bez abonamentu + 500” nie da się już wysłać z arkusza.
+                    if (on && values.monthlyAmount != null) set("monthlyAmount", null);
+                    if (on) setEditing((s) => (s.has("monthlyAmount") ? s : new Set(s).add("monthlyAmount")));
+                  }}
+                />
+                Bez abonamentu — sama sprzedaż / montaż
+              </label>
+            </div>
+          )}
           {hasCameras &&
             !changesViaTable &&
             keyValue(
@@ -1230,7 +1395,26 @@ export function LeadWinSheet({
                   ))}
                 </select>
               </WinField>
-              {text("objectAddress", { readOnly: objectExisting, autoComplete: "street-address" })}
+              {text("objectAddress", {
+                readOnly: objectExisting,
+                autoComplete: "street-address",
+                hint:
+                  !objectExisting && addrHint && pinUrl === addrHint.url ? (
+                    <span data-testid="win-address-hint">
+                      Spod pinezki: {[addrHint.street, addrHint.city].filter(Boolean).join(", ")}{" "}
+                      <button
+                        type="button"
+                        className="font-medium text-primary underline-offset-2 hover:underline"
+                        onClick={() => {
+                          set("objectAddress", addrHint.street);
+                          if (addrHint.city && isEmpty(values.objectCity)) set("objectCity", addrHint.city);
+                        }}
+                      >
+                        Wpisz
+                      </button>
+                    </span>
+                  ) : undefined,
+              })}
               {text("objectCity", { readOnly: objectExisting })}
               {text("objectLocationUrl", { readOnly: objectExisting, inputMode: "url" })}
               <WinField {...fp("installationStartDate")}>
@@ -1376,6 +1560,37 @@ export function LeadWinSheet({
         {body}
 
         <div className="border-t bg-background px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-6">
+          {early && !result && (
+            <div className="mb-2 space-y-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200" role="alertdialog" aria-label="Zapisać odnowienie przed datą zmiany?" data-testid="win-renewal-early">
+              <p className="font-medium">
+                Zapisać odnowienie przed datą zmiany{early.effectiveDate ? ` (${formatDate(early.effectiveDate)})` : ""}?
+              </p>
+              <p className="text-xs">{early.message}</p>
+              {early.labels.length > 0 && (
+                <ul className="list-disc pl-5 text-xs">
+                  {early.labels.map((l, i) => (
+                    <li key={i}>{l}</li>
+                  ))}
+                </ul>
+              )}
+              <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
+                <Button variant="outline" className="h-11 sm:h-9" onClick={() => setEarly(null)} disabled={busy}>
+                  Anuluj
+                </Button>
+                <Button
+                  className="h-11 sm:h-9"
+                  disabled={busy}
+                  data-testid="win-renewal-early-confirm"
+                  onClick={() => {
+                    confirmEarlyRef.current = true;
+                    void submit();
+                  }}
+                >
+                  Zapisz teraz
+                </Button>
+              </div>
+            </div>
+          )}
           {error && (
             <p className="mb-2 flex items-start gap-1.5 text-sm text-destructive" role="alert" data-testid="win-error">
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />

@@ -36,6 +36,7 @@ import {
   requestJsons,
   liveLead,
   reconcileLeadProjectRequests,
+  isoStamp,
 } from "../lib/lead-projects.js";
 import { publishCalendarChange } from "../lib/calendar-live.js";
 import { projectContent, projectContentKey, sanitizeProjectState, sanitizeProjectStateJson, TEXT_LIMITS } from "../lib/monitoring-state.js";
@@ -212,7 +213,8 @@ function withCounts(p: MonitoringProject, object: ProjectObject | null = null) {
     /* pusty/uszkodzony stan — zostają zera */
   }
   const { data: _data, offer: _offer, ...rest } = p;
-  return { ...rest, object, cameras, points, zones, cables, pinAddress };
+  // K11 (bughunt 2026-11-K): znaczniki w jednym formacie (ISO) — także dla wierszy sprzed poprawki
+  return { ...rest, createdAt: isoStamp(rest.createdAt), updatedAt: isoStamp(rest.updatedAt), object, cameras, points, zones, cables, pinAddress };
 }
 
 /**
@@ -378,7 +380,8 @@ function reconcileRequests(c: Context, leadIds?: number[]): void {
               FROM lead_project_requests r
               JOIN leads l ON l.id = r.lead_id AND l.deleted_at IS NULL
               LEFT JOIN calendar_events e ON e.id = r.event_id
-             WHERE (r.status = 'pending' AND (e.id IS NULL OR e.status = 'cancelled'))
+             WHERE (r.status = 'pending' AND (e.id IS NULL OR e.status = 'cancelled' OR e.deleted_at IS NOT NULL
+                    OR (e.status = 'done' AND r.project_id IS NOT NULL)))
                 OR (r.status = 'done' AND e.id IS NOT NULL AND e.status NOT IN ('done', 'cancelled'))`
       )
       .map((r) => r.leadId);
@@ -445,7 +448,7 @@ app.get("/lead-requests/:rid{[0-9]+}", async (c) => {
 
 /**
  * Technik zakłada projekt dla szansy z prośby (bez `projectId`) albo podpina istniejący
- * projekt (bez szansy albo już tej szansy). Prośba → `done`. Bez prośby technik NIE
+ * projekt (bez szansy albo już tej szansy). Prośba zostaje `pending` do POST …/done (K4). Bez prośby technik NIE
  * podepnie projektu pod szansę — inaczej dowolny projekt trafiałby do cudzego lejka.
  */
 app.post("/lead-requests/:rid{[0-9]+}/project", async (c) => {
@@ -462,11 +465,29 @@ app.post("/lead-requests/:rid{[0-9]+}/project", async (c) => {
       attachId = body.projectId;
     }
     const name = typeof body.name === "string" ? body.name : null;
+    /*
+     * K4 (bughunt 2026-11-K, ekipa K2): założenie / podpięcie projektu NIE zamyka prośby ani zadania. Projekt
+     * zostaje podpięty, prośba zostaje `pending` („w przygotowaniu” u handlowca), a zadanie technika otwarte,
+     * dopóki technik nie oznaczy projektu jako gotowego (POST …/done) albo nie zamknie zadania w kalendarzu.
+     * Wcześniej samo założenie PUSTEGO projektu oznaczało prośbę jako gotową, zamykało zadanie i handlowiec
+     * widział „Technik przygotował projekt … 0 kamer”. Dawna flaga `keepOpen` jest IGNOROWANA (zachowanie
+     * „zostaw otwartą” jest teraz jedynym) — stare karty, które ją wysyłają, działają bez zmian.
+     */
     const result = db.transaction((tx) => {
       // Ponowny odczyt w transakcji — równoległe „Załóż projekt” nie zrobią dwóch zmian statusu po cichu.
       const r = tx.select().from(schema.leadProjectRequests).where(eq(schema.leadProjectRequests.id, r0.id)).get();
       if (!r) throw new ApiError(404, "Prośba nie istnieje");
-      if (r.status === "cancelled") throw new GateError(409, "Prośba została wycofana przez handlowca", { code: "REQUEST_CANCELLED" });
+      // L5 (bughunt 2026-11-L): prośbę zamyka nie tylko handlowiec — także usunięcie/anulowanie zadania
+      // (wtedy `done_by` jest puste) i wygrana/przegrana/kosz szansy. Komunikat mówi, co się stało.
+      if (r.status === "cancelled") {
+        throw new GateError(
+          409,
+          r.doneBy == null
+            ? "Prośba o projekt jest zamknięta, bo jej zadanie anulowano albo usunięto z kalendarza technicznego — przywróć zadanie albo poproś handlowca o nową prośbę"
+            : "Prośba o projekt jest zamknięta (wycofana przez handlowca albo szansa została zamknięta) — kolejny projekt handlowiec zamawia nową prośbą",
+          { code: "REQUEST_CANCELLED" }
+        );
+      }
       // W3-1 (R4): prośba zrealizowana nie przyjmuje kolejnych projektów — inaczej jedna stara
       // prośba na stałe otwierała podpinanie dowolnych projektów pod szansę. Wyjątek: ponowne
       // podpięcie TEGO SAMEGO projektu (podwójny klik) — idempotentnie, bez zmian.
@@ -474,6 +495,14 @@ app.post("/lead-requests/:rid{[0-9]+}/project", async (c) => {
         if (attachId != null && attachId === r.projectId) return { projectId: attachId, changed: false };
         throw new GateError(409, "Prośba jest już zrealizowana — kolejny projekt handlowiec zamawia nową prośbą", {
           code: "REQUEST_DONE",
+        });
+      }
+      // K4: prośba w toku z już podpiętym projektem — ponowne „Załóż” / podpięcie tego samego = ten sam projekt
+      // (podwójny klik, druga karta); inny projekt → 409 (jeden projekt na prośbę, jak przy `done`).
+      if (r.projectId != null) {
+        if (attachId == null || attachId === r.projectId) return { projectId: r.projectId, changed: false };
+        throw new GateError(409, "Do tej prośby jest już podpięty projekt — otwórz go i oznacz jako gotowy", {
+          code: "REQUEST_HAS_PROJECT",
         });
       }
       const lead = liveLead(tx, r.leadId);
@@ -519,11 +548,9 @@ app.post("/lead-requests/:rid{[0-9]+}/project", async (c) => {
       } else {
         projectId = createProjectForLead(tx, lead, user, { name }).id;
       }
-      tx.update(schema.leadProjectRequests)
-        .set({ status: "done", projectId, doneBy: user.id, doneAt: new Date().toISOString() })
-        .where(eq(schema.leadProjectRequests.id, r.id))
-        .run();
-      // J11 (a): zrealizowana prośba od razu zamyka zadanie „przygotowanie” w kalendarzu technicznym.
+      tx.update(schema.leadProjectRequests).set({ projectId }).where(eq(schema.leadProjectRequests.id, r.id)).run();
+      // Zadanie zamknięte w kalendarzu jeszcze przed podpięciem projektu = technik już skończył — uzgodnienie
+      // (J11/K4) przeniesie wtedy prośbę w `done`; przy otwartym zadaniu nic nie zmienia.
       const { doneEventIds } = reconcileLeadProjectRequests(tx, lead.id, user);
       return { projectId, changed: true, doneEventIds };
     });
@@ -535,6 +562,69 @@ app.post("/lead-requests/:rid{[0-9]+}/project", async (c) => {
       { success: true, data: { project: projectSummaryById(db, result.projectId), request: requestJsons(db, [r])[0] } },
       result.changed ? 201 : 200
     );
+  } catch (error) {
+    return fail(c, error);
+  }
+});
+
+/** K4: projekt ma jakąkolwiek treść (kamery, punkty, obszary, kable) — inaczej „Gotowe” pyta o potwierdzenie. */
+function projectHasContent(raw: string | null | undefined): boolean {
+  try {
+    const d = JSON.parse(raw ?? "") as Record<string, unknown> | null;
+    if (!d || typeof d !== "object") return false;
+    return ["cameras", "points", "zones", "cables"].some((k) => Array.isArray(d[k]) && (d[k] as unknown[]).length > 0);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * K4 (bughunt 2026-11-K): technik oznacza projekt prośby jako gotowy → prośba `done`, zadanie w kalendarzu
+ * technicznym zamknięte (to samo uzgodnienie co przy J11). Pusty projekt (bez kamer i elementów) → 409
+ * `PROJECT_EMPTY`, chyba że `force: true` (świadome przekazanie pustego). Prośba bez projektu → 409
+ * `REQUEST_NO_PROJECT`. Prośba już zrobiona → 200 bez zmian (podwójny klik).
+ */
+app.post("/lead-requests/:rid{[0-9]+}/done", async (c) => {
+  try {
+    requireTechnical(c, "edit");
+    const user = getUser(c);
+    const r0 = requestRow(c);
+    const body = await jsonBody(c).catch(() => ({}) as Record<string, unknown>);
+    const force = body.force === true;
+    const result = db.transaction((tx) => {
+      const r = tx.select().from(schema.leadProjectRequests).where(eq(schema.leadProjectRequests.id, r0.id)).get();
+      if (!r) throw new ApiError(404, "Prośba nie istnieje");
+      if (r.status === "done") return { changed: false as const };
+      if (r.status === "cancelled") {
+        throw new GateError(409, "Prośba o projekt jest już zamknięta — nie można jej oznaczyć jako gotowej", { code: "REQUEST_CANCELLED" });
+      }
+      liveLead(tx, r.leadId); // szansa w koszu = 404
+      if (r.projectId == null) {
+        throw new GateError(409, "Najpierw załóż albo podepnij projekt — dopiero wtedy można go oznaczyć jako gotowy", {
+          code: "REQUEST_NO_PROJECT",
+        });
+      }
+      const p = tx.select({ data: schema.monitoringProjects.data }).from(schema.monitoringProjects).where(eq(schema.monitoringProjects.id, r.projectId)).get();
+      if (!force && !projectHasContent(p?.data)) {
+        throw new GateError(409, "Projekt jest pusty (bez kamer i elementów) — dorysuj go albo potwierdź przekazanie pustego", {
+          code: "PROJECT_EMPTY",
+        });
+      }
+      tx.update(schema.leadProjectRequests)
+        .set({ status: "done", doneBy: user.id, doneAt: new Date().toISOString() })
+        .where(eq(schema.leadProjectRequests.id, r.id))
+        .run();
+      const { doneEventIds } = reconcileLeadProjectRequests(tx, r.leadId, user);
+      return { changed: true as const, doneEventIds };
+    });
+    if (result.changed && result.doneEventIds.length) {
+      publishCalendarChange({ department: "technical", kind: "updated", eventIds: result.doneEventIds, actorUserId: user.id });
+    }
+    const r = db.select().from(schema.leadProjectRequests).where(eq(schema.leadProjectRequests.id, r0.id)).get()!;
+    return c.json({
+      success: true,
+      data: { project: r.projectId != null ? projectSummaryById(db, r.projectId) : null, request: requestJsons(db, [r])[0] },
+    });
   } catch (error) {
     return fail(c, error);
   }
@@ -557,6 +647,7 @@ app.post("/", async (c) => {
       return c.json({ success: false, error: objectId.error }, 400);
     }
     // `leadId` z ciała jest IGNOROWANY — szansę podpinają trasy prośby / karty szansy.
+    const nowIso = new Date().toISOString();
     const [project] = await db
       .insert(schema.monitoringProjects)
       .values({
@@ -565,6 +656,9 @@ app.post("/", async (c) => {
         notes: typeof body.notes === "string" ? body.notes : "",
         objectId: objectId.value ?? null,
         createdBy: user.id,
+        // K11: ISO od założenia (domyślne `datetime('now')` dawało inny format niż każdy zapis)
+        createdAt: nowIso,
+        updatedAt: nowIso,
       })
       .returning();
     return c.json({ success: true, data: withCounts(project, await loadObject(project.objectId)) }, 201);
@@ -592,10 +686,54 @@ app.get("/:id{[0-9]+}", async (c) => {
     if (!row) {
       return c.json({ success: false, error: "Projekt nie istnieje" }, 404);
     }
+    const ver = stateVersion(row.project.data);
+    versionCache.set(id, { updatedAt: row.project.updatedAt, dataVersion: ver });
     return c.json({
       success: true,
-      data: { ...row.project, object: joinedObject(row.object), dataVersion: stateVersion(row.project.data) },
+      data: {
+        ...row.project,
+        createdAt: isoStamp(row.project.createdAt),
+        updatedAt: isoStamp(row.project.updatedAt),
+        object: joinedObject(row.object),
+        dataVersion: ver,
+      },
     });
+  } catch (error) {
+    return fail(c, error);
+  }
+});
+
+/**
+ * K3 (bughunt 2026-11-K): LEKKI odczyt wersji stanu — designer pyta co ~20 s (i przy powrocie do karty),
+ * czy ktoś inny nie zapisał projektu; przy czystym stanie lokalnym wczytuje nową wersję po cichu.
+ * Bez kolumny `data` w odpowiedzi. Skrót treści liczymy raz na zmianę `updated_at` (cache w pamięci) —
+ * każdy zapis stanu zmienia `updated_at` (PUT /:id/data, PUT /:id, podpięcie do szansy), więc wpis
+ * z tym samym `updated_at` jest aktualny. Ta sama kontrola dostępu co GET /:id.
+ */
+const versionCache = new Map<number, { updatedAt: string; dataVersion: string }>();
+app.get("/:id{[0-9]+}/version", async (c) => {
+  try {
+    const { id } = projectFrom(c);
+    const head = db
+      .select({ updatedAt: schema.monitoringProjects.updatedAt })
+      .from(schema.monitoringProjects)
+      .where(eq(schema.monitoringProjects.id, id))
+      .get();
+    if (!head) return c.json({ success: false, error: "Projekt nie istnieje" }, 404);
+    let hit = versionCache.get(id);
+    if (!hit || hit.updatedAt !== head.updatedAt) {
+      const row = db
+        .select({ data: schema.monitoringProjects.data, updatedAt: schema.monitoringProjects.updatedAt })
+        .from(schema.monitoringProjects)
+        .where(eq(schema.monitoringProjects.id, id))
+        .get();
+      if (!row) return c.json({ success: false, error: "Projekt nie istnieje" }, 404);
+      hit = { updatedAt: row.updatedAt, dataVersion: stateVersion(row.data) };
+      if (versionCache.size > 2000) versionCache.clear();
+      versionCache.set(id, hit);
+    }
+    c.header("Cache-Control", "no-store");
+    return c.json({ success: true, data: { id, dataVersion: hit.dataVersion, updatedAt: isoStamp(hit.updatedAt) } });
   } catch (error) {
     return fail(c, error);
   }
@@ -742,7 +880,7 @@ app.put("/:id{[0-9]+}/data", stateBodyLimit, async (c) => {
     const curKey = projectContentKey(cur.data);
     const curVersion = contentVersion(curKey);
     if (cur.data === dataJson || curKey === newKey) {
-      return c.json({ success: true, dataVersion: curVersion, updatedAt: cur.updatedAt, unchanged: true });
+      return c.json({ success: true, dataVersion: curVersion, updatedAt: isoStamp(cur.updatedAt), unchanged: true });
     }
     if (base && base !== curVersion && base !== legacyStateVersion(cur.data)) {
       return c.json(
@@ -751,7 +889,7 @@ app.put("/:id{[0-9]+}/data", stateBodyLimit, async (c) => {
           code: "VERSION_CONFLICT",
           error: "Projekt został w międzyczasie zmieniony w innej karcie albo przez inną osobę",
           dataVersion: curVersion,
-          updatedAt: cur.updatedAt,
+          updatedAt: isoStamp(cur.updatedAt),
         },
         409
       );
@@ -767,6 +905,7 @@ app.put("/:id{[0-9]+}/data", stateBodyLimit, async (c) => {
     if (!project) {
       return c.json({ success: false, error: "Projekt nie istnieje" }, 404);
     }
+    versionCache.set(id, { updatedAt, dataVersion: contentVersion(newKey) });
     return c.json({ success: true, dataVersion: contentVersion(newKey), updatedAt });
   } catch (error) {
     return fail(c, error);
@@ -1200,6 +1339,41 @@ app.delete("/overlays/:overlayId{[0-9]+}", async (c) => {
 // --- Nazwane wersje (snapshoty) stanu projektu ---
 
 const MAX_SNAPSHOTS_PER_PROJECT = 30;
+/**
+ * T2-2 (ekipa T2): wersje AUTOMATYCZNE — kopie odkładane przez designer przy rozstrzyganiu konfliktu („Moja wersja przed
+ * wczytaniem cudzej…”, „Wersja innej osoby sprzed nadpisania…”). Nie liczą się do limitu wersji nazwanych ręcznie
+ * (MAX_SNAPSHOTS_PER_PROJECT) i mają własny limit z ROTACJĄ: przy pełnej puli usuwana jest najstarsza automatyczna —
+ * kopia konfliktowa nigdy nie przestaje się zapisywać po cichu, a ręcznie nazwane wersje są nietykalne.
+ * Rozpoznanie bez migracji: `auto:true` w POST i nazwa z jednym z prefiksów; wersja przemianowana przez użytkownika
+ * (inna nazwa) staje się zwykłą wersją ręczną i wypada z rotacji.
+ */
+export const MAX_AUTO_SNAPSHOTS_PER_PROJECT = 20;
+export const AUTO_SNAPSHOT_PREFIXES = [
+  "Moja wersja przed wczytaniem cudzej",
+  "Wersja innej osoby sprzed nadpisania",
+  "Moja wersja przed scaleniem",
+] as const;
+export const isAutoSnapshotName = (name: string | null | undefined): boolean =>
+  typeof name === "string" && AUTO_SNAPSHOT_PREFIXES.some((p) => name.startsWith(p));
+/**
+ * D3 (T3-7): kopię automatyczną rozpoznaje ZNACZNIK zapisany na początku kolumny `data` (bez migracji), a nie sama nazwa —
+ * ręczna wersja nazwana jak kopia („Moja wersja przed scaleniem — WAŻNA”) nie jest rotowana ani oznaczana jako automatyczna.
+ * Znacznik to pierwszy klucz obiektu JSON (`{"__autoSnapshot":1,…}`), więc rozpoznanie to porównanie prefiksu (SQL `substr`),
+ * bez parsowania dużych stanów. Przy odczycie (GET wersji) znacznik jest zdejmowany — designer dostaje dokładnie zapisany stan.
+ * Zmiana nazwy kopii zdejmuje znacznik (staje się wersją ręczną — jak w T2).
+ */
+export const AUTO_SNAPSHOT_MARK = '{"__autoSnapshot":1';
+export function markAutoSnapshotData(data: string): string {
+  if (data.startsWith(AUTO_SNAPSHOT_MARK) || !data.startsWith("{")) return data;
+  const rest = data.slice(1).trimStart();
+  return rest.startsWith("}") ? `${AUTO_SNAPSHOT_MARK}}` : `${AUTO_SNAPSHOT_MARK},${rest}`;
+}
+export function unmarkAutoSnapshotData(data: string): string {
+  if (!data.startsWith(AUTO_SNAPSHOT_MARK)) return data;
+  const rest = data.slice(AUTO_SNAPSHOT_MARK.length);
+  return rest.startsWith(",") ? `{${rest.slice(1)}` : `{${rest.trimStart()}`;
+}
+const autoMarkSql = sql<number>`substr(${schema.monitoringSnapshots.data}, 1, ${AUTO_SNAPSHOT_MARK.length}) = ${AUTO_SNAPSHOT_MARK}`;
 
 // Lekka lista — bez pola data (pełny stan bywa duży)
 app.get("/:id{[0-9]+}/snapshots", async (c) => {
@@ -1210,6 +1384,7 @@ app.get("/:id{[0-9]+}/snapshots", async (c) => {
         id: schema.monitoringSnapshots.id,
         name: schema.monitoringSnapshots.name,
         createdAt: schema.monitoringSnapshots.createdAt,
+        autoMark: autoMarkSql,
       })
       .from(schema.monitoringSnapshots)
       .where(eq(schema.monitoringSnapshots.projectId, id))
@@ -1217,7 +1392,7 @@ app.get("/:id{[0-9]+}/snapshots", async (c) => {
         desc(schema.monitoringSnapshots.createdAt),
         desc(schema.monitoringSnapshots.id)
       );
-    return c.json({ success: true, data: snapshots });
+    return c.json({ success: true, data: snapshots.map(({ autoMark, ...s }) => ({ ...s, auto: !!autoMark })) });
   } catch (error) {
     return fail(c, error);
   }
@@ -1245,7 +1420,8 @@ app.get("/snapshots/:snapshotId{[0-9]+}", async (c) => {
     if (!snapshot) {
       return c.json({ success: false, error: "Wersja nie istnieje" }, 404);
     }
-    return c.json({ success: true, data: snapshot });
+    const auto = snapshot.data.startsWith(AUTO_SNAPSHOT_MARK);
+    return c.json({ success: true, data: { ...snapshot, data: unmarkAutoSnapshotData(snapshot.data), auto } });
   } catch (error) {
     return fail(c, error);
   }
@@ -1275,29 +1451,42 @@ app.post("/:id{[0-9]+}/snapshots", async (c) => {
     if (!data) {
       return c.json({ success: false, error: "Brak stanu projektu (data)" }, 400);
     }
-    assertProjectVolume(id, data.length + name.length);
-    const [{ count }] = await db
-      .select({ count: sql<number>`count(*)` })
+    const isAuto = body.auto === true && isAutoSnapshotName(name);
+    const existing = db
+      .select({ id: schema.monitoringSnapshots.id, autoMark: autoMarkSql })
       .from(schema.monitoringSnapshots)
-      .where(eq(schema.monitoringSnapshots.projectId, id));
-    if (count >= MAX_SNAPSHOTS_PER_PROJECT) {
+      .where(eq(schema.monitoringSnapshots.projectId, id))
+      .orderBy(asc(schema.monitoringSnapshots.createdAt), asc(schema.monitoringSnapshots.id))
+      .all();
+    const autoRows = existing.filter((r) => !!r.autoMark);   // D3 (T3-7): po znaczniku, nie po nazwie
+    const manualCount = existing.length - autoRows.length;
+    if (!isAuto && manualCount >= MAX_SNAPSHOTS_PER_PROJECT) {
       return c.json(
         {
           success: false,
+          code: "SNAPSHOT_LIMIT",
           error: `Osiągnięto limit ${MAX_SNAPSHOTS_PER_PROJECT} wersji dla projektu — usuń starsze wersje, aby zapisać nową`,
         },
         400
       );
     }
-    const [snapshot] = await db
-      .insert(schema.monitoringSnapshots)
-      .values({ projectId: id, name, data })
-      .returning({
-        id: schema.monitoringSnapshots.id,
-        name: schema.monitoringSnapshots.name,
-        createdAt: schema.monitoringSnapshots.createdAt,
-      });
-    return c.json({ success: true, data: snapshot }, 201);
+    // T2-2: rotacja najstarszych automatycznych (w jednej transakcji z zapisem — przy błędzie limitu MB nic nie znika)
+    const drop = isAuto ? autoRows.slice(0, Math.max(0, autoRows.length - MAX_AUTO_SNAPSHOTS_PER_PROJECT + 1)).map((r) => r.id) : [];
+    const snapshot = db.transaction((tx) => {
+      if (drop.length) tx.delete(schema.monitoringSnapshots).where(inArray(schema.monitoringSnapshots.id, drop)).run();
+      const stored = isAuto ? markAutoSnapshotData(data) : data;
+      assertProjectVolume(id, stored.length + name.length);
+      return tx
+        .insert(schema.monitoringSnapshots)
+        .values({ projectId: id, name, data: stored })
+        .returning({
+          id: schema.monitoringSnapshots.id,
+          name: schema.monitoringSnapshots.name,
+          createdAt: schema.monitoringSnapshots.createdAt,
+        })
+        .get();
+    });
+    return c.json({ success: true, data: { ...snapshot, auto: isAuto, rotated: drop } }, 201);
   } catch (error) {
     return fail(c, error);
   }
@@ -1315,9 +1504,14 @@ app.put("/snapshots/:snapshotId{[0-9]+}", async (c) => {
     if (name.length > TEXT_LIMITS.short) {
       return c.json({ success: false, error: `Nazwa wersji: maksymalnie ${TEXT_LIMITS.short} znaków` }, 400);
     }
+    const D = schema.monitoringSnapshots.data, L = AUTO_SNAPSHOT_MARK.length;
     const [snapshot] = await db
       .update(schema.monitoringSnapshots)
-      .set({ name })
+      // D3 (T3-7): przemianowana kopia automatyczna staje się wersją ręczną — znacznik zdejmowany w tym samym UPDATE
+      .set({
+        name,
+        data: sql`CASE WHEN ${D} = ${AUTO_SNAPSHOT_MARK + "}"} THEN '{}' WHEN substr(${D}, 1, ${L + 1}) = ${AUTO_SNAPSHOT_MARK + ","} THEN '{' || substr(${D}, ${L + 2}) ELSE ${D} END`,
+      })
       .where(eq(schema.monitoringSnapshots.id, snapshotId))
       .returning({
         id: schema.monitoringSnapshots.id,

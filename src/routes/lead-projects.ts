@@ -41,6 +41,7 @@ import {
   projectRequestDescription,
   projectRequestEventFields,
   reconcileLeadProjectRequests,
+  camerasPl,
   expandProjectPackage,
   projectPackageParams,
   projectReadiness,
@@ -220,6 +221,20 @@ app.post("/:id{[0-9]+}/project-request", async (c) => {
     }
     const { requestId, eventId } = db.transaction((tx) => {
       const lead = liveLead(tx, lead0.id);
+      /*
+       * L6 (bughunt 2026-11-L): prośba o projekt tylko na OTWARTEJ szansie. Wygrana (R9 zamyka przy niej
+       * prośby) i przegrana nie dostają nowego zadania „przygotowanie”, którego już nic by nie zamknęło
+       * (jak D3-3 dla oferty z projektu). Szansa w koszu = 404 (`liveLead`).
+       */
+      if (lead.stage === "przegrany" || lead.stage === "wygrany" || lead.orderId != null || lead.wonChanges != null) {
+        throw new GateError(
+          409,
+          lead.stage === "przegrany"
+            ? "Szansa jest przegrana — wznów ją, zanim poprosisz o projekt"
+            : "Szansa jest wygrana — prośby o projekt składa się do otwartej szansy (nowy projekt na obiekcie = nowa szansa)",
+          { code: "LEAD_CLOSED" }
+        );
+      }
       assertLeadReadyForProject(tx, lead);
       // J11: prośba, której zadanie anulowano/usunięto, nie blokuje nowej (409 REQUEST_PENDING).
       reconcileLeadProjectRequests(tx, lead.id, user);
@@ -410,7 +425,7 @@ app.post("/:id{[0-9]+}/offer-from-project", async (c) => {
           site: lead.plannedObjectName || lead.title,
           address: [lead.address, lead.city].filter(Boolean).join(", ") || project.address || "",
           monitoringProjectId: project.id,
-          notes: `Z projektu CCTV „${project.name}” (${cameras} kamer na planie)`,
+          notes: `Z projektu CCTV „${project.name}” (${camerasPl(cameras)} na planie)`, // K5: odmiana liczebnika
           createdBy: user.email ?? null,
         } as NewOffer)
         .returning()

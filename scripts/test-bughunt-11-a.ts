@@ -22,6 +22,17 @@ import * as termLimits from "../src/lib/term-limits.js";
 import type { PermissionMap } from "../src/lib/auth/permissions.js";
 import type { User } from "../src/db/schema.js";
 
+/**
+ * Ekipa L4 (T1-Ś2): odnowienie z datą zmiany w przyszłości wymaga jawnego `confirmEarly: true` (409 APPLY_BEFORE_EFFECTIVE).
+ * Fikstury tego pliku używają przyszłych dat startu — każdy POST …/win dostaje potwierdzenie (w trybie zlecenia pole jest ignorowane).
+ */
+function withConfirmEarly(method: string, path: string, body: unknown): unknown {
+  return method === "POST" && /\/win$/.test(path) && body && typeof body === "object" && !Array.isArray(body) && !("confirmEarly" in body)
+    ? { confirmEarly: true, ...(body as Record<string, unknown>) }
+    : body;
+}
+
+
 let failures = 0;
 function ok(label: string, cond: boolean, extra?: unknown) {
   console.log(`${cond ? "OK  " : "FAIL"} ${label}${cond ? "" : `\n     got: ${JSON.stringify(extra)?.slice(0, 1400)}`}`);
@@ -104,7 +115,7 @@ function clientFor(user: User) {
   return async (method: string, path: string, body?: unknown): Promise<Res> => {
     const res = await app.request(`/api${path}`, {
       method,
-      ...(body !== undefined ? { body: JSON.stringify(body), headers: { "Content-Type": "application/json" } } : {}),
+      ...(body !== undefined ? { body: JSON.stringify(withConfirmEarly(method, path, body)), headers: { "Content-Type": "application/json" } } : {}),
     });
     const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
     return { status: res.status, ...(json ?? {}) } as Res;
@@ -310,9 +321,9 @@ try {
   const ord4 = w4b.data?.orderId ? orderDb(w4b.data.orderId) : undefined;
   ok("G4-2: dokończenie → 201, zlecenie „nowy_obiekt” bez fałszywej zmiany końca umowy", w4b.status === 201 && ord4?.kind === "nowy_obiekt" && !(ord4?.serviceChanges ?? "").includes("Koniec umowy") && objRow(obj4).expectedEndDate === end4, { w4b, ord4 });
   const l4n = await A("POST", "/leads", newLeadBody("G4 bez abonamentu", freshNip()));
-  const w4n = await A("POST", `/leads/${l4n.data.id}/win`, { noOffer: true, ...winBase, cameraCount: 3 });
+  const w4n = await A("POST", `/leads/${l4n.data.id}/win`, { noOffer: true, ...winBase, cameraCount: 3, noSubscription: true });   // Ekipa S (S-3)
   await ADM("DELETE", `/orders/${w4n.data.orderId}`);
-  const w4n2 = await A("POST", `/leads/${l4n.data.id}/win`, { noOffer: true, ...winBase, cameraCount: 3 });
+  const w4n2 = await A("POST", `/leads/${l4n.data.id}/win`, { noOffer: true, ...winBase, cameraCount: 3, noSubscription: true });   // Ekipa S (S-3)
   ok("G4-3: dokończenie bez abonamentu → 201 (wcześniej 400 NO_CHANGES)", w4n2.status === 201 && w4n2.data.orderId > 0, w4n2);
 
   // =========================================================================
@@ -320,7 +331,7 @@ try {
   // =========================================================================
   const c5 = contractor("Klient archiwalny G5", null, { active: false });
   const l5 = await ADM("POST", "/leads", newLeadBody("G5 powrót", c5.nip));
-  const w5 = await ADM("POST", `/leads/${l5.data.id}/win`, { noOffer: true, ...winBase, cameraCount: 4 });
+  const w5 = await ADM("POST", `/leads/${l5.data.id}/win`, { noOffer: true, ...winBase, cameraCount: 4, noSubscription: true });   // Ekipa S (S-3)
   const c5after = db.select().from(schema.contractors).where(eq(schema.contractors.id, c5.id)).get()!;
   const log5 = db.select().from(schema.activityLog).where(and(eq(schema.activityLog.entityType, "contractor"), eq(schema.activityLog.entityId, c5.id))).all();
   ok("G5-1: wygrana na NIP kontrahenta nieaktywnego → kontrahent aktywny + wpis w dzienniku", w5.status === 201 && w5.data.createdContractor === false && c5after.active === true && log5.length > 0, { w5, active: c5after.active, log5 });

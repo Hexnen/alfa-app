@@ -55,6 +55,12 @@ export interface ServiceChangesTableProps {
    * (sprzedaż jednorazowa, G1 ekipy A) — wtedy arkusz podaje spokojny opis.
    */
   emptyText?: string;
+  /**
+   * Nagłówki kolumn (domyślnie „Dziś” / „Po zmianie”). Ekipa K2: na zleceniu po wcześniejszym wprowadzeniu
+   * „było” migawki to stan z wygranej (nie dzisiejsza kartoteka), a korekta liczy się od ostatnio wprowadzonych.
+   */
+  beforeLabel?: string;
+  afterLabel?: string;
   testId?: string;
 }
 
@@ -66,6 +72,8 @@ export function ServiceChangesTable({
   contractMonths,
   emptyError,
   emptyText,
+  beforeLabel = "Dziś",
+  afterLabel = "Po zmianie",
   testId = "service-changes",
 }: ServiceChangesTableProps) {
   const editable = !!onChange;
@@ -257,9 +265,10 @@ export function ServiceChangesTable({
         )}
       >
         <span className={cn("text-[11px] font-medium uppercase tracking-wide text-muted-foreground", editable && "hidden sm:block")}>Usługa</span>
-        <span className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">Dziś</span>
+        <span className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{beforeLabel}</span>
         <span className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-          Po zmianie{effectiveDate ? ` (od ${formatDate(effectiveDate)})` : ""}
+          {afterLabel}
+          {effectiveDate ? ` (od ${formatDate(effectiveDate)})` : ""}
         </span>
         {visibleRows.map((r) => (
           <Fragment3 key={r.id} row={r} stacked={editable} />

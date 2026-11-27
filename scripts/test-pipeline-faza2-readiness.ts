@@ -28,6 +28,17 @@ import { flagsFromServices, syncObjectServiceFlags } from "../src/lib/object-ser
 import type { PermissionMap } from "../src/lib/auth/permissions.js";
 import type { User } from "../src/db/schema.js";
 
+/**
+ * Ekipa L4 (T1-Ś2): odnowienie z datą zmiany w przyszłości wymaga jawnego `confirmEarly: true` (409 APPLY_BEFORE_EFFECTIVE).
+ * Fikstury tego pliku używają przyszłych dat startu — każdy POST …/win dostaje potwierdzenie (w trybie zlecenia pole jest ignorowane).
+ */
+function withConfirmEarly(method: string, path: string, body: unknown): unknown {
+  return method === "POST" && /\/win$/.test(path) && body && typeof body === "object" && !Array.isArray(body) && !("confirmEarly" in body)
+    ? { confirmEarly: true, ...(body as Record<string, unknown>) }
+    : body;
+}
+
+
 let failures = 0;
 function ok(label: string, cond: boolean, extra?: unknown) {
   console.log(`${cond ? "OK  " : "FAIL"} ${label}${cond ? "" : `\n     got: ${JSON.stringify(extra)?.slice(0, 900)}`}`);
@@ -117,7 +128,7 @@ function clientFor(user: User) {
   return async (method: string, path: string, body?: unknown): Promise<Res> => {
     const res = await app.request(`/api${path}`, {
       method,
-      ...(body !== undefined ? { body: JSON.stringify(body), headers: { "Content-Type": "application/json" } } : {}),
+      ...(body !== undefined ? { body: JSON.stringify(withConfirmEarly(method, path, body)), headers: { "Content-Type": "application/json" } } : {}),
     });
     const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
     return { status: res.status, ...(json ?? {}) } as Res;
@@ -219,8 +230,9 @@ try {
   ok("2d: szansa została na „nowy”", leadRow(bareId).stage === "nowy");
   db.insert(schema.contacts).values({ leadId: bareId, firstName: "", lastName: "Nazwiskowy", phone: "600000001" }).run();
   const gateC = await A("PATCH", `/leads/${bareId}/stage`, { stage: "kontakt" });
-  ok("2e: kontakt bez e-maila → brak „E-mail: …” z contactId (edycja w miejscu)",
-    gateC.status === 400 && (gateC.missingItems ?? []).some((m) => m.key === "contactEmail" && m.where === "kontakt" && typeof m.contactId === "number"), gateC);
+  // Decyzja właściciela 2026-11-27: do „kontaktu” wystarczy telefon ALBO e-mail.
+  ok("2e: kontakt z samym telefonem (bez e-maila) → osoba kontaktowa nie jest brakiem",
+    !(gateC.missingItems ?? []).some((m) => m.key === "contactEmail" || m.key === "contactPhone"), gateC);
   db.update(schema.contacts).set({ email: "naz@example.invalid" }).where(eq(schema.contacts.leadId, bareId)).run();
   // Skok o kilka etapów przy komplecie (nowy → wizja).
   await A("PUT", `/leads/${bareId}`, { services: ["sswin"], objectKind: "Inne", mapsUrl: PIN, address: "ul. Skokowa 1", installationType: "new" });
@@ -395,7 +407,7 @@ try {
 
   // --- nowy obiekt: zlecenie kind=nowy_obiekt
   const newLead = postFarOk.data;
-  const nwWin = await A("POST", `/leads/${newLead.id}/win`, { noOffer: true, serviceStartDate: "2027-02-01", cameraCount: 3 });
+  const nwWin = await A("POST", `/leads/${newLead.id}/win`, { noOffer: true, serviceStartDate: "2027-02-01", cameraCount: 3, noSubscription: true });
   ok("5k: wygrana nowego obiektu → zlecenie kind=nowy_obiekt bez serviceChanges", nwWin.status === 201 && nwWin.data.createdObject === true &&
     db.select().from(schema.orders).where(eq(schema.orders.id, nwWin.data.orderId)).get()?.kind === "nowy_obiekt", nwWin);
   ok("5l: e-mail do faktur domyślnie z osoby kontaktowej", db.select().from(schema.orders).where(eq(schema.orders.id, nwWin.data.orderId)).get()?.payerInvoiceEmail === person.email);

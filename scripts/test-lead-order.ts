@@ -671,6 +671,7 @@ try {
     // e-mail do faktur z kartoteki/kontaktu.
     serviceStartDate: new Date().toISOString().slice(0, 10),
     cameraCount: 4,
+    noSubscription: true,   // Ekipa S (S-3): oferta bez pozycji miesięcznych → jawne „bez abonamentu”
   });
   ok("POST /leads/:id/win z ofertą → 201", won.status === 201, won);
 

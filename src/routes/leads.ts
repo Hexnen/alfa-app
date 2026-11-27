@@ -34,7 +34,7 @@ import {
 import { canEdit, canView, isAdmin } from "../lib/auth/permissions.js";
 import { createOrderInTransactionSync, parseOrderInput } from "../services/orders.js";
 import { isValidEmail, ValidationError } from "../lib/validate.js";
-import { EMPTY_CHANGES_JSON, wonMonthlyGain } from "../lib/abonament-split.js";
+import { WON_ORDER_CHANGES_SQL, WON_ORDER_MONTHLY_SQL, wonLeadMonthly } from "../lib/abonament-split.js";
 import { acceptOfferWithOrderSync, offerToOrderFields } from "./offers.js";
 import { getUser } from "../middleware/auth.js";
 import { canSeeOfferCosts, redactOfferCosts } from "../lib/offer-costs.js";
@@ -100,6 +100,7 @@ import {
   objectServiceState,
   offerCameraCount,
   offerItemCategories,
+  plDate,
   sameServiceState,
   type ReadinessItem,
   type ServiceChanges,
@@ -109,6 +110,7 @@ import {
 import { isMfError, lookupCompanyByNip } from "../lib/mf-whitelist.js";
 import { closeLeadProjectRequests, leadProjectCameraCount, syncLeadProjectRequestEvents } from "../lib/lead-projects.js";
 import { publishCalendarChange } from "../lib/calendar-live.js";
+import { pickLeadOffer } from "../lib/lead-offer-choice.js";
 import { amountError, firstError, monthsError, strictNumber, termDateError, MAX_CONTRACT_MONTHS } from "../lib/term-limits.js";
 
 const app = new Hono();
@@ -164,7 +166,10 @@ function handleError(c: Context, error: unknown, what: string) {
 }
 
 function idParam(c: Context, name = "id"): number {
-  const id = Number(c.req.param(name));
+  // L13 (bughunt 2026-11-L): same cyfry — `Number("1e1")` = 10 trafiałoby w cudzy wiersz.
+  const raw = c.req.param(name) ?? "";
+  if (!/^[0-9]+$/.test(raw)) throw new ApiError(400, "Nieprawidłowe id");
+  const id = Number(raw);
   if (!Number.isInteger(id) || id <= 0) throw new ApiError(400, "Nieprawidłowe id");
   return id;
 }
@@ -599,34 +604,26 @@ app.get("/pick", async (c) => {
  * Sortowanie w kolumnie: gnijące na górze, potem najbliższe zamknięcie.
  */
 /**
- * QA W5 (B5): kwota wygranej szansy — abonament ze zlecenia (łącznie z GI/OFI), a bez
- * zlecenia (odnowienie, starsze dane) abonament szansy (przy wygranej = kwota wygrana).
- */
-const WON_MONTHLY_SQL = sql`coalesce((select o.monthly_amount from orders o where o.id = leads.order_id and o.monthly_amount > 0), leads.estimated_monthly, 0)`;
-
-/**
- * I5 (bughunt 2026-11, Ekipa A2): suma „Wygrane” (kanban, pulpit) — wygrana na ISTNIEJĄCYM
- * obiekcie (`kind ≠ nowy_obiekt`) liczy PRZYROST abonamentu z migawki „było → będzie”
- * (`leads.won_changes` przy odnowieniu, `orders.service_changes` zlecenia `kind=zmiana`),
- * tą samą funkcją co lejek analityki (`wonMonthlyGain`, src/lib/abonament-split.ts).
- * Bez migawki (starsze dane) zostaje `WON_MONTHLY_SQL`. Nowy obiekt — jak dotąd.
+ * I5 (bughunt 2026-11, Ekipa A2) + T1-Ś3: suma „Wygrane” (kanban, pulpit) — wygrana na ISTNIEJĄCYM
+ * obiekcie liczy PRZYROST abonamentu z migawki „było → będzie”, nowy obiekt — abonament zlecenia
+ * (bez zlecenia: abonament szansy). Jedna reguła z lejkiem analityki: `wonLeadMonthly`
+ * (src/lib/abonament-split.ts).
  */
 function wonMonthlySum(where: SQL | undefined): number {
+  // T1-Ś3: ta sama funkcja i te same kolumny co lejek analityki (`wonLeadMonthly`, src/lib/abonament-split.ts).
   const rows = db
     .select({
       kind: schema.leads.kind,
       wonChanges: schema.leads.wonChanges,
-      orderChanges: sql<string | null>`(select coalesce(o.service_changes, ${EMPTY_CHANGES_JSON}) from orders o where o.id = leads.order_id and o.kind = 'zmiana')`,
-      base: sql<number | null>`${WON_MONTHLY_SQL}`,
+      orderChanges: sql<string | null>`${WON_ORDER_CHANGES_SQL}`,
+      orderMonthly: sql<number | null>`${WON_ORDER_MONTHLY_SQL}`,
+      estimatedMonthly: schema.leads.estimatedMonthly,
     })
     .from(schema.leads)
     .where(where)
     .all();
   let sum = 0;
-  for (const r of rows) {
-    const base = Number(r.base ?? 0) || 0;
-    sum += r.kind !== "nowy_obiekt" ? wonMonthlyGain(r.wonChanges ?? r.orderChanges) ?? base : base;
-  }
+  for (const r of rows) sum += wonLeadMonthly(r);
   return Math.round(sum * 100) / 100;
 }
 
@@ -1027,9 +1024,18 @@ app.get("/:id{[0-9]+}", async (c) => {
           ? or(eq(schema.contacts.leadId, id), eq(schema.contacts.contractorId, lead.contractorId))
           : eq(schema.contacts.leadId, id)
       )
-      .orderBy(desc(schema.contacts.isPrimary), asc(schema.contacts.lastName), asc(schema.contacts.firstName))
+      // K1 (bughunt 2026-11-K): osoby TEJ szansy pierwsze; etykieta szansy tylko przy nich (kontakt
+      // klienta z innej szansy nie udaje osoby tej szansy).
+      .orderBy(
+        sql`CASE WHEN ${schema.contacts.leadId} = ${id} THEN 0 ELSE 1 END`,
+        desc(schema.contacts.isPrimary),
+        asc(schema.contacts.lastName),
+        asc(schema.contacts.firstName)
+      )
       .all()
-      .map((r) => contactJson(r.contact, { contractorName: r.contractorName ?? null, leadTitle: lead.title }));
+      .map((r) =>
+        contactJson(r.contact, { contractorName: r.contractorName ?? null, leadTitle: r.contact.leadId === id ? lead.title : null })
+      );
 
     // Oferty i zlecenia szansy: pełne wiersze (na karcie jest ich kilka, nie tysiące).
     // Sumy ofert niosą koszty i marżę — te same pola, które /offers przycina bez
@@ -1500,6 +1506,44 @@ function closingFields(
   return { lostAt: null, lostReason: null, lostNote: null, wonAt: null };
 }
 
+/**
+ * S2-5 (test S2): wygrana „bez abonamentu” zapisuje na szansie `estimated_monthly = 0`, a poprzedni szacunek trzyma we wpisie
+ * `won` dziennika (`field = estimated_monthly`, `old_value`). Cofnięcie wygranej (etap wygrany → otwarty/przegrany, PATCH /stage
+ * albo PUT) przywraca ten szacunek — o ile od wygranej nikt go nie zmienił (nadal 0). Zwraca przywróconą wartość albo `undefined`.
+ */
+const WON_ESTIMATE_FIELD = "estimated_monthly";
+function restoreEstimateAfterUnwin(
+  tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+  before: { id: number; stage: string; estimatedMonthly: number | null },
+  stage: string,
+  user: Parameters<typeof logActivity>[1]["user"]
+): number | null | undefined {
+  if (before.stage !== "wygrany" || stage === "wygrany" || before.estimatedMonthly !== 0) return undefined;
+  const won = tx
+    .select({ field: schema.activityLog.field, oldValue: schema.activityLog.oldValue })
+    .from(schema.activityLog)
+    .where(and(eq(schema.activityLog.entityType, ENTITY), eq(schema.activityLog.entityId, before.id), eq(schema.activityLog.action, "won")))
+    .orderBy(desc(schema.activityLog.id))
+    .limit(1)
+    .get();
+  if (!won || won.field !== WON_ESTIMATE_FIELD) return undefined;
+  const prev = won.oldValue == null || won.oldValue === "" ? null : Number(won.oldValue);
+  const value = prev != null && Number.isFinite(prev) ? prev : null;
+  if (value === 0) return undefined;
+  tx.update(schema.leads).set({ estimatedMonthly: value }).where(eq(schema.leads.id, before.id)).run();
+  logActivity(tx, {
+    entityType: ENTITY,
+    entityId: before.id,
+    user,
+    action: "updated",
+    field: WON_ESTIMATE_FIELD,
+    oldValue: 0,
+    newValue: value,
+    summary: `Cofnięcie wygranej „bez abonamentu” — przywrócono szacunek abonamentu: ${value != null ? `${value} zł/mies.` : "puste"}`,
+  });
+  return value;
+}
+
 /** QA W5 (B5): łączny abonament stanu „po zmianie” (ZDW + OFI + GI); null = brak kwot. */
 function wonMonthly(after: { monthlyZdw?: number | null; monthlyOfi?: number | null; monthlyGi?: number | null }): number | null {
   const parts = [after.monthlyZdw, after.monthlyOfi, after.monthlyGi].filter((v): v is number => typeof v === "number");
@@ -1782,6 +1826,8 @@ app.put("/:id{[0-9]+}", async (c) => {
         after: diffSnapshot(after),
         fields: DIFF_FIELDS,
       });
+      // S2-5: cofnięcie wygranej „bez abonamentu” przez edycję — szacunek wraca, chyba że ta edycja podaje własny.
+      if (stageChanged && patch.estimatedMonthly === undefined) restoreEstimateAfterUnwin(tx, before, after.stage, user);
       if (stageChanged && after.stage === "przegrany") {
         logActivity(tx, {
           entityType: ENTITY,
@@ -1850,6 +1896,7 @@ app.patch("/:id{[0-9]+}/stage", async (c) => {
         .run();
 
       if (before.stage !== stage) {
+        restoreEstimateAfterUnwin(tx, before, stage, user);   // S2-5
         logActivity(tx, {
           entityType: ENTITY,
           entityId: id,
@@ -1925,7 +1972,8 @@ app.get("/:id{[0-9]+}/order-prefill", async (c) => {
     const id = idParam(c);
     const lead = leadRow(id, user);
 
-    // Osoba kontaktowa: główna u kontrahenta, a gdy jej nie ma — pierwsza szansy.
+    // Osoba kontaktowa: K1 (bughunt 2026-11-K, ekipa K2) — jak przy wygranej (`buildWinContext`): najpierw
+    // osoba TEJ szansy (u stałego klienta każda budowa ma swoją), dopiero bez niej główny/najstarszy kontakt klienta.
     const contact = db
       .select()
       .from(schema.contacts)
@@ -1934,7 +1982,11 @@ app.get("/:id{[0-9]+}/order-prefill", async (c) => {
           ? or(eq(schema.contacts.leadId, id), eq(schema.contacts.contractorId, lead.contractorId))
           : eq(schema.contacts.leadId, id)
       )
-      .orderBy(desc(schema.contacts.isPrimary), asc(schema.contacts.id))
+      .orderBy(
+        sql`CASE WHEN ${schema.contacts.leadId} = ${id} THEN 0 ELSE 1 END`,
+        desc(schema.contacts.isPrimary),
+        asc(schema.contacts.id)
+      )
       .get();
     const contractor = lead.contractorId
       ? db.select().from(schema.contractors).where(eq(schema.contractors.id, lead.contractorId)).get()
@@ -2351,6 +2403,8 @@ const WIN_LABELS: Partial<Record<keyof WinValues, string>> = {
   objectName: "Nazwa obiektu",
   contactPerson: "Kontakt na obiekcie — osoba",
   contactPhone: "Kontakt na obiekcie — telefon",
+  objectAddress: "Wpisz adres obiektu — ulica i numer albo miejscowość",
+  monthlyAmount: "Abonament (zł/mies.) — albo zaznacz „bez abonamentu”",
   serviceStartDate: "Termin startu usługi",
   cameraCount: "Liczba kamer",
   contractLengthMonths: "Długość umowy (mies.)",
@@ -2371,6 +2425,13 @@ function winGate(
   explicit: ReadonlySet<string> = new Set()
 ) {
   const blankV = (v: unknown) => v === null || v === undefined || (typeof v === "string" && !v.trim());
+  /*
+   * S-6 (test T3-S) + S2-2 (test S2): adres z samych znaków niewidocznych albo interpunkcji („\u200b”, „.”, „—”)
+   * to brak adresu. Reguła: po usunięciu białych i niewidocznych znaków zostaje CO NAJMNIEJ JEDNA litera lub cyfra —
+   * „12”, „7e”, „5/7”, „2a” (numer przy miejscowości-wsi), „Łódź” przechodzą. Wcześniejsze „≥ 3” odrzucało
+   * legalne adresy wiejskie. Znaki niewidoczne (ZWSP, NBSP…) nie są ani literą, ani cyfrą, więc wystarczy test klasy.
+   */
+  const addressOk = (v: unknown) => typeof v === "string" && /[\p{L}\p{N}]/u.test(v);
   const items: ReadinessItem[] = [];
   const inp = loadReadinessInput(db, lead.id);
   if (lead.stage !== "wygrany") {
@@ -2387,7 +2448,7 @@ function winGate(
       services: Array.isArray(values.objectServices) && values.objectServices.length > 0,
       objectKind: !blankV(values.objectKind),
       objectPin: !blankV(values.objectLocationUrl),
-      objectAddress: !blankV(values.objectAddress),
+      objectAddress: addressOk(values.objectAddress),
       installationType: lead.installationType != null || explicit.has("objectInstallationType"),
     };
     if (inp) items.push(...leadReadiness(inp, "negocjacje", { skipOffer: true }).filter((i) => !coveredBySheet[i.key]));
@@ -2413,11 +2474,25 @@ function winGate(
   if (mode === "order") {
     required.push(...WIN_REQUIRED, "payerInvoiceEmail", "serviceStartDate");
     if (values.isCameraInstallation === true || services.includes("kamery")) required.push("cameraCount");
+    // T2-4 (ekipa T2): decyzja 2026-11-27 — „adres obiektu w arkuszu wygranej” jest twardy dla NOWEGO obiektu
+    // (bramka „Wizja” przepuszcza samą pinezkę). Bez tego wygrana zakładała obiekt i zlecenie z address = null.
+    if (!inp?.object) required.push("objectAddress");
   } else {
     required.push("serviceStartDate");
   }
   if (subscription) required.push("contractLengthMonths");
-  const missingKeys = required.filter((k) => blankV(values[k]));
+  const missingKeys = required.filter((k) => (k === "objectAddress" ? !addressOk(values[k]) : blankV(values[k])));
+  // T2-7 (ekipa T2) + S-3 (test T3-S): nowy obiekt z usługą abonamentową (kamery, SSWiN, monitoring…), a kwota
+  // w arkuszu pusta, 0 albo poniżej 1 grosza — np. wybrana oferta ma tylko pozycje zakupowe. Zlecenie nie może po
+  // cichu powstać bez abonamentu: kwota w arkuszu albo jawne „bez abonamentu” (`noSubscription: true` w body POST /win).
+  // S-3: także wtedy, gdy szansa NIE ma szacunku abonamentu (wcześniej bramka działała tylko przy `estimatedMonthly > 0`).
+  // Bez pytania: obiekt z kartoteki (sprzedaż jednorazowa, rozbudowa — G1), odnowienie (tryb renewal), zakres bez
+  // usług abonamentowych (sam montaż/sprzedaż sprzętu bez usługi).
+  const subServices = [...services, ...leadServiceKeys(lead.services)].some((k) => SERVICE_BY_KEY[k]?.subscription);
+  if (mode === "order" && !inp?.object && subServices && !(monthly >= 0.01) && values.noSubscription !== true) {
+    if (!required.includes("monthlyAmount")) required.push("monthlyAmount");
+    if (!missingKeys.includes("monthlyAmount")) missingKeys.push("monthlyAmount");
+  }
   if (mode === "order" && !blankV(values.payerInvoiceEmail) && !isValidEmail(String(values.payerInvoiceEmail))) {
     missingKeys.push("payerInvoiceEmail");
   }
@@ -2430,7 +2505,10 @@ function winGate(
       field: k,
     });
   }
-  return { required, missing: items.map((i) => i.key), missingItems: items };
+  // S2-1 (test S2): czy bramka abonamentu MOŻE zażądać kwoty (nowy obiekt + usługa abonamentowa) — arkusz pokazuje wtedy
+  // „bez abonamentu” zawsze, niezależnie od kwoty w prefillu (użytkownik może ją wyczyścić albo wpisać 0).
+  const subscriptionGate = mode === "order" && !inp?.object && subServices;
+  return { required, missing: items.map((i) => i.key), missingItems: items, subscriptionGate };
 }
 
 /** `changes` z body `POST /win` (poprawki „po zmianie” z tabelki). */
@@ -2638,6 +2716,8 @@ interface WinContext {
      * (`RENEWAL_NEEDS_OFFICE`), więc w praktyce dotyczy trybu zlecenia z wybraną ofertą.
      */
     termsLocked: boolean;
+    /** S2-1: bramka abonamentu może zażądać kwoty (nowy obiekt + usługa abonamentowa) — arkusz pokazuje „bez abonamentu”. */
+    subscriptionGate: boolean;
   };
 }
 
@@ -2666,7 +2746,28 @@ function winOfferOptions(leadId: number, today: string) {
  * „zmiana na istniejącym obiekcie”: bez „było → będzie”, zlecenie `kind = nowy_obiekt`.
  */
 function resumesOwnObject(lead: typeof schema.leads.$inferSelect, object: unknown): boolean {
-  return !!object && (lead.kind ?? "nowy_obiekt") === "nowy_obiekt" && lead.stage === "wygrany" && lead.orderId == null && lead.wonChanges == null;
+  if (!object || (lead.kind ?? "nowy_obiekt") !== "nowy_obiekt" || lead.orderId != null || lead.wonChanges != null) return false;
+  if (lead.stage === "wygrany") return true;
+  /*
+   * L14 (bughunt 2026-11-L): etap cofnięty PO usunięciu zlecenia (`PATCH /stage`) — obiekt nadal jest
+   * „własny”, jeśli założyła go wygrana TEJ szansy (wpis `won` w dzienniku szansy z tym obiektem
+   * i dopiskiem „nowy obiekt”). Inaczej montaż nowego obiektu stawał się „zmianą” bez migawki.
+   */
+  const objectId = (object as { id?: unknown }).id;
+  if (typeof objectId !== "number") return false;
+  return !!db
+    .select({ id: schema.activityLog.id })
+    .from(schema.activityLog)
+    .where(
+      and(
+        eq(schema.activityLog.entityType, ENTITY),
+        eq(schema.activityLog.entityId, lead.id),
+        eq(schema.activityLog.action, "won"),
+        eq(schema.activityLog.objectId, objectId),
+        like(schema.activityLog.summary, "%, nowy obiekt%")
+      )
+    )
+    .get();
 }
 
 /**
@@ -2716,8 +2817,10 @@ function buildWinContext(user: User, lead: typeof schema.leads.$inferSelect, off
     if (!offers.some((o) => o.id === offerChoice)) throw new ApiError(400, `Oferta #${offerChoice} nie należy do tej szansy`);
     selectedOfferId = offerChoice;
   } else if (offerChoice === undefined) {
-    // Domyślnie wyłącznie oferta, którą da się wygrać (wysłana i ważna).
-    selectedOfferId = offers.find((o) => o.selectable)?.id ?? null;
+    // Domyślnie wyłącznie oferta, którą da się wygrać (wysłana i ważna). L8 (bughunt 2026-11-L): wybór
+    // tą samą regułą co kwota szansy z oferty (H1, `pickLeadOffer`); zaakceptowana/szkic nie są do wygrania.
+    const picked = pickLeadOffer(offers);
+    selectedOfferId = picked?.selectable ? picked.id : offers.find((o) => o.selectable)?.id ?? null;
   }
   const offer =
     selectedOfferId != null ? db.select().from(schema.offers).where(eq(schema.offers.id, selectedOfferId)).get() : undefined;
@@ -2742,14 +2845,19 @@ function buildWinContext(user: User, lead: typeof schema.leads.$inferSelect, off
     return (cands.length ? (typeof cands[cands.length - 1][0] === "boolean" ? false : "") : "") as WinValues[K];
   };
 
-  // Osoba kontaktowa: kontakty szansy i (zaufanego) kontrahenta, główna pierwsza.
+  // Osoba kontaktowa: kontakty szansy i (zaufanego) kontrahenta. K1 (bughunt 2026-11-K): najpierw osoba
+  // TEJ szansy (u stałego klienta każda budowa ma swoją), dopiero bez niej główny/najstarszy kontakt klienta.
   const contactConds: SQL[] = [eq(schema.contacts.leadId, lead.id)];
   if (tc) contactConds.push(eq(schema.contacts.contractorId, tc.id));
   const person = db
     .select()
     .from(schema.contacts)
     .where(and(eq(schema.contacts.active, true), or(...contactConds)))
-    .orderBy(desc(schema.contacts.isPrimary), asc(schema.contacts.id))
+    .orderBy(
+      sql`CASE WHEN ${schema.contacts.leadId} = ${lead.id} THEN 0 ELSE 1 END`,
+      desc(schema.contacts.isPrimary),
+      asc(schema.contacts.id)
+    )
     .get();
   const personSrc: WinSource = person?.leadId === lead.id ? "lead" : "contractor";
   const personName = person ? `${person.firstName} ${person.lastName}`.trim() : "";
@@ -2948,6 +3056,7 @@ function buildWinContext(user: User, lead: typeof schema.leads.$inferSelect, off
       required: gate.required,
       missing: gate.missing,
       missingItems: gate.missingItems,
+      subscriptionGate: gate.subscriptionGate,
       mode,
       changes,
       writeBlock: winWriteBlock(user, mode, object),
@@ -3140,6 +3249,7 @@ app.post("/:id{[0-9]+}/win", async (c) => {
     if (!has("contactEmail") && blank(values.contactEmail)) values.contactEmail = values.requesterEmail;
     // E-mail do faktur domyślnie = e-mail osoby kontaktowej/zlecającej (plan v2, „automat”).
     if (!has("payerInvoiceEmail") && blank(values.payerInvoiceEmail)) values.payerInvoiceEmail = values.requesterEmail;
+    values.noSubscription = b.noSubscription === true;   // T2-7: jawne „bez abonamentu” (tylko do bramki)
     const gate = winGate(lead, values, mode, new Set(Object.keys(b)));
     if (gate.missing.length) {
       throw new GateError(400, missingMessage(mode === "renewal" ? "Uzupełnij przed zmianą warunków" : "Uzupełnij przed wygraną", gate.missingItems), {
@@ -3161,9 +3271,37 @@ app.post("/:id{[0-9]+}/win", async (c) => {
       termDateError(values.installationStartDate, "Termin montażu", "start", today)
     );
     if (rangeErr) throw new ApiError(400, rangeErr);
+    /*
+     * S2-1/S2-6/S2-7 (test S2): kwota abonamentu poniżej 1 grosza NIGDY nie zapisuje się jako abonament.
+     *  - „bez abonamentu” + kwota < 0,01 (puste, 0, 0,004) → zlecenie bez kwoty (wcześniej 0,004 trafiało do zlecenia i obiektu);
+     *  - „bez abonamentu” + kwota ≥ 0,01 → wygrywa KWOTA (decyzja: wpisana liczba jest jawniejsza niż checkbox; arkusz i tak
+     *    odznacza checkbox po wpisaniu kwoty, więc sprzeczność przychodzi tylko z API) — dziennik bez „bez abonamentu”;
+     *  - bez „bez abonamentu”, kwota w (0; 0,01) → 400 z czytelnym tekstem (na nowym obiekcie bramkę wyżej zatrzymuje
+     *    już `WIN_MISSING: monthlyAmount`; tu zostaje obiekt z kartoteki, gdzie 0,004 dawało „zmianę” abonamentu).
+     */
+    {
+      const rawAmt = values.monthlyAmount;
+      const amt = rawAmt === null || rawAmt === undefined || rawAmt === "" ? null : strictNumber(rawAmt);
+      if (amt !== null && amt < 0.01) {
+        if (values.noSubscription === true) values.monthlyAmount = null;
+        else if (amt > 0) throw new ApiError(400, "Abonament: kwota poniżej 1 grosza — wpisz co najmniej 0,01 zł albo zostaw pole puste");
+      }
+    }
     if (values.cameraCount !== null && values.cameraCount !== undefined && values.cameraCount !== "") {
       const n = strictNumber(values.cameraCount);   // D5-4 (R6): `true` ≠ 1
       if (!Number.isInteger(n) || n < 0 || n > 10000) throw new ApiError(400, "Liczba kamer: 0–10000");
+    }
+    /*
+     * L12 (bughunt 2026-11-L): liczba kamer z arkusza = liczba w okresie kamer zakresu usług (nowy obiekt
+     * dostaje okresy z `objectServices`). Prefill budował okres z liczbą z szansy; body z samym
+     * `cameraCount` go nie poprawiało (front maskował to, dosyłając `objectServices`). Jak `serviceStartDate` wyżej.
+     */
+    if (has("cameraCount") && !has("objectServices") && Array.isArray(values.objectServices)) {
+      const rawCam = values.cameraCount;
+      const cam = rawCam === null || rawCam === undefined || rawCam === "" ? null : strictNumber(rawCam);
+      values.objectServices = (values.objectServices as WinValues["objectServices"]).map((r) =>
+        r.service === "kamery" ? { ...r, cameraCount: cam } : r
+      );
     }
     const override = parseChangesOverride(b.changes);
     const resumeOwn = resumesOwnObject(lead, ctx.object);
@@ -3244,7 +3382,23 @@ app.post("/:id{[0-9]+}/win", async (c) => {
     if (mode === "renewal") {
       if (!ctx.object || !changes) throw new ApiError(400, "Odnowienie wymaga obiektu z kartoteki — wskaż obiekt w szansie");
       if (lead.wonChanges) throw new ApiError(409, "Zmiana warunków z tej szansy jest już zapisana na obiekcie");
+      /*
+       * T1-Ś2 (ekipa L4): odnowienie z datą zmiany w przyszłości — to samo jawne potwierdzenie co „Wprowadź do
+       * kartoteki” zlecenia (`APPLY_BEFORE_EFFECTIVE` + `confirmEarly: true`, src/routes/orders.ts). Kwoty obiektu
+       * nie są okresowe: zapis dziś zmienia od razu kwoty abonamentu, koniec umowy i przedłuża okresy usług
+       * (także w analityce). Nowych usług ani kamer odnowienie nie dodaje (G7, 400 RENEWAL_NO_EXPANSION wyżej).
+       */
+      if (changes.effectiveDate > today && b.confirmEarly !== true) {
+        throw new GateError(
+          409,
+          `Nowe warunki obowiązują od ${plDate(changes.effectiveDate)} — zapisane dziś zmienią od razu kwoty abonamentu i koniec umowy w kartotece obiektu (także w analityce, przychód od dziś), a okresy usług (gdy przesuwa się koniec umowy) zostaną przedłużone już teraz; nowych usług ani kamer odnowienie nie dodaje. Zapisz odnowienie w tym dniu albo później — wcześniejszy zapis wymaga potwierdzenia`,
+          { code: "APPLY_BEFORE_EFFECTIVE", effectiveDate: changes.effectiveDate, changes }
+        );
+      }
       const objectId = ctx.object.id;
+      const rawMonths = values.contractLengthMonths;
+      const monthsNum = rawMonths === null || rawMonths === undefined || rawMonths === "" ? null : strictNumber(rawMonths);
+      const renewalMonths = monthsNum != null && Number.isInteger(monthsNum) && monthsNum > 0 ? monthsNum : null;
       const result = db.transaction((tx) => {
         // W2-2 (R3): stan szansy i obiektu ponownie W TRANSAKCJI — dwie równoległe wygrane
         // (dwa urządzenia, podwójny klik) przeszłyby kontrolę sprzed `await body(c)`.
@@ -3270,6 +3424,9 @@ app.post("/:id{[0-9]+}/win", async (c) => {
             wonChanges: JSON.stringify(changes),
             // QA W5 (B5): wygrana kwota (stan „po zmianie” — łącznie z GI/OFI) zamiast szacunku.
             ...(wonMonthly(changes.after) != null ? { estimatedMonthly: wonMonthly(changes.after) } : {}),
+            // L10 (bughunt 2026-11-L): R9 (ADV3-7) także przy odnowieniu — długość umowy z arkusza
+            // zostaje na szansie, gdy była pusta (po wygranej pole jest zamrożone).
+            ...(lead.contractMonths == null && renewalMonths != null ? { contractMonths: renewalMonths } : {}),
             updatedBy: user?.id ?? null,
             updatedAt: sql`(datetime('now'))`,
           })
@@ -3460,6 +3617,7 @@ app.post("/:id{[0-9]+}/win", async (c) => {
           .run();
       }
 
+      const explicitNoSubscription = values.noSubscription === true && core.createdObject && !(Number(input.monthlyAmount) >= 0.01);
       tx.update(schema.leads)
         .set({
           stage: "wygrany",
@@ -3472,6 +3630,9 @@ app.post("/:id{[0-9]+}/win", async (c) => {
           // QA W5 (B5): abonament szansy = wygrana łączna kwota ze zlecenia (z GI/OFI) — KPI,
           // lejek i karta widzą kwotę wygranej, a nie szacunek (albo puste pole).
           ...(input.monthlyAmount != null && input.monthlyAmount > 0 ? { estimatedMonthly: input.monthlyAmount } : {}),
+          // S-2 (test T3-S): jawne „bez abonamentu” na nowym obiekcie = wygrana abonamentu 0 (KPI „Wygrane”, lejek,
+          // analityka handlowców) — szacunek szansy nie może się już liczyć jako wygrany abonament.
+          ...(explicitNoSubscription ? { estimatedMonthly: 0 } : {}),
           // R9 (ADV3-7): długość umowy podana dopiero w arkuszu wygranej zostaje też na szansie
           // (pole jest po wygranej zamrożone — bez tego „Edytuj szansę” pokazywało puste).
           ...(lead.contractMonths == null && input.contractLengthMonths != null && input.contractLengthMonths > 0
@@ -3500,10 +3661,16 @@ app.post("/:id{[0-9]+}/win", async (c) => {
         objectId: core.objectId,
         user,
         action: "won",
+        // S2-5 (test S2): „bez abonamentu” zeruje szacunek szansy — poprzedni szacunek zostaje w TYM wpisie
+        // (field/oldValue, bez migracji), żeby cofnięcie wygranej (`restoreEstimateAfterUnwin`) mogło go odtworzyć.
+        ...(explicitNoSubscription
+          ? { field: WON_ESTIMATE_FIELD, oldValue: lead.estimatedMonthly ?? null, newValue: 0 }
+          : {}),
         summary:
           `Szansa wygrana: „${lead.title}” → zlecenie ${core.orderNumber}` +
           (ctx.offer ? ` (oferta ${ctx.offer.number})` : " (bez oferty)") +
-          (core.createdObject ? ", nowy obiekt" : ", istniejący obiekt"),
+          (core.createdObject ? ", nowy obiekt" : ", istniejący obiekt") +
+          (explicitNoSubscription ? ", bez abonamentu" : ""),
       });
 
       // Wybrana oferta → zaakceptowana (+ szkic WZ jak przy dawnej akceptacji).
@@ -3553,6 +3720,8 @@ app.post("/:id{[0-9]+}/win", async (c) => {
         closedOfferIds,
         warehouseDocId,
         reactivatedContractor,
+        // S-1 (test T3-S): ostrzeżenia z zakładania zlecenia (np. GI obok innych usług bez kwoty „w tym GI”) — arkusz je pokazuje.
+        warnings: core.warnings,
       };
     });
 

@@ -385,7 +385,7 @@ app.get("/pick", (c) => {
 });
 
 // Get contractor by ID
-app.get("/:id", async (c) => {
+app.get("/:id{[0-9]+}", async (c) => {
   const id = parseInt(c.req.param("id"));
 
   const contractor = await db
@@ -517,7 +517,7 @@ app.post("/", async (c) => {
 });
 
 // Update contractor
-app.put("/:id", async (c) => {
+app.put("/:id{[0-9]+}", async (c) => {
   const id = parseInt(c.req.param("id"));
   const body = await c.req.json<Partial<ContractorInput>>();
 
@@ -594,7 +594,7 @@ app.put("/:id", async (c) => {
 });
 
 // Delete contractor
-app.delete("/:id", (c) => {
+app.delete("/:id{[0-9]+}", (c) => {
   const id = parseInt(c.req.param("id"));
 
   // Has-children check + delete w jednej synchronicznej transakcji — są atomowe

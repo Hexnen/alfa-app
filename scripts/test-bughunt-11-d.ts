@@ -235,6 +235,39 @@ try {
     ok("D1: kopia — sam widok nie zapisuje w żadnym projekcie", bad.length === 0, bad);
   }
 
+  // --- D3 (T3-7): kopie automatyczne rozpoznawane po znaczniku w `data`, nie po prefiksie nazwy
+  {
+    const [sp] = db.insert(schema.monitoringProjects).values({ name: `${PREFIX} wersje D3` }).returning({ id: schema.monitoringProjects.id }).all();
+    const sid = sp.id;
+    const data = JSON.stringify({ info: "stan D3", cameras: [cam("c1", 1)] });
+    const manual = await call("POST", `/${sid}/snapshots`, { name: "Moja wersja przed scaleniem — WAŻNA, nie kasować", data });
+    ok("D3 T3-7: ręczna wersja z nazwą jak kopia → 201, auto=false", manual.status === 201 && (manual.json.data as { auto?: boolean })?.auto === false, manual);
+    const manualId = (manual.json.data as { id: number }).id;
+    const autoIds: number[] = [];
+    for (let i = 0; i < 23; i++) {
+      const r = await call("POST", `/${sid}/snapshots`, { name: `Moja wersja przed scaleniem (${i})`, data, auto: true });
+      autoIds.push((r.json.data as { id: number })?.id);
+    }
+    const list = await call("GET", `/${sid}/snapshots`);
+    const rows = (list.json.data ?? []) as unknown as { id: number; name: string; auto: boolean }[];
+    ok("D3 T3-7: po 23 kopiach automatycznych ręczna „jak kopia” nadal jest", rows.some((r) => r.id === manualId), rows.length);
+    ok("D3 T3-7: … i lista nie oznacza jej jako automatycznej", rows.find((r) => r.id === manualId)?.auto === false);
+    ok("D3 T3-7: automatycznych 20 (rotacja), najstarsze 3 usunięte", rows.filter((r) => r.auto).length === 20 && !autoIds.slice(0, 3).some((id) => rows.some((r) => r.id === id)), rows.filter((r) => r.auto).length);
+    const full = await call("GET", `/snapshots/${autoIds[22]}`);
+    const fd = full.json.data as { data: string; auto?: boolean };
+    ok("D3 T3-7: GET kopii zwraca stan BEZ znacznika (identyczny z zapisanym)", fd?.data === sanitizeProjectStateJson(data) && fd?.auto === true, fd?.data?.slice(0, 80));
+    const raw = db.select({ data: schema.monitoringSnapshots.data }).from(schema.monitoringSnapshots).where(eq(schema.monitoringSnapshots.id, autoIds[22])).get()!;
+    ok("D3 T3-7: w bazie znacznik na początku `data`", raw.data.startsWith('{"__autoSnapshot":1,'), raw.data.slice(0, 40));
+    const ren = await call("PUT", `/snapshots/${autoIds[22]}`, { name: "Po spotkaniu" });
+    const list2 = (await call("GET", `/${sid}/snapshots`)).json.data as unknown as { id: number; auto: boolean }[];
+    const raw2 = db.select({ data: schema.monitoringSnapshots.data }).from(schema.monitoringSnapshots).where(eq(schema.monitoringSnapshots.id, autoIds[22])).get()!;
+    ok("D3 T3-7: zmiana nazwy kopii → wersja ręczna (znacznik zdjęty, treść ta sama)", ren.status === 200 && list2.find((r) => r.id === autoIds[22])?.auto === false && raw2.data === sanitizeProjectStateJson(data), raw2.data.slice(0, 40));
+    const empty = await call("POST", `/${sid}/snapshots`, { name: "Wersja innej osoby sprzed nadpisania (pusta)", data: "{}", auto: true });
+    const fe = (await call("GET", `/snapshots/${(empty.json.data as { id: number }).id}`)).json.data as { data: string };
+    ok("D3 T3-7: pusty stan z kopią automatyczną → GET zwraca zapisany stan", empty.status === 201 && fe?.data === sanitizeProjectStateJson("{}"), fe?.data);
+    db.delete(schema.monitoringSnapshots).where(eq(schema.monitoringSnapshots.projectId, sid)).run();
+  }
+
   // --- dostęp bez zmian: nieistniejący projekt
   const nf = await call("PUT", `/999999999/data?base=${vNow}`, { info: "x" });
   ok("PUT na nieistniejący projekt → 404", nf.status === 404, nf);

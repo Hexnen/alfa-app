@@ -25,6 +25,17 @@ import { wonMonthlyGain } from "../src/lib/abonament-split.js";
 import type { PermissionMap } from "../src/lib/auth/permissions.js";
 import type { User } from "../src/db/schema.js";
 
+/**
+ * Ekipa L4 (T1-Ś2): odnowienie z datą zmiany w przyszłości wymaga jawnego `confirmEarly: true` (409 APPLY_BEFORE_EFFECTIVE).
+ * Fikstury tego pliku używają przyszłych dat startu — każdy POST …/win dostaje potwierdzenie (w trybie zlecenia pole jest ignorowane).
+ */
+function withConfirmEarly(method: string, path: string, body: unknown): unknown {
+  return method === "POST" && /\/win$/.test(path) && body && typeof body === "object" && !Array.isArray(body) && !("confirmEarly" in body)
+    ? { confirmEarly: true, ...(body as Record<string, unknown>) }
+    : body;
+}
+
+
 let failures = 0;
 function ok(label: string, cond: boolean, extra?: unknown) {
   console.log(`${cond ? "OK  " : "FAIL"} ${label}${cond ? "" : `\n     got: ${JSON.stringify(extra)?.slice(0, 1400)}`}`);
@@ -59,7 +70,7 @@ function clientFor(user: User) {
   return async (method: string, path: string, body?: unknown): Promise<Res> => {
     const res = await app.request(`/api${path}`, {
       method,
-      ...(body !== undefined ? { body: JSON.stringify(body), headers: { "Content-Type": "application/json" } } : {}),
+      ...(body !== undefined ? { body: JSON.stringify(withConfirmEarly(method, path, body)), headers: { "Content-Type": "application/json" } } : {}),
     });
     const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
     return { status: res.status, ...(json ?? {}) } as Res;
@@ -221,8 +232,11 @@ async function main() {
     const rida = rqa.data?.request?.id as number;
     const evA = requestRow(rida)?.eventId ?? null;
     const t1 = await T("POST", `/monitoring/lead-requests/${rida}/project`, {});
-    ok("J11a: projekt z prośby → prośba done i zadanie technika od razu „done”", rqa.status === 201 && t1.status === 201 && t1.data?.request?.status === "done" && evA != null && eventRow(evA)?.status === "done",
-      { rq: rqa.status, t1: t1.status, ev: evA != null ? eventRow(evA)?.status : null });
+    // K4 (ekipa K2): samo założenie projektu zostawia prośbę i zadanie otwarte; „gotowe” (…/done) zamyka oba od razu.
+    const evOpen = evA != null ? eventRow(evA)?.status : null;
+    const t1d = await T("POST", `/monitoring/lead-requests/${rida}/done`, { force: true });
+    ok("J11a: projekt z prośby → pending i zadanie otwarte; „gotowe” → prośba done i zadanie technika od razu „done”", rqa.status === 201 && t1.status === 201 && t1.data?.request?.status === "pending" && evOpen !== "done" && t1d.status === 200 && t1d.data?.request?.status === "done" && evA != null && eventRow(evA)?.status === "done",
+      { rq: rqa.status, t1: t1.status, evOpen, t1d: t1d.status, ev: evA != null ? eventRow(evA)?.status : null });
 
     // (b) zadanie anulowane w kalendarzu → lista technika nie pokazuje prośby jako „pending”
     const lb = readyLead("J11b");

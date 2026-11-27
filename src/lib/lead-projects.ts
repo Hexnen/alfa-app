@@ -130,6 +130,25 @@ function userLabels(dbx: DbOrTx, ids: (number | null | undefined)[]): Map<number
 }
 
 /** Skróty projektów (kolejność wejścia zachowana). */
+/**
+ * K5 (bughunt 2026-11-K): odmiana „1 kamera / 2–4 kamery / 5 kamer” (22 kamery, 12 kamer) — wspólna dla
+ * tekstów widocznych dla klienta (uwagi oferty z projektu). Implementacja w `./pl-plural.ts` (bez zależności,
+ * żeby renderer oferty monitoringu i maile nie ciągnęły bazy). Lustro `camerasCount` na froncie.
+ */
+export { camerasPl } from "./pl-plural.js";
+
+/**
+ * K11 (bughunt 2026-11-K): znaczniki czasu projektu zawsze w ISO (`…T…Z`). Wiersze założone przed
+ * poprawką mają format SQLite („2026-11-26 20:21:20”, UTC) — w odpowiedziach zamieniamy go na ISO,
+ * żeby klient nie porównywał/nie parsował dwóch formatów (przeglądarka czyta format SQLite jako czas lokalny).
+ */
+export function isoStamp(s: string): string;
+export function isoStamp(s: string | null): string | null;
+export function isoStamp(s: string | null): string | null {
+  if (s == null) return s;
+  return /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(s) ? `${s.replace(" ", "T")}Z` : s;
+}
+
 export function projectSummaries(dbx: DbOrTx, projects: MonitoringProject[]): LeadProjectSummary[] {
   if (!projects.length) return [];
   const ids = projects.map((p) => p.id);
@@ -162,8 +181,8 @@ export function projectSummaries(dbx: DbOrTx, projects: MonitoringProject[]): Le
     ...projectStats(p.data),
     hasThumbnail: withPhoto.has(p.id),
     designerUrl: `/monitoring/designer.html?id=${p.id}`,
-    createdAt: p.createdAt,
-    updatedAt: p.updatedAt,
+    createdAt: isoStamp(p.createdAt),
+    updatedAt: isoStamp(p.updatedAt),
     createdBy: p.createdBy != null ? { id: p.createdBy, name: labels.get(p.createdBy) ?? `#${p.createdBy}` } : null,
     offers: offers.filter((o) => o.pid === p.id).map((o) => ({ id: o.id, number: o.number, status: o.status })),
   }));
@@ -294,6 +313,7 @@ export function createProjectForLead(
       .all().length;
     name = existing > 0 ? `${pre.baseName} — wariant ${existing + 1}` : pre.baseName;
   }
+  const now = new Date().toISOString();
   return tx
     .insert(schema.monitoringProjects)
     .values({
@@ -304,6 +324,9 @@ export function createProjectForLead(
       leadId: lead.id,
       createdBy: user.id,
       data: pre.data,
+      // K11: ISO jak każdy późniejszy zapis (domyślne `datetime('now')` dawało inny format)
+      createdAt: now,
+      updatedAt: now,
     })
     .returning()
     .get();
@@ -324,6 +347,27 @@ export interface LeadProjectRequestJson {
   requestedBy: { id: number; name: string } | null;
   createdAt: string;
   doneAt: string | null;
+  /**
+   * T2-6 (ekipa T2): dlaczego prośba jest `cancelled` — handlowiec ma to widzieć, a nie ciche „cancelled”.
+   * `task_deleted` / `task_cancelled`: technik (kalendarz techniczny) usunął albo anulował zadanie prośby
+   * (zamyka je kalendarz/reconcile, `done_by` puste); `withdrawn`: zamknął ją użytkownik (wycofanie handlowca,
+   * wygrana szansy). Dla innych statusów `null`.
+   */
+  cancelReason: "task_deleted" | "task_cancelled" | "withdrawn" | null;
+}
+
+/** T2-6: powód zamknięcia anulowanej prośby (patrz `LeadProjectRequestJson.cancelReason`). */
+function requestCancelReason(dbx: DbOrTx, r: LeadProjectRequest): LeadProjectRequestJson["cancelReason"] {
+  if (r.status !== "cancelled") return null;
+  if (r.doneBy != null) return "withdrawn";
+  if (r.eventId == null) return "task_deleted";
+  const ev = dbx
+    .select({ deletedAt: schema.calendarEvents.deletedAt, status: schema.calendarEvents.status })
+    .from(schema.calendarEvents)
+    .where(eq(schema.calendarEvents.id, r.eventId))
+    .get();
+  if (!ev || ev.deletedAt != null) return "task_deleted";
+  return ev.status === "cancelled" ? "task_cancelled" : "task_deleted";
 }
 
 export function requestJsons(dbx: DbOrTx, rows: LeadProjectRequest[]): LeadProjectRequestJson[] {
@@ -339,6 +383,7 @@ export function requestJsons(dbx: DbOrTx, rows: LeadProjectRequest[]): LeadProje
     requestedBy: r.requestedBy != null ? { id: r.requestedBy, name: labels.get(r.requestedBy) ?? `#${r.requestedBy}` } : null,
     createdAt: r.createdAt,
     doneAt: r.doneAt,
+    cancelReason: requestCancelReason(dbx, r),
   }));
 }
 
@@ -633,6 +678,25 @@ export function reconcileLeadProjectRequests(
     // R7 (ADV2B-5): kalendarz usuwa wydarzenie MIĘKKO (`deleted_at`) — to też „zadanie usunięte”.
     const evGone = !ev || ev.deletedAt != null;
     if (req.status === "pending") {
+      // K4 (bughunt 2026-11-K): prośba z podpiętym projektem czeka na „Gotowe” technika. Zamknięcie jej
+      // zadania w kalendarzu („zrobione”) to też jawne oznaczenie — prośba przechodzi w `done`.
+      if (!evGone && ev!.status === "done" && req.projectId != null) {
+        tx.update(schema.leadProjectRequests)
+          .set({ status: "done", doneAt: now })
+          .where(eq(schema.leadProjectRequests.id, req.id))
+          .run();
+        logActivity(tx, {
+          entityType: "lead",
+          entityId: leadId,
+          user: null,
+          action: "updated",
+          field: "project_request",
+          oldValue: "pending",
+          newValue: "done",
+          summary: "Projekt CCTV gotowy — technik zamknął zadanie w kalendarzu technicznym",
+        });
+        continue;
+      }
       if (!evGone && ev!.status !== "cancelled") continue;
       tx.update(schema.leadProjectRequests)
         .set({ status: "cancelled", doneBy: null, doneAt: now })
@@ -658,6 +722,8 @@ export function reconcileLeadProjectRequests(
     // R7 (ADV2B-12): domykamy zadanie tylko RAZ po oznaczeniu prośby jako zrobionej. Jeśli po `doneAt`
     // zadanie już raz przeszło w `done` (dziennik wydarzenia), a teraz jest otwarte — technik świadomie
     // otworzył je ponownie (poprawki projektu); odczyt karty/listy nie może go zamykać na siłę.
+    // L7 (bughunt 2026-11-L): KAŻDA zmiana statusu zadania po `doneAt` (także ponowne otwarcie zadania,
+    // które technik zamknął PRZED podpięciem projektu) to stan nowszy niż oznaczenie prośby — nie nadpisujemy.
     const doneSince = (req.doneAt ?? "").replace("T", " ").slice(0, 19);
     const closedOnce = tx
       .select({ id: schema.activityLog.id })
@@ -667,7 +733,6 @@ export function reconcileLeadProjectRequests(
           eq(schema.activityLog.entityType, "calendar_event"),
           eq(schema.activityLog.entityId, ev!.id),
           eq(schema.activityLog.field, "status"),
-          eq(schema.activityLog.newValue, "done"),
           gte(schema.activityLog.createdAt, doneSince)
         )
       )

@@ -189,6 +189,23 @@ export function activeServiceFlagsOf(
   return { ...flags, cameraCount };
 }
 
+/**
+ * Flagi „na dziś” tak, jak liczy je CACHE obiektu na liście i w API (`cacheFlagsFromServices`
+ * w src/lib/object-services.ts, I6): gdy obiekt ma już okres TRWAJĄCY, okresy zaplanowane
+ * (start > dziś) nie wchodzą do flag ani do liczby kamer; obiekt bez trwającego okresu liczy
+ * wszystkie niezakończone (D2 — nowy obiekt nie znika przed startem). `planned` = okresy
+ * zaplanowane pominięte w tym rachunku — karta obiektu pokazuje je osobno („od 01.03.2027: +2 kamery”).
+ */
+export function currentServiceFlagsOf<P extends ObjectServicePeriod>(
+  periods: readonly P[],
+  today: string = todayIsoLocal()
+): { flags: ReturnType<typeof activeServiceFlagsOf>; planned: P[] } {
+  const notEnded = periods.filter((p) => !isServicePeriodEnded(p, today));
+  const running = notEnded.filter((p) => !isServicePeriodPlanned(p, today));
+  if (running.length === 0) return { flags: activeServiceFlagsOf(notEnded, today), planned: [] };
+  return { flags: activeServiceFlagsOf(running, today), planned: notEnded.filter((p) => isServicePeriodPlanned(p, today)) };
+}
+
 export const installationTypeLabels: Record<string, string> = {
   new: "Nowa instalacja",
   takeover: "Przejęcie",

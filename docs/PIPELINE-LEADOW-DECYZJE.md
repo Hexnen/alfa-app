@@ -45,3 +45,18 @@ Analizy: `docs/PIPELINE-LEADOW-ANALIZA-A.md` (stan pipeline'u), `docs/PIPELINE-L
 ## Otwarte (czekają na właściciela)
 1. Agencje (GLOK, NOW-BUD): kto jest klientem szansy przy ich obiektach — agencja (płatnik w kartotece) czy firma na obiekcie? Właściciel: „nie wiem” (2026-11-26). Do czasu decyzji: klient szansy = kontrahent-płatnik obiektu z kartoteki, bez specjalnej obsługi agencji.
 Pytania szczegółowe: `ADWERSARZ-2` (12), `ANALIZA-D1` §7, `ANALIZA-D2`.
+
+## 2026-11-27 — poluzowanie bramek (decyzja właściciela po bughuncie K)
+
+- Etap „Kontakt”: osobie kontaktowej wystarczy telefon **albo** e-mail (było: oba).
+- Etap „Wizja”: wystarczy pinezka **albo** adres (było: oba; dotyczy nowego obiektu — przy obiekcie z kartoteki tak było już wcześniej).
+- Twarde wymagania zostają na wygranej: e-mail do faktur, kontakt na obiekcie z telefonem, adres obiektu w arkuszu wygranej.
+- Kod: `src/lib/lead-readiness.ts` (etapy `kontakt`, `wizja`); testy: `test-pipeline-faza2-readiness` 2e, `test-leads` sekcja 4 i W3.
+
+## 2026-11-27 — decyzje właściciela po testach na dev
+
+1. **Sam montaż kamer na nowym obiekcie** wymaga jawnego „bez abonamentu” w arkuszu wygranej — zostaje (tak).
+2. **Płatnik inny niż właściciel obiektu** — bez osobnego pola płatnika, nic nie zmieniamy (nie).
+3. **Formularz `/orders/formularz`** ma wspierać także rozszerzenie usługi na istniejącym obiekcie (wybór obiektu z kartoteki), nie tylko nowy obiekt. — *zrobione (Ekipa F, docs/BUGHUNT-2026-11-NAPRAWY-2.md „Ekipa F”): przełącznik „Nowy obiekt / Rozszerzenie usługi”, podpowiedź duplikatu.*
+4. **Designer monitoringu tylko na PC** — bez dostosowania do telefonu; na wąskim ekranie komunikat, że designer działa na komputerze.
+5. **Podwójny komplet kamer perymetru** (dwie osoby układają ten sam obszar bez łączności) — nie blokujemy, pokazujemy ostrzeżenie.

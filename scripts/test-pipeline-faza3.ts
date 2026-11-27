@@ -511,8 +511,11 @@ try {
   const attachOther = await T("POST", `/monitoring/lead-requests/${reqId}/project`, { projectId: PB });
   ok("4o: technik: podpięcie projektu innej szansy → 409 PROJECT_OF_OTHER_LEAD", attachOther.status === 409 && attachOther.code === "PROJECT_OF_OTHER_LEAD", attachOther);
   const made = await T("POST", `/monitoring/lead-requests/${reqId}/project`, {});
-  ok("4p: technik zakłada projekt z prośby → 201, prośba done", made.status === 201 && made.data?.request?.status === "done" && made.data?.project?.leadId === leadR.id, made);
+  // K4 (ekipa K2): założenie projektu nie zamyka prośby — prośba `pending` z projektem do jawnego „gotowe” (…/done).
+  ok("4p: technik zakłada projekt z prośby → 201, prośba pending z projektem (K4)", made.status === 201 && made.data?.request?.status === "pending" && made.data?.request?.projectId === made.data?.project?.id && made.data?.project?.leadId === leadR.id, made);
   const PR = made.data?.project?.id as number;
+  const markDone = await T("POST", `/monitoring/lead-requests/${reqId}/done`, { force: true });
+  ok("4p2: technik oznacza (pusty) projekt jako gotowy (force) → 200, prośba done", markDone.status === 200 && markDone.data?.request?.status === "done", markDone);
   ok("4q: projekt z prośby: created_by = technik", projRow(PR)?.createdBy === userT.id);
   const gp2 = await A("GET", `/leads/${leadR.id}/projects`);
   ok("4r: karta szansy: prośba done + projekt technika na liście (A ma do niego dostęp)",

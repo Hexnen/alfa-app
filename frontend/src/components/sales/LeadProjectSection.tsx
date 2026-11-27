@@ -58,7 +58,7 @@ import {
   type ReadinessItem,
 } from "@/lib/api";
 import { OFFER_STATUS_META } from "@/components/offers/offersShared";
-import { pillClass } from "@/lib/calendar-labels";
+import { pillClass, camerasCount } from "@/lib/calendar-labels";
 import { cn, formatDate } from "@/lib/utils";
 import { WarningsList } from "@/components/ui/warnings-list";
 import { ReadinessField } from "./ReadinessField";
@@ -81,7 +81,14 @@ function inDays(n: number): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
-const kamer = (n: number) => (n === 1 ? "1 kamera" : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20) ? `${n} kamery` : `${n} kamer`);
+/** K5: wspólny helper liczebników (`camerasCount`, calendar-labels). */
+const kamer = camerasCount;
+
+/** T2-9: „1 słup / 2–4 słupy/maszty / 5 słupów/masztów” (reguła jak `camerasCount`). */
+function polesPl(n: number): string {
+  const f = new Intl.PluralRules("pl-PL").select(n);
+  return f === "one" ? "słup" : f === "few" ? "słupy/maszty" : "słupów/masztów";
+}
 
 export function LeadProjectSection({
   lead,
@@ -124,11 +131,16 @@ export function LeadProjectSection({
   }, [load, lead.updatedAt, lead.readiness?.done]);
 
   const closed = lead.stage === "przegrany";
+  /** Kontrakt ekipy L: prośba o projekt na wygranej → 409 `LEAD_CLOSED` — przycisku nie pokazujemy. */
+  const won = lead.stage === "wygrany" || lead.orderId != null;
   const ready = data?.readiness.ready ?? false;
   const missingItems = data?.readiness.missingItems ?? [];
   const projects = data?.projects ?? [];
   const req = data?.request ?? null;
   const pending = req?.status === "pending";
+  /** T2-6: technik usunął/anulował zadanie prośby — prośba zamknięta bez projektu „gotowego”; handlowiec ma to widzieć. */
+  const reqReason = (req as (typeof req & { cancelReason?: string | null }) | null)?.cancelReason ?? null;
+  const taskGone = req?.status === "cancelled" && (reqReason === "task_deleted" || reqReason === "task_cancelled");
 
   const openDesigner = (p: { id: number }) => {
     window.location.assign(leadDesignerHref(p.id, lead.id));
@@ -198,7 +210,7 @@ export function LeadProjectSection({
         {busy === "create" ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : projects.length ? <Plus className="mr-1.5 h-4 w-4" /> : <PencilRuler className="mr-1.5 h-4 w-4" />}
         {projects.length ? "Wariant projektu" : "Nowy projekt"}
       </Button>
-      {!pending && (
+      {!pending && !won && (
         <Button
           className={cn(BTN_H, "order-1 md:order-2")}
           variant="outline"
@@ -231,12 +243,21 @@ export function LeadProjectSection({
             {pending ? <Clock className="mt-0.5 h-4 w-4 shrink-0" /> : <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />}
             <span className="min-w-0">
               <span className="block font-medium">
+                {/* K4 (ekipa K2): projekt podpięty, ale technik go jeszcze nie oznaczył jako gotowy → „w przygotowaniu”. */}
                 {pending
-                  ? `Projekt zlecony technikowi${req.dueDate ? ` · termin ${formatDate(req.dueDate)}` : ""}`
+                  ? req.projectId != null
+                    ? `Projekt w przygotowaniu u technika${req.dueDate ? ` · termin ${formatDate(req.dueDate)}` : ""}`
+                    : `Projekt zlecony technikowi${req.dueDate ? ` · termin ${formatDate(req.dueDate)}` : ""}`
                   : `Technik przygotował projekt${req.doneAt ? ` (${formatDate(req.doneAt)})` : ""}`}
               </span>
               {req.note && <span className="block break-words text-xs opacity-90">„{req.note}”</span>}
-              {pending && <span className="block text-xs opacity-80">Gdy technik podepnie projekt, pojawi się na liście niżej.</span>}
+              {pending && (
+                <span className="block text-xs opacity-80" data-testid="lead-project-request-hint">
+                  {req.projectId != null
+                    ? "Technik pracuje nad projektem (na liście niżej) — gdy oznaczy go jako gotowy, zobaczysz to tutaj."
+                    : "Gdy technik podepnie projekt, pojawi się na liście niżej."}
+                </span>
+              )}
             </span>
           </span>
           {pending && editable && (
@@ -255,6 +276,26 @@ export function LeadProjectSection({
         </div>
       )}
 
+      {taskGone && req && !won && (
+        <div
+          className="flex items-start gap-1.5 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
+          role="status"
+          data-testid="lead-project-request-task-gone"
+        >
+          <Wrench className="mt-0.5 h-4 w-4 shrink-0" />
+          <span className="min-w-0">
+            <span className="block font-medium">
+              {reqReason === "task_cancelled" ? "Technik anulował zadanie" : "Technik usunął zadanie"} — prośba o projekt zamknięta
+              {req.doneAt ? ` (${formatDate(req.doneAt)})` : ""}
+            </span>
+            <span className="block text-xs opacity-90">
+              {req.projectId != null ? "Projekt, który zaczął, zostaje na liście niżej. " : ""}
+              Możesz poprosić technika ponownie przyciskiem „Poproś technika o projekt”.
+            </span>
+          </span>
+        </div>
+      )}
+
       {/* --- Lista projektów --- */}
       {projects.length > 0 && (
         <ul className="space-y-2" data-testid="lead-project-list">
@@ -262,6 +303,7 @@ export function LeadProjectSection({
             <ProjectRow
               key={p.id}
               project={p}
+              drafting={pending && req?.projectId === p.id}
               editable={editable && !closed}
               onOpen={() => openDesigner(p)}
               onOffer={() => setOfferFor(p)}
@@ -358,12 +400,15 @@ export function LeadProjectSection({
 
 function ProjectRow({
   project: p,
+  drafting = false,
   editable,
   onOpen,
   onOffer,
   onOpenOffer,
 }: {
   project: LeadProjectSummary;
+  /** K4 (ekipa K2): projekt z prośby, którego technik jeszcze nie oznaczył jako gotowy. */
+  drafting?: boolean;
   editable: boolean;
   onOpen: () => void;
   onOffer: () => void;
@@ -372,7 +417,7 @@ function ProjectRow({
   const [thumbOk, setThumbOk] = useState(true);
   const types = (Object.entries(p.camerasByType) as [LeadProjectCameraType, number][]).filter(([, n]) => n > 0);
   const facts = [
-    p.poles ? `${p.poles} ${p.poles === 1 ? "słup" : "słupy/maszty"}` : null,
+    p.poles ? `${p.poles} ${polesPl(p.poles)}` : null,
     p.cableM ? `${p.cableM} m kabla` : null,
     p.points.nvr ? `NVR ${p.points.nvr}` : null,
     p.points.szlaban ? `szlaban ${p.points.szlaban}` : null,
@@ -403,6 +448,11 @@ function ProjectRow({
           <p className="truncate text-sm font-medium" title={p.name}>
             {p.name}
           </p>
+          {drafting && (
+            <p className="text-[11px] font-medium text-sky-700 dark:text-sky-300" data-testid={`lead-project-drafting-${p.id}`}>
+              w przygotowaniu u technika
+            </p>
+          )}
           <p className="text-xs">
             <span className="font-semibold tabular-nums">{kamer(p.cameras)}</span>
             {types.length > 0 && (

@@ -65,6 +65,72 @@ async function fetchOrOffline(input: string, init?: RequestInit): Promise<Respon
   }
 }
 
+/*
+ * K2 + kontrakt ekipy L (bughunt 2026-11-K): JEDNO miejsce, które zamienia błąd API na czytelny polski
+ * komunikat. Zasada: konkretny polski komunikat z serwera wygrywa (mówi, co się stało z TYM rekordem);
+ * tabela kodów działa, gdy serwer nie dał komunikatu albo dał go po angielsku (stare ścieżki zlecenia),
+ * a znane angielskie zdania mają polskie odpowiedniki. Nieznane angielskie zdanie nie trafia do UI —
+ * dostaje ogólny polski komunikat z kodem/statusem (oryginał zostaje w `rawMessage` błędu).
+ */
+export const API_ERROR_TEXT: Record<string, string> = {
+  ORDER_PAYER_NOT_OWNER:
+    "Płatnik zlecenia musi być właścicielem obiektu — zmień płatnika i obiekt razem albo wybierz obiekt tego płatnika.",
+  LEAD_CLOSED: "Szansa jest już zamknięta (wygrana albo przegrana) — tej akcji nie wykonuje się na zamkniętej szansie.",
+  CONTRACTOR_NIP_EXISTS:
+    "Kontrahent z tym NIP-em jest już w kartotece — wybierz go przyciskiem „Użyj tego” przy polu NIP.",
+  ORDER_CANCELLED: "Zlecenie jest anulowane — jego zmian nie wprowadza się do kartoteki.",
+  VERSION_CONFLICT: "Ktoś inny zmienił ten rekord w międzyczasie — odśwież i wprowadź zmianę ponownie.",
+  REQUEST_CANCELLED: "Prośba o projekt jest już zamknięta.",
+  REQUEST_DONE: "Prośba o projekt jest już zrealizowana.",
+  REQUEST_HAS_PROJECT: "Do tej prośby jest już podpięty projekt — otwórz go albo oznacz jako gotowy.",
+  REQUEST_NO_PROJECT: "Najpierw załóż albo podepnij projekt — dopiero wtedy można go oznaczyć jako gotowy.",
+  PROJECT_EMPTY: "Projekt jest pusty (bez kamer i elementów) — dorysuj go albo potwierdź, że ma zostać przekazany pusty.",
+  NETWORK: "Brak połączenia z serwerem — sprawdź internet i spróbuj ponownie.",
+};
+
+const API_ERROR_ENGLISH: [RegExp, string][] = [
+  [/^Contractor with this NIP already exists/i, API_ERROR_TEXT.CONTRACTOR_NIP_EXISTS],
+  [/^Either select an existing contractor or create a new one/i, "Wybierz kontrahenta z kartoteki albo zaznacz założenie nowego."],
+  [/^Either select an existing object or create a new one/i, "Wybierz obiekt z kartoteki albo zaznacz założenie nowego."],
+  [/^Installation type is required/i, "Przy zakładaniu obiektu podaj typ instalacji (nowa albo przejęcie)."],
+  [/^Contractor ID is required/i, "Wybierz kontrahenta (płatnika) z kartoteki."],
+  [/^Selected contractor not found/i, "Wybrany kontrahent nie istnieje (mógł zostać usunięty) — wybierz go ponownie."],
+  [/^Object ID is required/i, "Wybierz obiekt z kartoteki."],
+  [/^Selected object not found/i, "Wybrany obiekt nie istnieje (mógł zostać usunięty) — wybierz go ponownie."],
+  [/^Order not found/i, "Zlecenie nie istnieje (mogło zostać usunięte) — odśwież listę."],
+  [/^Failed to create order/i, "Nie udało się utworzyć zlecenia — spróbuj ponownie za chwilę."],
+  [/^Missing expectedUpdatedAt/i, "Brak znacznika wersji zlecenia — odśwież zlecenie i spróbuj ponownie."],
+  [/^Order was modified by someone else/i, "Zlecenie zostało w międzyczasie zmienione przez kogoś innego — odśwież i wprowadź zmianę ponownie."],
+  [/^Could not generate a unique order number/i, "Nie udało się nadać numeru zlecenia — spróbuj ponownie."],
+  [/^Failed to fetch/i, API_ERROR_TEXT.NETWORK],
+];
+
+/** Zdanie po angielsku: same znaki ASCII i typowe angielskie słowa (polskie komunikaty ich nie mają). */
+function looksEnglish(msg: string): boolean {
+  return (
+    /^[\x20-\x7E]+$/.test(msg) &&
+    /\b(the|is|are|was|not|with|already|required|failed|invalid|found|please|must|cannot|could|either|selected|missing|error|unauthorized|forbidden|internal|server)\b/i.test(msg)
+  );
+}
+
+/** Polski komunikat błędu API (patrz komentarz przy `API_ERROR_TEXT`). */
+export function apiErrorMessage(message: string | null | undefined, code?: string | null, status?: number | null): string {
+  const m = (message ?? "").trim();
+  if (m) {
+    for (const [re, pl] of API_ERROR_ENGLISH) if (re.test(m)) return pl;
+    if (!looksEnglish(m)) return m;
+  }
+  if (code && API_ERROR_TEXT[code]) return API_ERROR_TEXT[code];
+  const tag = code ? ` (kod ${code})` : status ? ` (HTTP ${status})` : "";
+  return m ? `Operacja nie powiodła się${tag} — spróbuj ponownie, a jeśli błąd wraca, zgłoś go.` : `Błąd serwera${tag} — spróbuj ponownie.`;
+}
+
+/** Komunikat do pokazania z dowolnego błędu (`request` już tłumaczy; tu też zwykłe `Error`). */
+export function apiErrorText(err: unknown, fallback = "Coś poszło nie tak — spróbuj ponownie."): string {
+  if (!(err instanceof Error)) return fallback;
+  return apiErrorMessage(err.message, apiErrorCode(err), apiErrorStatus(err)) || fallback;
+}
+
 async function request<T>(
   endpoint: string,
   options?: RequestInit
@@ -85,8 +151,10 @@ async function request<T>(
   if (!response.ok || !data.success) {
     // `status` pozwala UI odróżnić „endpointu jeszcze nie ma" (404) albo brak
     // uprawnień (403) od zwykłego błędu walidacji — bez parsowania komunikatu.
-    throw Object.assign(new Error(data.error || `Błąd serwera (${response.status}) — spróbuj ponownie.`), {
+    const code = typeof data.code === "string" ? (data.code as string) : undefined;
+    throw Object.assign(new Error(apiErrorMessage(typeof data.error === "string" ? data.error : null, code, response.status)), {
       status: response.status,
+      rawMessage: typeof data.error === "string" ? data.error : undefined,
       // Klucze pól z błędu walidacji (np. `POST /leads/:id/win` → `missing`) —
       // formularz podświetla konkretne pola zamiast sklejonego zdania.
       missing: Array.isArray(data.missing) ? (data.missing as string[]) : undefined,
@@ -161,8 +229,10 @@ async function requestMultipart<T>(
   });
   const data = await response.json().catch(() => ({}));
   if (!response.ok || !data.success) {
-    throw Object.assign(new Error(data.error || data.message || `Błąd serwera (${response.status}) — spróbuj ponownie.`), {
+    const code = typeof data.code === "string" ? (data.code as string) : undefined;
+    throw Object.assign(new Error(apiErrorMessage(data.error || data.message || null, code, response.status)), {
       status: response.status,
+      code,
     });
   }
   return data;
@@ -1444,7 +1514,10 @@ export async function updateOrder(
   // zmianie w międzyczasie — 409).
   expectedUpdatedAt: string
 ) {
-  return request<ApiResponse<Order>>(`/orders/${id}`, {
+  // Kontrakt ekipy L: `warnings[]` zawsze; `appliedAt: null` po zmianie warunków zlecenia już wprowadzonego.
+  // S-1 (Ekipa S): ostrzeżenia w `data.warnings` (ten sam kształt co POST); kopia na górze odpowiedzi dla zgodności.
+  // `monthlyGi`/`monthlyOfi` (S-4) — kwoty „w tym” przy edycji zlecenia na obiekcie z kartoteki (tylko migawka).
+  return request<ApiResponse<Order & { warnings?: string[] }> & { warnings?: string[] }>(`/orders/${id}`, {
     method: "PUT",
     body: JSON.stringify({ ...data, expectedUpdatedAt }),
   });
@@ -1456,7 +1529,7 @@ export async function updateOrderStatus(
   // Ta sama blokada co w `updateOrder` — PATCH statusu też wymaga tokenu.
   expectedUpdatedAt: string
 ) {
-  return request<ApiResponse<Order>>(`/orders/${id}/status`, {
+  return request<ApiResponse<Order & { warnings?: string[] }>>(`/orders/${id}/status`, {
     method: "PATCH",
     body: JSON.stringify({ status, expectedUpdatedAt }),
   });
@@ -1771,7 +1844,7 @@ export const cmaApi = {
     const data = await response.json();
 
     if (!response.ok || !data.success) {
-      throw new Error(data.error || "Import failed");
+      throw new Error(apiErrorMessage(data.error || null, data.code ?? null, null) || "Import nie powiódł się");
     }
 
     return data as ApiResponse<CmaReport>;
@@ -4521,10 +4594,21 @@ export const leadRequestsApi = {
   async get(rid: number) {
     return request<ApiResponse<LeadRequestBrief>>(`/monitoring/lead-requests/${rid}`);
   },
-  /** Bez `projectId` — nowy projekt z prefillem szansy; z `projectId` — podpięcie istniejącego. */
+  /**
+   * Bez `projectId` — nowy projekt z prefillem szansy; z `projectId` — podpięcie istniejącego.
+   * K4 (bughunt 2026-11-K, ekipa K2): prośba zostaje `pending` z podpiętym projektem, a zadanie w kalendarzu
+   * otwarte, dopóki technik nie oznaczy projektu jako gotowego (`markDone`). Backend ignoruje dawną flagę `keepOpen`.
+   */
   async createProject(rid: number, data: { projectId?: number; name?: string } = {}) {
     return request<ApiResponse<{ project: LeadProjectSummary; request: LeadProjectRequest }>>(
       `/monitoring/lead-requests/${rid}/project`,
+      { method: "POST", body: JSON.stringify(data) }
+    );
+  },
+  /** K4: technik oznacza projekt jako gotowy → prośba `done`, zadanie zamknięte. 409 `PROJECT_EMPTY` — ponowić z `force`. */
+  async markDone(rid: number, data: { force?: boolean } = {}) {
+    return request<ApiResponse<{ project: LeadProjectSummary | null; request: LeadProjectRequest }>>(
+      `/monitoring/lead-requests/${rid}/done`,
       { method: "POST", body: JSON.stringify(data) }
     );
   },
@@ -4693,7 +4777,7 @@ export const monitoredObjectsApi = {
     const data = await response.json();
 
     if (!response.ok || !data.success) {
-      throw new Error(data.error || "Import failed");
+      throw new Error(apiErrorMessage(data.error || null, data.code ?? null, null) || "Import nie powiódł się");
     }
 
     return data as ApiResponse<ObjectImport>;
@@ -8085,11 +8169,11 @@ async function assistantRequest<T>(endpoint: string, options?: RequestInit): Pro
   const body = await response.json().catch(() => null);
   if (!response.ok) {
     throw new Error(
-      (body && typeof body === "object" && (body.error || body.message)) || `Request failed (${response.status})`
+      apiErrorMessage((body && typeof body === "object" && (body.error || body.message)) || null, null, response.status)
     );
   }
   if (body && typeof body === "object" && !Array.isArray(body) && "success" in body) {
-    if (!body.success) throw new Error(body.error || "Request failed");
+    if (!body.success) throw new Error(apiErrorMessage(body.error || null, body.code ?? null, null));
     return body.data as T;
   }
   return body as T;
@@ -10645,6 +10729,15 @@ export interface ServiceChanges {
   changeKind: "dosprzedaz" | "rozbudowa" | "zmiana_warunkow" | "brak";
   labels: string[];
   empty: boolean;
+  /**
+   * Ekipa L2 (ADV-L, migawka zlecenia z historią wprowadzeń) — pola opcjonalne, tylko w `order.serviceChanges`.
+   * `before`/`after`/`labels` to wtedy pierwotne „było” (wygrana, KPI) → bieżące warunki.
+   * `applied` — ostatnie wprowadzenie do kartoteki; `correction` — różnica „ostatnio wprowadzone → bieżące”
+   * (to wejdzie do kartoteki, gdy `appliedAt == null`); `manualEnd` — ręczny koniec umowy z arkusza wygranej.
+   */
+  applied?: { target: ServiceState; state: ServiceState; effectiveDate: string; at: string; by: number | null } | null;
+  correction?: ServiceChanges | null;
+  manualEnd?: { date: string | null; months: number | null; start: string | null } | null;
 }
 
 /** `PATCH /leads/:id/object` — tylko PUSTE pola obiektu z kartoteki (zajęte = 409). */
@@ -10839,6 +10932,11 @@ export interface LeadWinPrefill {
    * odnowienie bez oferty → 403 `RENEWAL_NEEDS_OFFER`.
    */
   termsLocked?: boolean;
+  /**
+   * S2-1 (test S2): bramka abonamentu może zażądać kwoty (nowy obiekt + usługa abonamentowa w szansie/arkuszu) —
+   * arkusz pokazuje wtedy „bez abonamentu” zawsze, niezależnie od kwoty w prefillu. Starszy backend: brak pola.
+   */
+  subscriptionGate?: boolean;
 }
 
 export type LeadWinInput = Partial<LeadWinValues> & {
@@ -10862,6 +10960,8 @@ export interface LeadWinResult {
   acceptedOfferId: number | null;
   closedOfferIds: number[];
   warehouseDocId: number | null;
+  /** S-1 (Ekipa S): ostrzeżenia z zakładania zlecenia (np. GI obok innych usług bez kwoty „w tym GI”). */
+  warnings?: string[];
 }
 
 /** `GET /leads/by-object/:id` i `/leads/by-contractor/:id` — historia sprzedaży. */
@@ -12239,7 +12339,7 @@ export const technikApi = {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data.success) {
-      throw Object.assign(new Error(data.error || `Request failed (${res.status})`), {
+      throw Object.assign(new Error(apiErrorMessage(data.error || null, data.code ?? null, res.status)), {
         status: res.status,
         protocol: (data.data?.protocol ?? null) as TechnikJobProtocol | null,
       }) as TechnikProtocolConflict;

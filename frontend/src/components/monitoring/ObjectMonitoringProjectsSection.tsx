@@ -33,6 +33,7 @@ import {
   type MonitoringProject,
 } from "@/lib/api";
 import { DASH, errMsg } from "@/components/interventions/helpers";
+import { camerasCount } from "@/lib/calendar-labels";
 
 interface Props {
   object: InterventionPickObject;
@@ -358,7 +359,7 @@ function LinkExistingDialog({
                     <span className="min-w-0 flex-1">
                       <span className="block truncate font-medium">{p.name}</span>
                       <span className="block truncate text-xs text-muted-foreground">
-                        {[p.pinAddress || p.address, `${p.cameras} kamer na planie`]
+                        {[p.pinAddress || p.address, `${camerasCount(p.cameras)} na planie`]
                           .filter(Boolean)
                           .join(" · ")}
                       </span>

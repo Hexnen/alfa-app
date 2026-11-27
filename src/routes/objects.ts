@@ -668,7 +668,7 @@ function noteError(c: Context, error: unknown, what: string) {
   return c.json({ success: false, error: `Błąd: ${what}` }, 500);
 }
 
-app.put("/notes/:noteId", async (c) => {
+app.put("/notes/:noteId{[0-9]+}", async (c) => {
   const noteId = Number(c.req.param("noteId"));
   if (!Number.isInteger(noteId)) return c.json({ success: false, error: "Nieprawidłowe id" }, 400);
   try {
@@ -680,7 +680,7 @@ app.put("/notes/:noteId", async (c) => {
   }
 });
 
-app.delete("/notes/:noteId", (c) => {
+app.delete("/notes/:noteId{[0-9]+}", (c) => {
   const noteId = Number(c.req.param("noteId"));
   if (!Number.isInteger(noteId)) return c.json({ success: false, error: "Nieprawidłowe id" }, 400);
   try {
@@ -691,7 +691,7 @@ app.delete("/notes/:noteId", (c) => {
   }
 });
 
-app.get("/:id/notes", (c) => {
+app.get("/:id{[0-9]+}/notes", (c) => {
   const id = Number(c.req.param("id"));
   if (!Number.isInteger(id)) return c.json({ success: false, error: "Nieprawidłowe id" }, 400);
   try {
@@ -701,7 +701,7 @@ app.get("/:id/notes", (c) => {
   }
 });
 
-app.post("/:id/notes", async (c) => {
+app.post("/:id{[0-9]+}/notes", async (c) => {
   const id = Number(c.req.param("id"));
   if (!Number.isInteger(id)) return c.json({ success: false, error: "Nieprawidłowe id" }, 400);
   try {
@@ -723,7 +723,7 @@ app.post("/:id/notes", async (c) => {
 // GET zwraca tę samą strukturę z „••••” w miejscu każdej niepustej wartości,
 // a PUT — 403. Wartości nie trafiają do logów ani do historii (tylko nazwy pól).
 // ---------------------------------------------------------------------------
-app.get("/:id/cma-secure", (c) => {
+app.get("/:id{[0-9]+}/cma-secure", (c) => {
   const id = Number(c.req.param("id"));
   if (!Number.isInteger(id)) return c.json({ success: false, error: "Nieprawidłowe id" }, 400);
   const exists = db.select({ id: schema.objects.id }).from(schema.objects).where(eq(schema.objects.id, id)).get();
@@ -736,7 +736,7 @@ app.get("/:id/cma-secure", (c) => {
   return c.json({ success: true, data, masked: !reveal });
 });
 
-app.put("/:id/cma-secure", async (c) => {
+app.put("/:id{[0-9]+}/cma-secure", async (c) => {
   const id = Number(c.req.param("id"));
   if (!Number.isInteger(id)) return c.json({ success: false, error: "Nieprawidłowe id" }, 400);
   const user = getUser(c);
@@ -757,7 +757,7 @@ app.put("/:id/cma-secure", async (c) => {
   return c.json({ success: true, data: readObjectCmaSecure(db, id, true), changed });
 });
 
-app.get("/:id", async (c) => {
+app.get("/:id{[0-9]+}", async (c) => {
   const id = parseInt(c.req.param("id"));
 
   const result = await db
@@ -1037,7 +1037,7 @@ app.post("/", async (c) => {
 });
 
 // Update object
-app.put("/:id", async (c) => {
+app.put("/:id{[0-9]+}", async (c) => {
   const id = parseInt(c.req.param("id"));
   const body = await c.req.json<Partial<ObjectInput>>();
 
@@ -1243,7 +1243,7 @@ app.put("/:id", async (c) => {
 });
 
 // Workflow transition - change status and department
-app.post("/:id/transition", async (c) => {
+app.post("/:id{[0-9]+}/transition", async (c) => {
   const id = parseInt(c.req.param("id"));
   const body = await c.req.json<WorkflowTransition>();
 
@@ -1306,7 +1306,7 @@ app.post("/:id/transition", async (c) => {
 });
 
 // Delete object
-app.delete("/:id", async (c) => {
+app.delete("/:id{[0-9]+}", async (c) => {
   const id = parseInt(c.req.param("id"));
 
   // Kontrola istnienia umów i usunięcie obiektu w jednej synchronicznej

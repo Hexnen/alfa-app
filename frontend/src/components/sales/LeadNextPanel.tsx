@@ -13,7 +13,7 @@
  * brakami (ten sam co przy zmianie etapu), akcja w dolnym pasku karty.
  */
 import { useMemo, useState } from "react";
-import { ArrowRight, Check, ChevronDown, ChevronRight, FilePlus2, Lightbulb, ListChecks, Trophy } from "lucide-react";
+import { ArrowRight, Check, ChevronDown, ChevronRight, FilePlus2, Lightbulb, ListChecks } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import type { Lead, LeadDetail, LeadStage, ReadinessItem } from "@/lib/api";
@@ -35,7 +35,6 @@ export function LeadNextPanel({
   editable,
   onSaved,
   onAdvance,
-  onWin,
   onOpenSheet,
   onAction,
 }: {
@@ -45,8 +44,8 @@ export function LeadNextPanel({
   onSaved: (lead: Lead | null) => void;
   /** Główna akcja przy komplecie: przejście na następny etap. */
   onAdvance: (stage: LeadStage) => void;
-  /** Następny etap = „wygrany” → arkusz wygranej (jedne drzwi). */
-  onWin: () => void;
+  /** @deprecated K7: przycisk wygranej jest tylko w nagłówku karty — panel go nie rysuje. */
+  onWin?: () => void;
   /** Telefon: arkusz z samymi brakami. */
   onOpenSheet: (target: LeadStage, items: ReadinessItem[]) => void;
   onAction: (kind: "createOffer" | "edit") => void;
@@ -102,9 +101,15 @@ export function LeadNextPanel({
         <FilePlus2 className="mr-1.5 h-4 w-4" /> Zrób ofertę
       </Button>
     ) : next === "wygrany" ? (
-      <Button className="h-11 w-full md:h-9 md:w-auto" disabled={!complete} onClick={onWin} data-testid="lead-next-main">
-        <Trophy className="mr-1.5 h-4 w-4" /> {lead.kind === "odnowienie" ? "Wygrana — zmień warunki" : "Wygrana — utwórz zlecenie"}
-      </Button>
+      /*
+       * K7 (bughunt 2026-11-K): przed wygraną główną akcją karty jest już „Wygrana — utwórz zlecenie”
+       * w nagłówku (i w dolnym pasku), a arkusz sam zbiera brakujące pola. Drugi, wyszarzony
+       * przycisk tutaj dawał sprzeczny sygnał — zostaje tylko podpowiedź.
+       */
+      <p className="text-xs text-muted-foreground" data-testid="lead-next-win-hint">
+        {complete ? "Wszystko gotowe — użyj" : "Te pola możesz też uzupełnić w arkuszu"} „
+        {lead.kind === "odnowienie" ? "Wygrana — zmień warunki" : "Wygrana — utwórz zlecenie"}” (główny przycisk karty).
+      </p>
     ) : (
       <Button className="h-11 w-full md:h-9 md:w-auto" disabled={!complete} onClick={() => onAdvance(advanceTo)} data-testid="lead-next-main">
         Przejdź do {advanceLabel} <ArrowRight className="ml-1.5 h-4 w-4" />

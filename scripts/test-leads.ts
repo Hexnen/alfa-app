@@ -382,8 +382,8 @@ try {
   // =========================================================================
   const noLocation = await S("PATCH", `/leads/${leadId}/stage`, { stage: "wizja" });
   ok(
-    "PATCH /stage → wizja bez rodzaju obiektu i pinezki → 400 z listą braków",
-    noLocation.status === 400 && /rodzaj obiektu/.test(noLocation.error ?? "") && /pinezka/.test(noLocation.error ?? ""),
+    "PATCH /stage → wizja bez rodzaju obiektu → 400 z listą braków (adres bez pinezki wystarcza — decyzja 2026-11-27)",
+    noLocation.status === 400 && /rodzaj obiektu/i.test(noLocation.error ?? "") && !/pinezka/i.test(noLocation.error ?? ""),
     noLocation
   );
   ok(
@@ -677,7 +677,11 @@ try {
   );
   const wLatLngId = leadOf(wLatLng).id;
   const clearPin = await S("PUT", `/leads/${wLatLngId}`, { lat: null, lng: null });
-  ok("PUT na etapie wizja czyszczący pinezkę → 200 (zwykły zapis nie blokuje; brak w readiness)", clearPin.status === 200 && (leadOf(clearPin).readiness as { blocked: Record<string, number> }).blocked.wizja > 0, clearPin);
+  // Decyzja właściciela 2026-11-27: do „wizji” wystarczy pinezka ALBO adres.
+  ok("PUT na etapie wizja czyszczący pinezkę przy wpisanym adresie → 200 i brak braków wizji", clearPin.status === 200 && (leadOf(clearPin).readiness as { blocked: Record<string, number> }).blocked.wizja === 0, clearPin);
+  const clearBoth = await S("PUT", `/leads/${wLatLngId}`, { address: null });
+  ok("PUT czyszczący też adres → 200 (zwykły zapis nie blokuje; brak w readiness)", clearBoth.status === 200 && (leadOf(clearBoth).readiness as { blocked: Record<string, number> }).blocked.wizja > 0, clearBoth);
+  await S("PUT", `/leads/${wLatLngId}`, { address: "ul. Polna 2" });
   ok("PUT na etapie wizja bez dotykania lokalizacji → 200", (await S("PUT", `/leads/${wLatLngId}`, { title: `${PREFIX} W3b` })).status === 200);
   const putStage = await S("PUT", `/leads/${wOkId}`, { stage: "oferta" });
   ok("PUT zmieniający etap na ofertę bez lokalizacji → 400", putStage.status === 400, putStage);

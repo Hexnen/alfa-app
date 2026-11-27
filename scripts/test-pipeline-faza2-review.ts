@@ -30,6 +30,17 @@ import { syncObjectServiceFlags } from "../src/lib/object-services.js";
 import type { PermissionMap } from "../src/lib/auth/permissions.js";
 import type { User } from "../src/db/schema.js";
 
+/**
+ * Ekipa L4 (T1-Ś2): odnowienie z datą zmiany w przyszłości wymaga jawnego `confirmEarly: true` (409 APPLY_BEFORE_EFFECTIVE).
+ * Fikstury tego pliku używają przyszłych dat startu — każdy POST …/win dostaje potwierdzenie (w trybie zlecenia pole jest ignorowane).
+ */
+function withConfirmEarly(method: string, path: string, body: unknown): unknown {
+  return method === "POST" && /\/win$/.test(path) && body && typeof body === "object" && !Array.isArray(body) && !("confirmEarly" in body)
+    ? { confirmEarly: true, ...(body as Record<string, unknown>) }
+    : body;
+}
+
+
 let failures = 0;
 function ok(label: string, cond: boolean, extra?: unknown) {
   console.log(`${cond ? "OK  " : "FAIL"} ${label}${cond ? "" : `\n     got: ${JSON.stringify(extra)?.slice(0, 1200)}`}`);
@@ -119,7 +130,7 @@ function clientFor(user: User) {
   return async (method: string, path: string, body?: unknown): Promise<Res> => {
     const res = await app.request(`/api${path}`, {
       method,
-      ...(body !== undefined ? { body: JSON.stringify(body), headers: { "Content-Type": "application/json" } } : {}),
+      ...(body !== undefined ? { body: JSON.stringify(withConfirmEarly(method, path, body)), headers: { "Content-Type": "application/json" } } : {}),
     });
     const json = (await res.json().catch(() => null)) as Record<string, unknown> | null;
     return { status: res.status, ...(json ?? {}) } as Res;

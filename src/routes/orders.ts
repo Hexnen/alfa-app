@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { db, schema } from "../db/index.js";
 import { eq, and, like, or, sql, asc, desc } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
-import type { OrderInput, ApiResponse } from "../types/index.js";
+import type { OrderInput, ApiResponse, ObjectServiceInput } from "../types/index.js";
 import {
   createOrderFromInput,
   ORDER_STATUSES,
@@ -10,7 +10,7 @@ import {
   parseOrderPatch,
   parseOrderStatus,
 } from "../services/orders.js";
-import { isValidationError } from "../lib/validate.js";
+import { isValidationError, parseNumber } from "../lib/validate.js";
 import { buildOrderConfirmationMail, buildOrderInternalMail, resolveBaseUrl } from "../lib/order-mail.js";
 import {
   getMailConfig,
@@ -23,20 +23,21 @@ import { sendMail } from "../services/mail-sender.js";
 import { logActivity } from "../lib/activity-log.js";
 import { getUser } from "../middleware/auth.js";
 import { readObjectServices, todayIso, withContractedServiceFlags } from "../lib/object-services.js";
-import { normalizeServiceKey, type ServiceKey } from "../lib/service-registry.js";
+import { normalizeServiceKey, SERVICE_BY_KEY, type ServiceKey } from "../lib/service-registry.js";
 import { canSeeLead } from "../lib/sales-scope.js";
 import { canEdit, isAdmin } from "../lib/auth/permissions.js";
 import {
+  abonamentChangedIn,
   applyServiceChangesToObject,
   computeServiceChanges,
   objectServiceState,
-  parseServiceChanges,
   rebaseServiceChanges,
   sameServiceState,
+  plDate,
   serviceStateDiffLabels,
 } from "../lib/lead-readiness.js";
 import { createHash } from "node:crypto";
-import { amountError, firstError, termDateError } from "../lib/term-limits.js";
+import { amountError, contractEndDate, firstError, MAX_MONTHLY_NET, termDateError } from "../lib/term-limits.js";
 import type { ServiceChanges, ServiceState } from "../lib/lead-readiness.js";
 
 const app = new Hono();
@@ -233,6 +234,8 @@ app.get("/", async (c) => {
   // Map results to include current contractor/object names
   const orders = results.map((r) => ({
     ...r.order,
+    // ADV-L2-6: migawka o nieoczekiwanym kształcie = brak migawki (jak karta zlecenia).
+    serviceChanges: parseOrderSnapshot(r.order.serviceChanges) ? r.order.serviceChanges : null,
     // Use current contractor data if available, fallback to order snapshot
     payerName: r.contractor?.name || r.order.payerName,
     payerNip: r.contractor?.nip || r.order.payerNip,
@@ -280,7 +283,7 @@ app.get("/", async (c) => {
  */
 
 /** Obiekty płatnika do wyboru w formularzu: id, nazwa, adres, status. */
-app.get("/payer-objects/:contractorId", (c) => {
+app.get("/payer-objects/:contractorId{[0-9]+}", (c) => {
   const contractorId = Number(c.req.param("contractorId"));
   if (!Number.isInteger(contractorId) || contractorId <= 0) {
     return c.json<ApiResponse<null>>({ success: false, error: "Nieprawidłowy kontrahent" }, 400);
@@ -302,7 +305,7 @@ app.get("/payer-objects/:contractorId", (c) => {
 });
 
 /** Okresy usług obiektu (podgląd tylko do odczytu w formularzu) — bez kwot. */
-app.get("/object-services/:objectId", (c) => {
+app.get("/object-services/:objectId{[0-9]+}", (c) => {
   const objectId = Number(c.req.param("objectId"));
   if (!Number.isInteger(objectId) || objectId <= 0) {
     return c.json<ApiResponse<null>>({ success: false, error: "Nieprawidłowy obiekt" }, 400);
@@ -325,7 +328,7 @@ function formatStampPl(v: string): string {
   });
 }
 
-app.get("/:id", async (c) => {
+app.get("/:id{[0-9]+}", async (c) => {
   const id = parseInt(c.req.param("id"));
 
   // Handlowiec i tytuł szansy dochodzą złączeniem: karta zlecenia pokazuje
@@ -346,7 +349,7 @@ app.get("/:id", async (c) => {
 
   if (order.length === 0) {
     return c.json<ApiResponse<null>>(
-      { success: false, error: "Order not found" },
+      { success: false, error: "Zlecenie nie istnieje (mogło zostać usunięte) — odśwież listę" },
       404
     );
   }
@@ -360,7 +363,7 @@ app.get("/:id", async (c) => {
           .where(eq(schema.users.id, row.order.appliedBy))
           .get()
       : undefined;
-  const serviceChanges = parseServiceChanges(row.order.serviceChanges);
+  const serviceChanges = parseOrderSnapshot(row.order.serviceChanges);
   /*
    * QA D10 (B5): linie abonamentu zlecenia (ZDW / OFI / GI). Zlecenie trzyma jedną łączną
    * kwotę; rozbicie jest w „po zmianie” (zlecenie „zmiana”) albo na obiekcie założonym
@@ -428,6 +431,195 @@ function stateToken(orderId: number, objectId: number, state: unknown, changes: 
 
 const fmtZl = (n: number | null) => (n == null ? "—" : `${n.toLocaleString("pl-PL")} zł`);
 
+// ---------------------------------------------------------------------------
+// ADV-L (bughunt 2026-11-ADV-L): warunki zlecenia i migawka „było → będzie” z historią wprowadzeń.
+// Wszystko w JSON-ie `orders.service_changes` (bez migracji) — pola dodatkowe obok `ServiceChanges`.
+// ---------------------------------------------------------------------------
+
+/** Ostatnio WPROWADZONE do kartoteki warunki zlecenia (zapisuje „Wprowadź do kartoteki”). */
+interface AppliedRecord {
+  /** Stan docelowy zlecenia (`after` migawki) w chwili wprowadzenia — „ostatnio wprowadzone warunki”. */
+  target: ServiceState;
+  /** Stan kartoteki tuż po wprowadzeniu (do wykrycia ręcznych zmian kartoteki przed korektą). */
+  state: ServiceState;
+  effectiveDate: string;
+  /** L4: data zmiany WARUNKÓW (`effectiveDate` migawki) w chwili wprowadzenia — do wyczyszczonego startu. Brak = sprzed L4. */
+  termsEffectiveDate?: string;
+  at: string;
+  by: number | null;
+}
+
+/**
+ * Migawka zlecenia. `before`/`after`/`labels` — pierwotne „było” (nienaruszalne, ADV-L3) → bieżące
+ * warunki; z tego liczy się KPI „Wygrane”. `applied` — ostatnie wprowadzenie; `correction` — korekta
+ * do ponownego wprowadzenia (ostatnio wprowadzone → bieżące, data = dzień edycji); `manualEnd` —
+ * ręczny koniec umowy z arkusza wygranej (null = koniec wyliczany).
+ */
+type OrderSnapshot = ServiceChanges & {
+  applied?: AppliedRecord;
+  correction?: ServiceChanges | null;
+  manualEnd?: { date: string | null; months: number | null; start: string | null } | null;
+};
+
+/*
+ * ADV-L2-6 (bughunt 2026-11-ADV-L2): migawka o nieoczekiwanym kształcie (`[]`, `{}`, `"x"`, `{"before":{},"after":{}}`,
+ * uszkodzony JSON) = BRAK migawki — karta, lista, PUT i apply nigdy nie dają 500. `applied`/`correction`/`manualEnd`
+ * o złym kształcie odpadają osobno (reszta migawki zostaje).
+ */
+const isObj = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x);
+const isServiceStateLike = (x: unknown): x is ServiceState => isObj(x) && Array.isArray(x.services);
+function sanitizeServiceChanges(x: unknown): ServiceChanges | null {
+  if (!isObj(x) || !isServiceStateLike(x.before) || !isServiceStateLike(x.after) || typeof x.effectiveDate !== "string") return null;
+  const labels = Array.isArray(x.labels) ? (x.labels as unknown[]).filter((l): l is string => typeof l === "string") : [];
+  return {
+    ...(x as unknown as ServiceChanges),
+    ops: Array.isArray(x.ops) ? (x.ops as ServiceChanges["ops"]) : [],
+    labels,
+    empty: typeof x.empty === "boolean" ? x.empty : labels.length === 0,
+  };
+}
+function parseOrderSnapshot(raw: string | null | undefined): OrderSnapshot | null {
+  if (!raw) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  const base = sanitizeServiceChanges(parsed);
+  if (!base) return null;
+  const snap = base as OrderSnapshot;
+  if ("applied" in snap) {
+    const a = snap.applied as unknown;
+    if (!isObj(a) || !isServiceStateLike(a.target) || !isServiceStateLike(a.state) || typeof a.at !== "string") delete snap.applied;
+  }
+  if ("correction" in snap) snap.correction = snap.correction == null ? null : sanitizeServiceChanges(snap.correction);
+  if ("manualEnd" in snap && snap.manualEnd != null && !isObj(snap.manualEnd)) snap.manualEnd = null;
+  return snap;
+}
+
+/** ADV-L2-5: koniec umowy liczony w v1.25.0 (ac87447, `addMonthsIso`: start + n mies. z przepełnieniem dnia, − 1 dzień). */
+function legacyContractEndDate(startIso: string, months: number): string | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(startIso);
+  if (!m || !Number.isFinite(months)) return null;
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1 + months, Number(m[3])));
+  d.setUTCDate(d.getUTCDate() - 1);
+  return d.toISOString().slice(0, 10);
+}
+
+/**
+ * Korekta „ostatnio wprowadzone → bieżące warunki” (ADV-L4) i to, co z niej faktycznie zmieni się w kartotece
+ * (od stanu po ostatnim wprowadzeniu). Mniej kamer niż wprowadzono = bez zmiany kamer (zmniejszenia robi się
+ * w kartotece obiektu). Jedna funkcja dla PUT (otwarte i anulowane zlecenie) i dla odanulowania (ADV-L2-1).
+ */
+function correctionFor(after: ServiceState, rec: AppliedRecord, corrDate: string, objId: number) {
+  const tc = rec.target.cameraCount;
+  const fewerCams = after.cameraCount != null && tc != null && rec.target.services.includes("kamery") && after.cameraCount < tc;
+  const corrCams = fewerCams ? tc : after.cameraCount;
+  const correction: ServiceChanges = {
+    ...computeServiceChanges(rec.target, {
+      services: after.services,
+      cameraCount: corrCams,
+      monthlyTotal: null,
+      monthlyRental: null,
+      contractMonths: null,
+      effectiveDate: corrDate,
+      override: {
+        cameraCount: corrCams,
+        monthlyZdw: after.monthlyZdw,
+        monthlyOfi: after.monthlyOfi,
+        monthlyGi: after.monthlyGi,
+        monthlyRental: after.monthlyRental,
+        expectedEndDate: after.expectedEndDate,
+      },
+    }),
+    objectId: objId,
+  };
+  const effective = rebaseServiceChanges(correction, rec.state, objId);
+  return { correction, effective, fewerCams };
+}
+
+/**
+ * ADV-L2-1: zlecenie wraca ze statusu „anulowane” — stan wprowadzenia liczymy z bieżących warunków (`after`)
+ * względem ostatnio wprowadzonych, tak jak PUT na otwartym zleceniu. `null` = nic do zmiany.
+ */
+function reconcileAfterUncancel(row: typeof schema.orders.$inferSelect): {
+  set: { serviceChanges: string; appliedAt: string | null; appliedBy: number | null };
+  log: { oldValue: string | null; newValue: string | null; summary: string } | null;
+  pendingLabels: string[] | null;
+} | null {
+  const snap = parseOrderSnapshot(row.serviceChanges);
+  if (!snap?.applied || row.objectId == null) return null;
+  const rec = snap.applied;
+  const corrDate = snap.correction?.effectiveDate ?? todayIso();
+  const { correction, effective } = correctionFor(snap.after, rec, corrDate, row.objectId);
+  const pending = !effective.empty;
+  const appliedAt = pending ? null : rec.at;
+  const appliedBy = pending ? null : rec.by ?? null;
+  const set = { serviceChanges: JSON.stringify({ ...snap, applied: rec, correction: pending ? correction : null }), appliedAt, appliedBy };
+  const log =
+    (row.appliedAt ?? null) === appliedAt
+      ? null
+      : pending
+        ? { oldValue: row.appliedAt ?? null, newValue: null, summary: `Zlecenie przywrócone z anulowanych — warunki różnią się od wprowadzonych, do ponownego wprowadzenia: ${correction.labels.join("; ")}` }
+        : { oldValue: row.appliedAt ?? null, newValue: appliedAt, summary: "Zlecenie przywrócone z anulowanych — warunki jak wprowadzone do kartoteki, przywrócono stan „wprowadzone”" };
+  return { set, log, pendingLabels: pending ? correction.labels : null };
+}
+
+const ORDER_TERM_KEYS = ["monthlyAmount", "cameraCount", "objectServices", "rentalAmount", "contractLengthMonths", "serviceStartDate"] as const;
+type OrderTermKey = (typeof ORDER_TERM_KEYS)[number];
+
+/** Okresy usług zlecenia z kolumny JSON (tekst albo tablica); `null` = brak listy. */
+function orderPeriodsOf(raw: unknown): { service: string; cameraCount?: number | null }[] | null {
+  const arr = typeof raw === "string" ? (() => { try { return JSON.parse(raw) as unknown; } catch { return null; } })() : raw;
+  return Array.isArray(arr) ? (arr as { service: string; cameraCount?: number | null }[]) : null;
+}
+
+/**
+ * Znormalizowana wartość warunku do porównania „przed PUT” vs „z body”. `row` = zlecenie PRZED zapisem:
+ * pusta lista okresów (NULL albo `[]`) znaczy to samo, co okresy, które OrderForm odtwarza z checkboxów
+ * tego zlecenia (`frontend/src/components/OrderForm.tsx`, `derived`: montaż kamer → kamery z liczbą
+ * kamer zlecenia, wideo recepcja → wideorecepcja). Usługi porównujemy jako ZBIÓR (daty okresów to nie
+ * warunek — datę zmiany niesie `serviceStartDate`), z liczbą kamer okresu kamer.
+ */
+function orderTermNorm(k: OrderTermKey, v: unknown, row: typeof schema.orders.$inferSelect): string {
+  if (k === "objectServices") {
+    let periods = orderPeriodsOf(v) ?? [];
+    if (periods.length === 0) {
+      periods = [
+        ...(row.isCameraInstallation ? [{ service: "kamery", cameraCount: row.cameraCount ?? null }] : []),
+        ...(row.videoReception ? [{ service: "wideorecepcja" }] : []),
+      ];
+    }
+    const keys = new Map<string, string>();
+    for (const p of periods) {
+      const key = normalizeServiceKey(p.service) ?? String(p.service);
+      keys.set(key, key === "kamery" ? `kamery:${p.cameraCount ?? ""}` : key);
+    }
+    return [...keys.values()].sort().join(",");
+  }
+  if (v === undefined || v === null || v === "") return "null";
+  if (k === "serviceStartDate") return String(v).trim().slice(0, 10);
+  const n = typeof v === "number" ? v : Number(v);
+  return Number.isFinite(n) ? String(Math.round(n * 100) / 100) : String(v);
+}
+
+/**
+ * ADV-L5: czy koniec umowy migawki (z wygranej/przyjęcia) został WPISANY ręcznie — różni się od „było”
+ * i od wyliczonego (start zmiany + długość umowy). Rozpoznajemy raz (pierwsze przeliczenie) i trzymamy
+ * w migawce razem z długością i startem, przy których obowiązuje.
+ */
+function inferManualEnd(snap: OrderSnapshot | null, row: typeof schema.orders.$inferSelect): OrderSnapshot["manualEnd"] {
+  if (!snap) return null;
+  const a = snap.after.expectedEndDate ?? null;
+  if (a === (snap.before.expectedEndDate ?? null)) return null;
+  const computed = row.contractLengthMonths ? contractEndDate(snap.effectiveDate, row.contractLengthMonths) : null;
+  if (a === computed) return null;
+  // ADV-L2-5: migawka z v1.25.0 liczyła koniec „− 1 dzień” — to też wyliczony koniec, nie ręczny.
+  if (row.contractLengthMonths && a === legacyContractEndDate(snap.effectiveDate, row.contractLengthMonths)) return null;
+  return { date: a, months: row.contractLengthMonths ?? null, start: row.serviceStartDate ?? null };
+}
+
 /**
  * D3-9 (R4): obniżki i skrócenia w różnicy „było → będzie” — niższa linia abonamentu albo
  * dzierżawy, usunięta usługa, wcześniejszy koniec umowy, mniej kamer. „Wprowadź do kartoteki”
@@ -444,7 +636,15 @@ function reductionLabels(ch: ServiceChanges): string[] {
     ["monthlyGi", "Abonament GI"],
     ["monthlyRental", "Dzierżawa"],
   ] as const;
+  /*
+   * S2-8 (test S2): przesunięcie kwoty między liniami abonamentu (np. ZDW 3374 → 3200, GI 500 → 700) przy tej samej albo
+   * wyższej SUMIE abonamentu to nie obniżka warunków — pytamy o linie ZDW/OFI/GI tylko wtedy, gdy łączny abonament spada.
+   * Dzierżawa liczy się osobno.
+   */
+  const subCents = (s: typeof b) => Math.round(((s.monthlyZdw ?? 0) + (s.monthlyOfi ?? 0) + (s.monthlyGi ?? 0)) * 100);
+  const subscriptionDown = subCents(a) < subCents(b);
   for (const [k, label] of lines) {
+    if (k !== "monthlyRental" && !subscriptionDown) continue;
     const x = b[k] ?? 0;
     const y = a[k] ?? 0;
     if (Math.round(y * 100) < Math.round(x * 100)) out.push(`${label}: ${fmtZl(b[k])} → ${fmtZl(a[k])}`);
@@ -455,7 +655,7 @@ function reductionLabels(ch: ServiceChanges): string[] {
   const removed = b.services.filter((s) => !a.services.includes(s));
   if (removed.length) out.push(`Usługi usunięte: ${removed.join(", ")}`);
   if (b.expectedEndDate && a.expectedEndDate && a.expectedEndDate < b.expectedEndDate) {
-    out.push(`Koniec umowy wcześniej: ${b.expectedEndDate} → ${a.expectedEndDate}`);
+    out.push(`Koniec umowy wcześniej: ${plDate(b.expectedEndDate)} → ${plDate(a.expectedEndDate)}`);
   }
   return out;
 }
@@ -489,8 +689,13 @@ app.post("/:id{[0-9]+}/apply-to-object", async (c) => {
   if (order.status === "cancelled") {
     return c.json({ success: false, error: "Zlecenie jest anulowane — jego zmian nie wprowadza się do kartoteki", code: "ORDER_CANCELLED" }, 409);
   }
-  const snap = parseServiceChanges(order.serviceChanges);
-  if (!snap || order.objectId == null || snap.empty) {
+  const snap = parseOrderSnapshot(order.serviceChanges);
+  /*
+   * ADV-L4 (bughunt 2026-11-ADV-L): zlecenie już raz wprowadzone (`snap.applied`) wprowadza tylko KOREKTĘ
+   * (ostatnio wprowadzone → bieżące warunki, od dnia edycji); pierwsze wprowadzenie — całą migawkę.
+   */
+  const base: ServiceChanges | null = snap?.applied ? snap.correction ?? null : snap;
+  if (!snap || order.objectId == null || !base || base.empty) {
     return c.json<ApiResponse<null>>({ success: false, error: "Zlecenie nie ma zmian do wprowadzenia do kartoteki" }, 409);
   }
   /*
@@ -501,13 +706,14 @@ app.post("/:id{[0-9]+}/apply-to-object", async (c) => {
    */
   const today = todayIso();
   // Jawne `confirmEarly: true` (jak `confirmReductions`, D3-9) — biuro świadomie wprowadza wcześniej.
-  if (snap.effectiveDate && snap.effectiveDate > today && body.confirmEarly !== true) {
+  if (base.effectiveDate && base.effectiveDate > today && body.confirmEarly !== true) {
     return c.json(
       {
         success: false,
-        error: `Zmiana obowiązuje od ${snap.effectiveDate} — wprowadź ją do kartoteki w tym dniu albo później (dziś zmieniłaby kwoty i usługi przed terminem); wcześniejsze wprowadzenie wymaga potwierdzenia`,
+        // T1-Ś2: tekst zgodny z faktycznym zachowaniem — kwoty (i koniec umowy) od razu, nowe usługi i kamery jako okresy od daty zmiany.
+        error: `Zmiana obowiązuje od ${plDate(base.effectiveDate)} — wprowadzona dziś zmieni od razu kwoty abonamentu i koniec umowy (także w analityce), a nowe usługi i kamery wejdą jako okresy od ${plDate(base.effectiveDate)}; wprowadź ją w tym dniu albo później, wcześniejsze wprowadzenie wymaga potwierdzenia`,
         code: "APPLY_BEFORE_EFFECTIVE",
-        effectiveDate: snap.effectiveDate,
+        effectiveDate: base.effectiveDate,
       },
       409
     );
@@ -520,15 +726,28 @@ app.post("/:id{[0-9]+}/apply-to-object", async (c) => {
       if (!fresh || fresh.appliedAt) throw Object.assign(new Error("Zmiany z tego zlecenia wprowadzono już"), { status: 409 });
       const obj = tx.select().from(schema.objects).where(eq(schema.objects.id, objectId)).get();
       if (!obj) throw Object.assign(new Error("Obiekt zlecenia nie istnieje"), { status: 409 });
+      /*
+       * L1 (bughunt 2026-11-L, obrona w głąb): płatnik zlecenia = kontrahent obiektu (I3). Rozjazd
+       * (stare dane, zapis poza `PUT /orders`) nie wpisuje warunków płatnika A na obiekt kontrahenta B —
+       * także po `confirmCurrent`. Najpierw popraw płatnika albo obiekt zlecenia.
+       */
+      if (fresh.payerContractorId != null && obj.contractorId !== fresh.payerContractorId) {
+        throw Object.assign(
+          new Error(`Obiekt „${obj.name}” należy do innego kontrahenta niż płatnik zlecenia — popraw płatnika albo obiekt zlecenia przed wprowadzeniem do kartoteki`),
+          { status: 409, code: "ORDER_PAYER_NOT_OWNER" }
+        );
+      }
       // I6: stan zakontraktowany z OKRESÓW (cache flag to stan „na dziś”).
       const current = objectServiceState(withContractedServiceFlags(tx, obj));
       const reasons: string[] = [];
       if (snap.objectId != null && snap.objectId !== objectId) {
         reasons.push(`Zlecenie wskazuje teraz inny obiekt niż przy wygranej („${obj.name}”)`);
-      } else if (!sameServiceState(current, snap.before)) {
-        reasons.push(...serviceStateDiffLabels(snap.before, current));
+      } else {
+        // Oczekiwany stan kartoteki: „było” migawki albo — przy korekcie — stan tuż po ostatnim wprowadzeniu.
+        const expected = snap.applied ? snap.applied.state : snap.before;
+        if (!sameServiceState(current, expected)) reasons.push(...serviceStateDiffLabels(expected, current));
       }
-      const changes = rebaseServiceChanges(snap, current, objectId, { sameObject: snap.objectId == null || snap.objectId === objectId });
+      const changes = rebaseServiceChanges(base, current, objectId, { sameObject: snap.objectId == null || snap.objectId === objectId });
       const tok = stateToken(id, objectId, current, changes);
       if (reasons.length && !(confirm && token === tok)) {
         return { stale: true as const, current, changes, tok, reasons };
@@ -558,8 +777,39 @@ app.post("/:id{[0-9]+}/apply-to-object", async (c) => {
             description: `Zmiana ze zlecenia ${order.orderNumber} od ${changes.effectiveDate}`,
           });
       const appliedAt = new Date().toISOString();
+      // ADV-L4: migawka zapamiętuje ostatnio wprowadzone warunki i stan kartoteki po wprowadzeniu.
+      const objAfter = tx.select().from(schema.objects).where(eq(schema.objects.id, objectId)).get();
+      /*
+       * ADV-L2-3: „ostatnio wprowadzone” = stan po korekcie — mniejszej liczby kamer ani usuniętej usługi zlecenie
+       * nie wprowadza (zostają w kartotece), więc target trzyma kamery/usługi poprzedniego wprowadzenia.
+       */
+      const prevT = snap.applied?.target;
+      const keepCams =
+        prevT != null && prevT.services.includes("kamery") && prevT.cameraCount != null && (snap.after.cameraCount == null || snap.after.cameraCount < prevT.cameraCount);
+      const appliedTarget: ServiceState = prevT
+        ? {
+            ...snap.after,
+            services: [...new Set([...snap.after.services, ...prevT.services])],
+            cameraCount: keepCams ? prevT.cameraCount : snap.after.cameraCount,
+          }
+        : snap.after;
+      const nextSnap: OrderSnapshot = {
+        ...snap,
+        applied: {
+          target: appliedTarget,
+          state: objAfter ? objectServiceState(withContractedServiceFlags(tx, objAfter)) : changes.after,
+          effectiveDate: changes.effectiveDate,
+          termsEffectiveDate: snap.effectiveDate,
+          at: appliedAt,
+          by: user.id,
+        },
+        correction: null,
+      };
       // D-7 (R3): `updated_at` — formularz zlecenia otwarty wcześniej dostanie 409 przy zapisie.
-      tx.update(schema.orders).set({ appliedAt, appliedBy: user.id, updatedAt: appliedAt }).where(eq(schema.orders.id, id)).run();
+      tx.update(schema.orders)
+        .set({ appliedAt, appliedBy: user.id, serviceChanges: JSON.stringify(nextSnap), updatedAt: appliedAt })
+        .where(eq(schema.orders.id, id))
+        .run();
       logActivity(tx, {
         entityType: "order",
         entityId: id,
@@ -591,7 +841,7 @@ app.post("/:id{[0-9]+}/apply-to-object", async (c) => {
       return c.json(
         {
           success: false,
-          error: `Kartoteka obiektu zmieniła się od wygranej — sprawdź nową różnicę i potwierdź: ${result.reasons.join("; ")}`,
+          error: `Kartoteka obiektu zmieniła się ${snap.applied ? "od ostatniego wprowadzenia zlecenia" : order.leadId != null ? "od wygranej" : "od przyjęcia zlecenia"} — sprawdź nową różnicę i potwierdź: ${result.reasons.join("; ")}`,
           code: "SNAPSHOT_STALE",
           objectId,
           current: result.current,
@@ -608,7 +858,8 @@ app.post("/:id{[0-9]+}/apply-to-object", async (c) => {
     });
   } catch (e) {
     const st = (e as { status?: unknown }).status;
-    if (st === 400 || st === 409) return c.json<ApiResponse<null>>({ success: false, error: (e as Error).message }, st);
+    const code = (e as { code?: unknown }).code;
+    if (st === 400 || st === 409) return c.json({ success: false, error: (e as Error).message, ...(typeof code === "string" ? { code } : {}) }, st);
     throw e;
   }
 });
@@ -621,7 +872,7 @@ app.post("/:id{[0-9]+}/apply-to-object", async (c) => {
  * Uprawnienia załatwia `tabPermissionGuard` (prefiks "/orders" → zakładka
  * "orders", GET = poziom "view"), więc trasa nie sprawdza ich po raz drugi.
  */
-app.get("/:id/mail-preview", async (c) => {
+app.get("/:id{[0-9]+}/mail-preview", async (c) => {
   const id = parseInt(c.req.param("id"));
   if (!Number.isInteger(id)) {
     return c.json<ApiResponse<null>>({ success: false, error: "Nieprawidłowy identyfikator" }, 400);
@@ -644,7 +895,7 @@ app.get("/:id/mail-preview", async (c) => {
     .limit(1);
 
   if (rows.length === 0) {
-    return c.json<ApiResponse<null>>({ success: false, error: "Order not found" }, 404);
+    return c.json<ApiResponse<null>>({ success: false, error: "Zlecenie nie istnieje (mogło zostać usunięte) — odśwież listę" }, 404);
   }
   const order = rows[0];
 
@@ -704,7 +955,7 @@ app.get("/:id/mail-preview", async (c) => {
  * błędzie (502), bo front pokazuje wtedy w historii, że próba miała miejsce.
  * Uprawnienia załatwia `tabPermissionGuard` (POST → poziom "edit" zakładki "orders").
  */
-app.post("/:id/mail/send", async (c) => {
+app.post("/:id{[0-9]+}/mail/send", async (c) => {
   const id = parseInt(c.req.param("id"));
   if (!Number.isInteger(id)) {
     return c.json<ApiResponse<null>>({ success: false, error: "Nieprawidłowy identyfikator" }, 400);
@@ -743,7 +994,7 @@ app.post("/:id/mail/send", async (c) => {
 
   const rows = await db.select().from(schema.orders).where(eq(schema.orders.id, id)).limit(1);
   if (rows.length === 0) {
-    return c.json<ApiResponse<null>>({ success: false, error: "Order not found" }, 404);
+    return c.json<ApiResponse<null>>({ success: false, error: "Zlecenie nie istnieje (mogło zostać usunięte) — odśwież listę" }, 404);
   }
   const order = rows[0];
 
@@ -790,7 +1041,7 @@ app.post("/:id/mail/send", async (c) => {
 });
 
 /** GET /:id/mail/log → { items } — ostatnie 50 prób wysyłki dla tego zlecenia. */
-app.get("/:id/mail/log", (c) => {
+app.get("/:id{[0-9]+}/mail/log", (c) => {
   const id = parseInt(c.req.param("id"));
   if (!Number.isInteger(id)) {
     return c.json<ApiResponse<null>>({ success: false, error: "Nieprawidłowy identyfikator" }, 400);
@@ -862,20 +1113,20 @@ app.post("/", async (c) => {
   } catch (error) {
     console.error("Error creating order:", error);
     return c.json<ApiResponse<null>>(
-      { success: false, error: "Failed to create order. Please try again." },
+      { success: false, error: "Nie udało się utworzyć zlecenia — spróbuj ponownie za chwilę" },
       500
     );
   }
 });
 
 // Update order
-app.put("/:id", async (c) => {
+app.put("/:id{[0-9]+}", async (c) => {
   const id = parseInt(c.req.param("id"));
   const raw = await readJson(c);
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     return c.json<ApiResponse<null>>({ success: false, error: "Nieprawidłowe dane" }, 400);
   }
-  const { expectedUpdatedAt, ...rest } = raw as Record<string, unknown>;
+  const { expectedUpdatedAt, monthlyGi: rawGi, monthlyOfi: rawOfi, ...rest } = raw as Record<string, unknown>;
 
   // Check if order exists
   const existing = await db
@@ -886,7 +1137,7 @@ app.put("/:id", async (c) => {
 
   if (existing.length === 0) {
     return c.json<ApiResponse<null>>(
-      { success: false, error: "Order not found" },
+      { success: false, error: "Zlecenie nie istnieje (mogło zostać usunięte) — odśwież listę" },
       404
     );
   }
@@ -900,7 +1151,7 @@ app.put("/:id", async (c) => {
     return c.json<ApiResponse<null>>(
       {
         success: false,
-        error: "Missing expectedUpdatedAt — reload the order and retry.",
+        error: "Brak znacznika wersji zlecenia (expectedUpdatedAt) — odśwież zlecenie i spróbuj ponownie",
       },
       428
     );
@@ -911,7 +1162,17 @@ app.put("/:id", async (c) => {
   // Flagi tworzenia (`createContractor`, `createObject`, `contractor*`, `object*`)
   // z formularza edycji są ignorowane — PUT nie zakłada nowych kartotek.
   let fields: ReturnType<typeof parseOrderPatch>;
+  /*
+   * S-4 (test T3-S): kwoty linii „w tym GI” / „w tym OFI” także przy EDYCJI (jak przy przyjęciu, T1-W1). Zlecenie nie ma
+   * kolumn linii — kwoty trafiają tylko do migawki (linie „po zmianie”), więc podniesiona kwota nie idzie po cichu do ZDW.
+   * `undefined`/`null`/"" = bez zmiany podziału (linie z migawki, jak dotąd).
+   */
+  let lineIn: { monthlyGi: number | null; monthlyOfi: number | null } = { monthlyGi: null, monthlyOfi: null };
   try {
+    lineIn = {
+      monthlyGi: parseNumber(rawGi, { label: "Abonament GI", max: MAX_MONTHLY_NET }) ?? null,
+      monthlyOfi: parseNumber(rawOfi, { label: "Abonament OFI", max: MAX_MONTHLY_NET }) ?? null,
+    };
     fields = parseOrderPatch(rest);
   } catch (err) {
     if (isValidationError(err)) {
@@ -920,100 +1181,365 @@ app.put("/:id", async (c) => {
     throw err;
   }
 
-  /*
-   * I1 (bughunt 2026-11): zlecenie „zmiana” jeszcze NIE wprowadzone do kartoteki — edycja kwoty,
-   * kamer, zakresu usług, dzierżawy, długości umowy albo daty startu przelicza migawkę „było → będzie”
-   * (inaczej „Wprowadź do kartoteki” wpisywało stan z wygranej, a zlecenie/mail mówiły co innego).
-   * „Było” zostaje z migawki (stan obiektu przy wygranej/przyjęciu — reguły 409 SNAPSHOT_STALE bez
-   * zmian); bez migawki (sprzedaż jednorazowa) — bieżący stan obiektu.
-   */
   const cur = existing[0];
-  const TERM_KEYS = ["monthlyAmount", "cameraCount", "objectServices", "rentalAmount", "contractLengthMonths", "serviceStartDate"] as const;
+  /** Ostrzeżenia dla frontu (zapis się udał, ale biuro powinno coś zrobić) — `warnings: string[]`. */
+  const warnings: string[] = [];
+
   /*
-   * R7 (ADV2B-2/3): przeliczamy tylko przy REALNEJ zmianie wartości (OrderForm zawsze wysyła pełny
-   * payload — sama obecność klucza to nie zmiana). Poprawka telefonu czy notatki nie rusza migawki.
+   * L1 (bughunt 2026-11-L): płatnik = kontrahent obiektu (I3) także przy EDYCJI — zmiana obiektu albo
+   * płatnika przechodzi tę samą walidację co POST /orders. Sprawdzamy tylko, gdy jedno z pól faktycznie
+   * się zmienia (stare zlecenie z rozjazdem nadal da się poprawić w innych polach; apply i tak odmówi).
    */
-  const termNorm = (k: (typeof TERM_KEYS)[number], v: unknown): string => {
-    if (v === undefined || v === null || v === "") return "null";
-    if (k === "objectServices") {
-      const arr = typeof v === "string" ? (() => { try { return JSON.parse(v); } catch { return null; } })() : v;
-      if (!Array.isArray(arr)) return "null";
-      return JSON.stringify(
-        (arr as { service?: unknown; startDate?: unknown; endDate?: unknown; cameraCount?: unknown }[]).map((p) => [
-          p.service ?? null, p.startDate ?? null, p.endDate ?? null, p.cameraCount ?? null,
-        ])
-      );
+  {
+    const f = fields as Record<string, unknown>;
+    const objChanged = "objectId" in f && (f.objectId ?? null) !== (cur.objectId ?? null);
+    const payerChanged = "payerContractorId" in f && (f.payerContractorId ?? null) !== (cur.payerContractorId ?? null);
+    if (objChanged || payerChanged) {
+      const objId = ("objectId" in f ? f.objectId : cur.objectId) as number | null | undefined;
+      const payer = ("payerContractorId" in f ? f.payerContractorId : cur.payerContractorId) as number | null | undefined;
+      const obj = objId != null ? db.select().from(schema.objects).where(eq(schema.objects.id, objId)).get() : undefined;
+      if (obj && obj.contractorId !== (payer ?? null)) {
+        const owner = obj.contractorId != null
+          ? db.select({ name: schema.contractors.name }).from(schema.contractors).where(eq(schema.contractors.id, obj.contractorId)).get()
+          : undefined;
+        return c.json(
+          {
+            success: false,
+            code: "ORDER_PAYER_NOT_OWNER",
+            error: `Obiekt „${obj.name}” należy do ${owner ? `„${owner.name}”` : "innego kontrahenta"} — płatnikiem zlecenia na ten obiekt jest jego kontrahent (zmień płatnika i obiekt razem)`,
+          },
+          400
+        );
+      }
     }
-    if (typeof v === "number") return String(Math.round(v * 100) / 100);
-    return String(v);
-  };
+  }
+
+  /*
+   * ADV-L (bughunt 2026-11-ADV-L) — MODEL „ZMIANY WARUNKÓW” ZLECENIA (jedna reguła zamiast łatek):
+   *  1. Warunki = monthlyAmount, cameraCount, objectServices, rentalAmount, contractLengthMonths,
+   *     serviceStartDate. „Zmiana” = inna WARTOŚĆ niż zapisana na zleceniu przed PUT, porównana po
+   *     normalizacji (`orderTermsNorm`): kwoty liczbowo (grosze), daty jako daty, usługi jako ZBIÓR
+   *     (+ liczba kamer okresu kamer), a puste `object_services` ≡ okresy, które OrderForm odtwarza
+   *     z checkboxów „montaż kamer”/„wideo recepcja” (ADV-L1/L2). Pusta liczba kamer = brak informacji,
+   *     nie zmiana (ADV-L10). Pola nieobecne w body — bez zmian.
+   *  2. Tylko prawdziwa zmiana przelicza migawkę, i to wyłącznie w polach od zmienionych wejść
+   *     (pozostałe zostają z migawki — także ręczne poprawki z arkusza wygranej).
+   *  3. „Było” migawki jest NIENARUSZALNE (stan przy wygranej/przyjęciu, ADV-L3) — KPI „Wygrane”
+   *     (`wonMonthlyGain`) liczy przyrost względem pierwotnego „było”.
+   *  4. Po „Wprowadź do kartoteki” migawka pamięta OSTATNIO WPROWADZONE warunki (`applied`). Zlecenie jest
+   *     „do wprowadzenia” wtedy i tylko wtedy, gdy bieżące warunki dają niepustą korektę względem nich
+   *     (`correction`, data = dzień edycji, ADV-L8); powrót do wprowadzonych przywraca `applied_at`
+   *     (ADV-L4). Zlecenie anulowane — stan wprowadzenia się nie zmienia.
+   *  5. Ręczny koniec umowy z arkusza (`manualEnd`) przeżywa powrót kwot; wyliczony — liczy się od nowa
+   *     (ADV-L5 vs L4).
+   */
+  const snapCur = parseOrderSnapshot(cur.serviceChanges);
+  if (cur.kind === "zmiana" && "cameraCount" in fields && (fields as Record<string, unknown>).cameraCount == null && cur.cameraCount != null) {
+    if (snapCur) {
+      /*
+       * L11 (bughunt 2026-11-L): na zleceniu ze ZMIANĄ (migawka z wygranej albo niepusta różnica przy
+       * przyjęciu) liczba kamer to łączny STAN DOCELOWY — wyczyszczone pole = „bez zmiany”, rozbudowa nie
+       * znika po cichu. ADV-L10: zlecenie bez migawki (serwis: „ile kamer wymienić”) — pole można wyczyścić.
+       */
+      delete (fields as Record<string, unknown>).cameraCount;
+      // S2-4 (test S2): faktyczny stan docelowy to kamery z migawki (`after`), nie kolumna zlecenia — po wcześniejszej
+      // edycji zlecenie trzymało 2, a migawka 4 (przycięta do kartoteki); tekst mówił „zostaje 2”.
+      const keepCams = snapCur.after?.cameraCount ?? cur.cameraCount;
+      warnings.push(`Pusta liczba kamer na zleceniu zmiany oznacza „bez zmiany” — zostaje ${keepCams} (łączny stan docelowy obiektu)`);
+    }
+  }
+
+  /*
+   * T1-W1: przełącznik usługi (grupa interwencyjna, wideo recepcja, montaż kamer) włączony albo wyłączony w PUT
+   * zlecenia na istniejący obiekt zmienia zakres usług zlecenia tak samo jak przy przyjęciu (`orderFlagServices`).
+   * Formularz wysyła już spójny zakres; to ścieżka dla klientów, które przełączają samą flagę. Bez przełączenia
+   * nic się nie dzieje (ADV-L1/L2: odtworzone okresy nadal nie są zmianą).
+   */
+  if (cur.kind === "zmiana") {
+    const f = fields as Record<string, unknown>;
+    const flagOf = { gi: "interventionGroup", wideorecepcja: "videoReception", kamery: "isCameraInstallation" } as const;
+    const toggled = (Object.keys(flagOf) as (keyof typeof flagOf)[]).filter(
+      (k) => typeof f[flagOf[k]] === "boolean" && !!f[flagOf[k]] !== !!cur[flagOf[k]]
+    );
+    if (toggled.length) {
+      const startDate = String((f.serviceStartDate as string | undefined) || cur.serviceStartDate || todayIso()).slice(0, 10);
+      const base = orderPeriodsOf("objectServices" in f ? f.objectServices : cur.objectServices);
+      let per: ObjectServiceInput[] = (base && base.length
+        ? base
+        : [
+            ...(cur.isCameraInstallation ? [{ service: "kamery", startDate, endDate: null, cameraCount: cur.cameraCount ?? null }] : []),
+            ...(cur.videoReception ? [{ service: "wideorecepcja", startDate, endDate: null }] : []),
+          ]) as ObjectServiceInput[];
+      for (const k of toggled) {
+        const on = !!f[flagOf[k]];
+        const has = per.some((p) => normalizeServiceKey(p.service) === k);
+        if (on && !has) {
+          per = [...per, (k === "kamery"
+            ? { service: k, startDate, endDate: null, cameraCount: ((f.cameraCount as number | null | undefined) ?? cur.cameraCount) ?? null }
+            : { service: k, startDate, endDate: null }) as ObjectServiceInput];
+        } else if (!on && has && k !== "kamery") {
+          // Wyłączony montaż kamer nie zdejmuje kamer (mogą być już na obiekcie); GI/wideorecepcja — tak.
+          per = per.filter((p) => normalizeServiceKey(p.service) !== k);
+        }
+      }
+      f.objectServices = per;
+    }
+  }
+
   const changedTerms = new Set(
-    TERM_KEYS.filter((k) => k in fields && termNorm(k, (fields as Record<string, unknown>)[k]) !== termNorm(k, (cur as Record<string, unknown>)[k]))
+    ORDER_TERM_KEYS.filter((k) => {
+      if (!(k in fields)) return false;
+      const v = (fields as Record<string, unknown>)[k];
+      if (k === "cameraCount" && (v === null || v === undefined || v === "")) return false;   // ADV-L10
+      return orderTermNorm(k, v, cur) !== orderTermNorm(k, (cur as Record<string, unknown>)[k], cur);
+    })
   );
-  let recomputed: { serviceChanges: string | null } | null = null;
-  if (cur.kind === "zmiana" && !cur.appliedAt && changedTerms.size > 0) {
+  // ADV-L1/L2: okresy odtworzone przez formularz z checkboxów przy pustym `object_services` — nie zapisujemy
+  // ich (pole zostaje puste, jak przy przyjęciu), bo inaczej same zaczęłyby zakładać usługi w migawce.
+  if ("objectServices" in fields && !changedTerms.has("objectServices") && cur.objectServices == null) {
+    delete (fields as Record<string, unknown>).objectServices;
+  }
+
+  /*
+   * S-4: podział GI/OFI zmieniony w edycji (inna kwota linii niż w bieżących warunkach zlecenia) to zmiana abonamentu —
+   * przelicza migawkę jak zmiana kwoty (łączna kwota zostaje, ZDW = reszta). Ta sama kwota linii = bez zmiany.
+   */
+  let lineChanged = false;
+  if (cur.kind === "zmiana" && cur.objectId != null && (lineIn.monthlyGi != null || lineIn.monthlyOfi != null)) {
+    const objL = db.select().from(schema.objects).where(eq(schema.objects.id, cur.objectId)).get();
+    const baseL = snapCur?.after ?? (objL ? objectServiceState(withContractedServiceFlags(db, objL)) : null);
+    const r2 = (v: number | null | undefined) => Math.round((v ?? 0) * 100);
+    lineChanged =
+      !!baseL &&
+      ((lineIn.monthlyGi != null && r2(lineIn.monthlyGi) !== r2(baseL.monthlyGi)) ||
+        (lineIn.monthlyOfi != null && r2(lineIn.monthlyOfi) !== r2(baseL.monthlyOfi)));
+    if (lineChanged) changedTerms.add("monthlyAmount");
+  }
+
+  let recomputed: { serviceChanges: string | null; appliedAt?: string | null; appliedBy?: number | null } | null = null;
+  /** Wpis w dzienniku zlecenia o zmianie stanu „wprowadzone do kartoteki”. */
+  let appliedLog: { oldValue: string | null; newValue: string | null; summary: string } | null = null;
+  if (cur.kind === "zmiana" && changedTerms.size > 0) {
     const merged = { ...cur, ...fields } as typeof cur;
     const objId = merged.objectId;
-    const snap = parseServiceChanges(cur.serviceChanges);
+    const snap = snapCur;
     const obj = objId != null ? db.select().from(schema.objects).where(eq(schema.objects.id, objId)).get() : undefined;
     if (obj) {
-      const before = snap?.before ?? objectServiceState(withContractedServiceFlags(db, obj));
-      const rawSvc = typeof merged.objectServices === "string" ? JSON.parse(merged.objectServices) : merged.objectServices;
-      const periods = Array.isArray(rawSvc) ? (rawSvc as { service: string; cameraCount?: number | null }[]) : [];
+      const current = objectServiceState(withContractedServiceFlags(db, obj));
+      // ADV-L3: „było” = migawka z wygranej/przyjęcia (nienaruszalne); bez migawki — bieżąca kartoteka.
+      const before = snap?.before ?? current;
+      const periods = orderPeriodsOf(merged.objectServices) ?? [];
       const services = periods.map((p) => normalizeServiceKey(p.service)).filter((k): k is ServiceKey => !!k);
       let cams = merged.cameraCount ?? periods.find((p) => p.service === "kamery")?.cameraCount ?? snap?.after.cameraCount ?? null;
-      // R7 (ADV2B-2): ta sama reguła co przy przyjęciu zlecenia (I3, `createOrderInTransactionSync`):
-      // liczba kamer na zleceniu = łączny stan docelowy; mniejsza niż w kartotece („montaż 4 kamer”
-      // na obiekcie z 8) = bez zmiany kamer, nie 400. Zmniejszenia robi się w kartotece obiektu.
+      // R7 (ADV2B-2): liczba kamer = łączny stan docelowy; mniejsza niż „było” = bez zmiany kamer
+      // (zmniejszenia robi się w kartotece obiektu) — ta sama reguła co przy przyjęciu zlecenia (I3).
+      /** T1-Ś1: liczba kamer zlecenia mniejsza niż „było” — ostrzeżenie (gdy zlecenie nie było jeszcze wprowadzone). */
+      let clampedCams: string | null = null;
       if (cams != null && before.services.includes("kamery") && before.cameraCount != null && cams < before.cameraCount) {
+        if (changedTerms.has("cameraCount") || changedTerms.has("objectServices")) {
+          clampedCams = `Liczba kamer na zleceniu (${cams}) jest mniejsza niż w kartotece (${before.cameraCount}) — zlecenie nie zmniejsza liczby kamer; zmniejszenie zrób w kartotece obiektu (zakończ okres)`;
+        }
         cams = before.cameraCount;
       }
+      const ch = (k: OrderTermKey) => changedTerms.has(k);
       // Linie GI/OFI ustalone przy wygranej (oferta z sekcjami „gi”/„ofi”) zostają; reszta kwoty → ZDW.
       const keepLine = (k: "monthlyGi" | "monthlyOfi") =>
         snap && (snap.before[k] ?? null) !== (snap.after[k] ?? null) ? snap.after[k] ?? null : null;
       const snapTotal = snap ? (snap.after.monthlyZdw ?? 0) + (snap.after.monthlyOfi ?? 0) + (snap.after.monthlyGi ?? 0) : null;
-      /*
-       * R7 (ADV2B-3): pola migawki, których wejścia się NIE zmieniły, zostają z migawki — także ręczne
-       * poprawki biura z arkusza wygranej (dzierżawa, koniec umowy, linie). Przeliczamy tylko pola
-       * pochodne od faktycznie zmienionych wejść.
-       */
+      // R7 (ADV2B-3): pola, których wejścia się NIE zmieniły, zostają z migawki (także ręczne poprawki z arkusza).
+      const keep: ServiceState | null = snap?.after ?? null;
       const override: Partial<ServiceState> = {};
-      if (snap) {
-        const ch = (k: (typeof TERM_KEYS)[number]) => changedTerms.has(k);
+      if (keep) {
         if (!ch("cameraCount") && !ch("objectServices")) {
-          override.services = snap.after.services;
-          override.cameraCount = snap.after.cameraCount;
+          override.services = keep.services;
+          override.cameraCount = keep.cameraCount;
         }
         if (!ch("monthlyAmount")) {
-          override.monthlyZdw = snap.after.monthlyZdw;
-          override.monthlyOfi = snap.after.monthlyOfi;
-          override.monthlyGi = snap.after.monthlyGi;
+          override.monthlyZdw = keep.monthlyZdw;
+          override.monthlyOfi = keep.monthlyOfi;
+          override.monthlyGi = keep.monthlyGi;
         }
-        if (!ch("rentalAmount")) override.monthlyRental = snap.after.monthlyRental;
-        // Koniec umowy zależy od długości umowy i daty startu. Gdy migawka już go zmieniała (wyliczony
-        // albo poprawiony ręcznie), a te wejścia stoją — zostaje z migawki.
-        if (!ch("contractLengthMonths") && !ch("serviceStartDate") && (snap.after.expectedEndDate ?? null) !== (snap.before.expectedEndDate ?? null)) {
-          override.expectedEndDate = snap.after.expectedEndDate;
-        }
+        if (!ch("rentalAmount")) override.monthlyRental = keep.monthlyRental;
       }
+      /*
+       * Koniec umowy zmienia się przy zleceniu TYLKO razem z abonamentem (G1, `withAbonament`). Wyliczony
+       * liczymy zawsze od nowa (L4: powrót kwot zdejmuje pochodne przedłużenie). ADV-L5: ręczny koniec
+       * z arkusza wygranej (`manualEnd`, rozpoznany raz i trzymany w migawce) stosujemy, gdy abonament się
+       * zmienia, a długość umowy i start są takie jak przy jego wpisaniu — powrót kwot go nie kasuje.
+       */
+      const pin = snap && "manualEnd" in snap ? snap.manualEnd ?? null : inferManualEnd(snap, cur);
+      const pinApplies = !!pin && (pin.months ?? null) === (merged.contractLengthMonths ?? null) && (pin.start ?? null) === (merged.serviceStartDate ?? null);
+      /*
+       * Ostatnio wprowadzone warunki. ADV-L2-6: `applied_at` bez czytelnej migawki = zlecenie wprowadzone ze stanem
+       * nieznanym — korekta liczy się od bieżącej kartoteki (a nie „nigdy niewprowadzone” z martwym `applied_at`).
+       */
+      const appliedRec: AppliedRecord | null =
+        snap?.applied ??
+        (cur.appliedAt
+          ? snap
+            ? { target: snap.after, state: snap.after, effectiveDate: snap.effectiveDate, at: cur.appliedAt, by: cur.appliedBy ?? null }
+            : { target: current, state: current, effectiveDate: todayIso(), at: cur.appliedAt, by: cur.appliedBy ?? null }
+          : null);
+      /*
+       * L4 (bughunt 2026-11, test własnościowy T1): warunek WYCZYSZCZONY na zleceniu (kwota, dzierżawa, długość umowy,
+       * start → puste) = „zlecenie nie zmienia tej wartości” — tak jak pusta liczba kamer (ADV-L10). Wartość bierzemy
+       * z ostatnio wprowadzonych warunków (bez wprowadzenia — z „było”), więc korekta nie niesie zmiany wyczyszczonego
+       * pola, a powrót do wprowadzonych przywraca stan „wprowadzone”. Wcześniej pusta kwota brała łączną kwotę
+       * z migawki (ostatnio wpisaną: korekta „400 → 1400” zostawała), a pusta dzierżawa / długość umowy — wartość
+       * z „było” (korekta cofała wprowadzoną zmianę).
+       */
+      const unchangedBase = appliedRec?.target ?? before;
+      if (ch("monthlyAmount") && merged.monthlyAmount == null && !(lineChanged && cur.monthlyAmount == null)) {
+        override.monthlyZdw = unchangedBase.monthlyZdw;
+        override.monthlyOfi = unchangedBase.monthlyOfi;
+        override.monthlyGi = unchangedBase.monthlyGi;
+      }
+      if (ch("rentalAmount") && merged.rentalAmount == null) override.monthlyRental = unchangedBase.monthlyRental;
+      // Bez długości umowy nie ma nowego końca umowy: zostaje ostatnio wprowadzony (bez wprowadzenia — „było”, jak dotąd).
+      if (merged.contractLengthMonths == null && (ch("contractLengthMonths") || appliedRec)) override.expectedEndDate = unchangedBase.expectedEndDate;
+      // Wyczyszczony start po wprowadzeniu: data zmiany wraca do tej, z którą warunki wprowadzono (koniec umowy jak wprowadzony).
+      const clearedStartDate =
+        ch("serviceStartDate") && !merged.serviceStartDate && appliedRec ? appliedRec.termsEffectiveDate ?? null : null;
+      /*
+       * ADV-L2-4: usługa już WPROWADZONA do kartoteki, której zlecenie nie ma — zlecenie jej nie wycofuje (okres
+       * kończy się w kartotece obiektu, jak przy mniejszej liczbie kamer). Migawka zachowuje ją w „po zmianie”,
+       * a użytkownik dostaje komunikat (to zmiana warunków, nie „powrót do wprowadzonych”).
+       */
+      const removedApplied =
+        appliedRec && override.services === undefined
+          ? appliedRec.target.services.filter((s) => !services.includes(s) && !before.services.includes(s))
+          : [];
+      if (removedApplied.length) services.push(...removedApplied);
+      const removedLabel = removedApplied.map((s) => SERVICE_BY_KEY[s]?.label ?? s).join(", ");
+      const removedWarning = removedApplied.length
+        ? `Zlecenie było już wprowadzone do kartoteki — usługi wprowadzonej do kartoteki nie wycofuje się ze zlecenia (zakończ okres w kartotece obiektu): ${removedLabel}`
+        : null;
       try {
-        const ch = computeServiceChanges(before, {
+        const target = {
           services,
           cameraCount: cams,
           monthlyTotal: merged.monthlyAmount ?? (snapTotal && snapTotal > 0 ? snapTotal : null),
           monthlyRental: merged.rentalAmount ?? null,
           contractMonths: merged.contractLengthMonths ?? null,
-          effectiveDate: (changedTerms.has("serviceStartDate") ? merged.serviceStartDate : null) || snap?.effectiveDate || merged.serviceStartDate || todayIso(),
-          lineTargets: { monthlyGi: keepLine("monthlyGi"), monthlyOfi: keepLine("monthlyOfi") },
-          endDatePolicy: "withAbonament",
-          override,
-        });
-        recomputed = { serviceChanges: ch.empty ? null : JSON.stringify({ ...ch, objectId: snap?.objectId ?? objId }) };
+          effectiveDate: (ch("serviceStartDate") ? merged.serviceStartDate : null) || clearedStartDate || snap?.effectiveDate || merged.serviceStartDate || todayIso(),
+          lineTargets: {
+            monthlyGi: lineIn.monthlyGi ?? keepLine("monthlyGi"),
+            monthlyOfi: lineIn.monthlyOfi ?? keepLine("monthlyOfi"),
+          },
+          endDatePolicy: "withAbonament" as const,
+        };
+        let next = computeServiceChanges(before, { ...target, override });
+        if (pin && pinApplies && abonamentChangedIn(next)) {
+          next = computeServiceChanges(before, { ...target, override: { ...override, expectedEndDate: pin.date } });
+        }
+        const base: OrderSnapshot = { ...next, objectId: snap?.objectId ?? objId, manualEnd: pin };
+        // ADV-L8: korekta po wprowadzeniu obowiązuje od dnia edycji (albo od późniejszego nowego startu), nie wstecz.
+        const today = todayIso();
+        const corrDate = ch("serviceStartDate") && merged.serviceStartDate && merged.serviceStartDate > today ? merged.serviceStartDate : today;
+        if (!appliedRec) {
+          // Nigdy nie wprowadzone: pusta różnica = brak migawki (przycisk „Wprowadź” znika).
+          recomputed = { serviceChanges: next.empty ? null : JSON.stringify(base) };
+          if (clampedCams) warnings.push(clampedCams);
+        } else if (merged.status === "cancelled") {
+          /*
+           * ADV-L4: anulowane zlecenie — warunki się zapisują, `applied_at` zostaje jaki był. ADV-L2-1: korektę liczymy
+           * i zapisujemy jak na otwartym zleceniu; stan wprowadzenia wylicza się przy przywróceniu zlecenia
+           * (`reconcileAfterUncancel`), więc zaległa zmiana nie ginie i nie zostaje martwy przycisk.
+           */
+          const { correction, effective } = correctionFor(next.after, appliedRec, corrDate, obj.id);
+          recomputed = { serviceChanges: JSON.stringify({ ...base, applied: appliedRec, correction: effective.empty ? null : correction }) };
+          warnings.push("Zlecenie jest anulowane — zmiana warunków nie zmienia stanu wprowadzenia do kartoteki");
+          if (!effective.empty) warnings.push(`Po przywróceniu zlecenia zmiana będzie do wprowadzenia do kartoteki: ${correction.labels.join("; ")}`);
+        } else {
+          const { correction, effective, fewerCams } = correctionFor(next.after, appliedRec, corrDate, obj.id);
+          if (effective.empty) {
+            recomputed = {
+              serviceChanges: JSON.stringify({ ...base, applied: appliedRec, correction: null }),
+              appliedAt: appliedRec.at,
+              appliedBy: appliedRec.by,
+            };
+            if (!cur.appliedAt) {
+              warnings.push(
+                correction.empty && !fewerCams && !removedWarning
+                  ? "Warunki zlecenia wróciły do wprowadzonych do kartoteki — zlecenie znów jest oznaczone jako wprowadzone"
+                  : "Bieżące warunki zlecenia niczego nie zmieniają w kartotece względem ostatniego wprowadzenia — zlecenie znów jest oznaczone jako wprowadzone"
+              );
+              if (removedWarning) warnings.push(removedWarning);
+              appliedLog = {
+                oldValue: null,
+                newValue: appliedRec.at,
+                summary: removedWarning
+                  ? "Bieżące warunki zlecenia niczego nie zmieniają w kartotece względem ostatniego wprowadzenia — przywrócono stan „wprowadzone”"
+                  : "Warunki zlecenia wróciły do wprowadzonych do kartoteki — przywrócono stan „wprowadzone”",
+              };
+            } else if (removedWarning) {
+              warnings.push(removedWarning);
+              if (fewerCams) warnings.push("Mniejszej liczby kamer nie wprowadza się ze zlecenia (zakończ okres w kartotece obiektu)");
+            } else if (fewerCams) {
+              warnings.push("Zlecenie było już wprowadzone do kartoteki — mniejszej liczby kamer nie wprowadza się ze zlecenia (zakończ okres w kartotece obiektu)");
+            } else if (!correction.empty) {
+              warnings.push(`Zlecenie było już wprowadzone do kartoteki — kartoteka ma już te warunki: ${correction.labels.join("; ")}`);
+            } else if (ch("contractLengthMonths") || ch("serviceStartDate")) {
+              // ADV-L9: nic nie zmniejszono — długość/start przestawiają koniec umowy tylko razem z abonamentem.
+              warnings.push(
+                "Zlecenie było już wprowadzone do kartoteki — długość umowy i data startu zmieniają koniec umowy w kartotece tylko razem ze zmianą abonamentu, więc kartoteka zostaje bez zmian"
+              );
+            }
+          } else {
+            recomputed = {
+              serviceChanges: JSON.stringify({ ...base, applied: appliedRec, correction }),
+              appliedAt: null,
+              appliedBy: null,
+            };
+            warnings.push(`Zlecenie było już wprowadzone do kartoteki — wprowadź zmianę ponownie („Wprowadź do kartoteki”): ${correction.labels.join("; ")}`);
+            if (fewerCams) warnings.push("Mniejszej liczby kamer nie wprowadza się ze zlecenia (zakończ okres w kartotece obiektu)");
+            if (removedWarning) warnings.push(removedWarning);
+            if (cur.appliedAt) {
+              appliedLog = {
+                oldValue: cur.appliedAt,
+                newValue: null,
+                summary: `Zmieniono warunki zlecenia po wprowadzeniu do kartoteki — do ponownego wprowadzenia: ${correction.labels.join("; ")}`,
+              };
+            }
+          }
+        }
       } catch (err) {
         if ((err as { status?: unknown }).status === 400) {
           return c.json({ success: false, error: (err as Error).message, code: "CHANGES_INVALID" }, 400);
         }
         throw err;
+      }
+    }
+  }
+
+  /*
+   * T1-Ś4: zlecenie, które ZAŁOŻYŁO obiekt (`nowy_obiekt`), wpisało warunki do kartoteki raz, przy przyjęciu.
+   * Późniejsza zmiana warunków zlecenia kartoteki nie zmienia (model L2 dotyczy zleceń `zmiana`; przebudowa
+   * na „korektę do wprowadzenia” wymagałaby migawki dla nowego obiektu i zmiany KPI) — mówimy to wprost.
+   */
+  if (cur.kind === "nowy_obiekt" && cur.objectId != null && changedTerms.size > 0) {
+    const what: Record<OrderTermKey, string> = {
+      monthlyAmount: "abonament",
+      cameraCount: "liczba kamer",
+      objectServices: "usługi",
+      rentalAmount: "dzierżawa",
+      contractLengthMonths: "długość umowy",
+      serviceStartDate: "start usługi",
+    };
+    warnings.push(
+      `Kartoteka obiektu nie została zmieniona — obiekt założono z tego zlecenia przy przyjęciu, a zmiana na zleceniu (${[...changedTerms].map((k) => what[k]).join(", ")}) nie trafia do kartoteki; popraw ją w kartotece obiektu`
+    );
+  }
+
+  // ADV-L2-1: przywrócenie z anulowanych bez zmiany warunków — stan wprowadzenia liczymy z bieżących warunków.
+  {
+    const nextStatus = (fields as Record<string, unknown>).status;
+    if (!recomputed && cur.status === "cancelled" && typeof nextStatus === "string" && nextStatus !== "cancelled") {
+      const rc = reconcileAfterUncancel({ ...cur, ...fields } as typeof cur);
+      if (rc) {
+        recomputed = rc.set;
+        if (rc.log) appliedLog = rc.log;
+        if (rc.pendingLabels) warnings.push(`Zlecenie przywrócone z anulowanych — zmiana do wprowadzenia do kartoteki („Wprowadź do kartoteki”): ${rc.pendingLabels.join("; ")}`);
       }
     }
   }
@@ -1037,21 +1563,38 @@ app.put("/:id", async (c) => {
     return c.json<ApiResponse<null>>(
       {
         success: false,
-        error: "Order was modified by someone else. Please reload and retry.",
+        error: "Zlecenie zostało w międzyczasie zmienione przez kogoś innego — odśwież je i wprowadź zmianę ponownie",
       },
       409
     );
   }
+  if (appliedLog) {
+    logActivity(db, {
+      entityType: "order",
+      entityId: id,
+      objectId: result[0].objectId ?? null,
+      user: getUser(c) ?? null,
+      action: "updated",
+      field: "applied_at",
+      oldValue: appliedLog.oldValue,
+      newValue: appliedLog.newValue,
+      summary: appliedLog.summary,
+    });
+  }
 
-  return c.json<ApiResponse<typeof result[0]>>({
+  return c.json({
     success: true,
-    data: result[0],
+    // S-1 (test T3-S): ostrzeżenia także W obiekcie zlecenia — ten sam kształt co POST /orders (`data.warnings`);
+    // front czytał `res.data.warnings` i ostrzeżenia z edycji nie pokazywały się nigdy. Na górze zostają dla zgodności.
+    data: { ...result[0], warnings },
+    // L2/L11 (bughunt 2026-11-L): zawsze obecne, zwykle puste.
+    warnings,
     message: "Order updated successfully",
   });
 });
 
 // Delete order
-app.delete("/:id", async (c) => {
+app.delete("/:id{[0-9]+}", async (c) => {
   const id = parseInt(c.req.param("id"));
 
   // Check if order exists
@@ -1063,7 +1606,7 @@ app.delete("/:id", async (c) => {
 
   if (existing.length === 0) {
     return c.json<ApiResponse<null>>(
-      { success: false, error: "Order not found" },
+      { success: false, error: "Zlecenie nie istnieje (mogło zostać usunięte) — odśwież listę" },
       404
     );
   }
@@ -1077,7 +1620,7 @@ app.delete("/:id", async (c) => {
 });
 
 // Update order status
-app.patch("/:id/status", async (c) => {
+app.patch("/:id{[0-9]+}/status", async (c) => {
   const id = parseInt(c.req.param("id"));
   const raw = await readJson(c);
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
@@ -1093,7 +1636,7 @@ app.patch("/:id/status", async (c) => {
 
   if (existing.length === 0) {
     return c.json<ApiResponse<null>>(
-      { success: false, error: "Order not found" },
+      { success: false, error: "Zlecenie nie istnieje (mogło zostać usunięte) — odśwież listę" },
       404
     );
   }
@@ -1116,16 +1659,21 @@ app.patch("/:id/status", async (c) => {
     return c.json<ApiResponse<null>>(
       {
         success: false,
-        error: "Missing expectedUpdatedAt — reload the order and retry.",
+        error: "Brak znacznika wersji zlecenia (expectedUpdatedAt) — odśwież zlecenie i spróbuj ponownie",
       },
       428
     );
   }
 
+  // ADV-L2-1: przywrócenie z anulowanych — stan wprowadzenia z bieżących warunków zlecenia (korekta nie ginie).
+  const cur = existing[0];
+  const reconciled = cur.status === "cancelled" && status !== "cancelled" ? reconcileAfterUncancel({ ...cur, status }) : null;
+
   const result = await db
     .update(schema.orders)
     .set({
       status,
+      ...(reconciled?.set ?? {}),
       updatedAt: new Date().toISOString(),
     })
     .where(
@@ -1140,15 +1688,33 @@ app.patch("/:id/status", async (c) => {
     return c.json<ApiResponse<null>>(
       {
         success: false,
-        error: "Order was modified by someone else. Please reload and retry.",
+        error: "Zlecenie zostało w międzyczasie zmienione przez kogoś innego — odśwież je i wprowadź zmianę ponownie",
       },
       409
     );
   }
 
-  return c.json<ApiResponse<typeof result[0]>>({
+  if (reconciled?.log) {
+    logActivity(db, {
+      entityType: "order",
+      entityId: id,
+      objectId: result[0].objectId ?? null,
+      user: getUser(c) ?? null,
+      action: "updated",
+      field: "applied_at",
+      oldValue: reconciled.log.oldValue,
+      newValue: reconciled.log.newValue,
+      summary: reconciled.log.summary,
+    });
+  }
+
+  // S-1: ten sam kształt co PUT — `data.warnings` (np. zaległa zmiana do wprowadzenia po przywróceniu z anulowanych).
+  const statusWarnings = reconciled?.pendingLabels
+    ? [`Zlecenie przywrócone z anulowanych — zmiana do wprowadzenia do kartoteki („Wprowadź do kartoteki”): ${reconciled.pendingLabels.join("; ")}`]
+    : [];
+  return c.json<ApiResponse<typeof result[0] & { warnings: string[] }>>({
     success: true,
-    data: result[0],
+    data: { ...result[0], warnings: statusWarnings },
     message: "Order status updated successfully",
   });
 });

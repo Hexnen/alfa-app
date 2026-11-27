@@ -420,9 +420,13 @@ const API_TAB_MAP: { prefix: string; tabs: string[]; writeTabs?: string[] }[] = 
     tabs: ["technical/projekty", "handlowy/leady"],
     writeTabs: ["technical/projekty", "handlowy/leady"],
   },
-  // Biblioteka szablonów kamer: designer handlowca CZYTA ją z `handlowy/leady`, zapis
-  // wyłącznie `technical/szablony`.
-  { prefix: "/camera-models", tabs: ["technical/szablony", "handlowy/leady"], writeTabs: ["technical/szablony"] },
+  // Biblioteka szablonów kamer: designer CZYTA ją z `handlowy/leady` (handlowiec) i
+  // `technical/projekty` (technik rysujący projekt), zapis wyłącznie `technical/szablony`.
+  {
+    prefix: "/camera-models",
+    tabs: ["technical/szablony", "technical/projekty", "handlowy/leady"],
+    writeTabs: ["technical/szablony"],
+  },
   { prefix: "/warehouse", tabs: ["technical/magazyn"] },
   { prefix: "/manuals", tabs: ["technical/manuale"] },
   // Kalendarz obsługuje DWA działy jednym routerem, więc ten wpis jest tylko grubą

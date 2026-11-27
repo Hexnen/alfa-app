@@ -87,6 +87,7 @@ import {
   describeActivity,
   fmtRelative,
   initials,
+  camerasCount,
   pillClass,
   statusBadgeClass,
   fmtRange,
@@ -135,7 +136,7 @@ import {
   type WorkflowTransition,
 } from "@/lib/api";
 import {
-  activeServiceFlagsOf,
+  currentServiceFlagsOf,
   installationTypeLabels,
   isServicePeriodEnded,
   isServicePeriodPlanned,
@@ -467,9 +468,34 @@ export function ObjectDetails() {
   // dziś. Starszy backend okresów nie odsyła (`services?`), więc pigułki „co
   // obiekt ma dziś” liczymy z okresów, gdy są, a w przeciwnym razie z flag.
   const periods: ObjectService[] = object.services ?? [];
+  /*
+   * T1-Ś2 (ekipa L4): pigułki = stan „na dziś” jak lista i API (cache `cacheFlagsFromServices`):
+   * okresy zaplanowane (start > dziś) obok trwających NIE wchodzą do bieżącej liczby kamer —
+   * pokazujemy je osobno jako zaplanowane („od 01.03.2027: +2 kamery”).
+   */
+  const current = periods.length > 0 ? currentServiceFlagsOf(periods, today) : null;
+  const plannedByDate = new Map<string, ObjectService[]>();
+  for (const p of current?.planned ?? []) plannedByDate.set(p.startDate, [...(plannedByDate.get(p.startDate) ?? []), p]);
+  const plannedPills = [...plannedByDate.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([date, ps]) => {
+      const camPs = ps.filter((p) => p.service === "kamery");
+      const parts: string[] = [];
+      if (camPs.length) {
+        parts.push(
+          camPs.some((p) => p.cameraCount == null)
+            ? "+ kamery (ilość?)"
+            : `+${camerasCount(camPs.reduce((s, p) => s + (p.cameraCount ?? 0), 0))}`
+        );
+      }
+      for (const k of [...new Set(ps.filter((p) => p.service !== "kamery").map((p) => p.service))]) {
+        parts.push(`+ ${objectServiceLabels[k]}`);
+      }
+      return { date, text: `od ${formatDate(date)}: ${parts.join(", ")}` };
+    });
   const flags =
-    periods.length > 0
-      ? activeServiceFlagsOf(periods, today)
+    current
+      ? current.flags
       : {
           hasCameras: object.hasCameras,
           hasSswin: object.hasSswin,
@@ -566,6 +592,16 @@ export function ObjectDetails() {
             {k === "kamery"
               ? `Kamery ${flags.cameraCount ?? "(ilość?)"}`
               : objectServiceLabels[k]}
+          </span>
+        ))}
+        {plannedPills.map((pp) => (
+          <span
+            key={pp.date}
+            className={pillClass("muted")}
+            data-testid="object-planned-services"
+            {...tip("Zaplanowane — wchodzi w dniu startu okresu; do tego czasu nie wlicza się do bieżącej liczby kamer ani usług (lista obiektów, analityka)")}
+          >
+            {pp.text}
           </span>
         ))}
         <span

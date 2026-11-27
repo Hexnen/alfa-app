@@ -53,6 +53,7 @@ import {
   type OfferPackage,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { camerasCount } from "@/lib/calendar-labels";
 
 // Designer to samodzielna strona (frontend/public/monitoring/designer.html) —
 // mapa satelitarna z kamerami, otwierana w nowej karcie z ?id= projektu.
@@ -172,7 +173,7 @@ export function Monitoring() {
             (p) =>
               p.name ===
               window.prompt(
-                `Pakiet do wyceny (${project.cameras} kamer):\n` +
+                `Pakiet do wyceny (${camerasCount(project.cameras)}):\n` +
                   cctvPackages.map((x) => `• ${x.name}`).join("\n"),
                 cctvPackages[0].name
               )
@@ -611,7 +612,7 @@ export function Monitoring() {
                               size="icon"
                               disabled={quoting === p.id}
                               onClick={() => makeOffer(p)}
-                              title={`Wyceń: utwórz ofertę na ${p.cameras} kamer z tego projektu`}
+                              title={`Wyceń: utwórz ofertę na ${camerasCount(p.cameras)} z tego projektu`}
                             >
                               <Receipt className="h-4 w-4" />
                             </Button>

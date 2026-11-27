@@ -390,6 +390,7 @@ try {
     payerInvoiceEmail: "faktury@example.invalid",
     cameraCount: 6,
     serviceStartDate: "2026-12-15",
+    noSubscription: true,   // Ekipa S (S-3): nowy obiekt z usługą abonamentową bez kwoty — jawne „bez abonamentu”
   });
   ok("2k: wygrana prospekta bez oferty → 201 (nowy klient i obiekt)", winP.status === 201 && winP.data.createdContractor && winP.data.createdObject, winP);
   if (winP.status === 201) {

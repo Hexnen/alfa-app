@@ -40,6 +40,17 @@ import { zonedNow } from "../src/lib/tz.js";
 import type { PermissionMap } from "../src/lib/auth/permissions.js";
 import type { MonitoringPhoto, MonitoringProject, User } from "../src/db/schema.js";
 
+/**
+ * Ekipa L4 (T1-Ś2): odnowienie z datą zmiany w przyszłości wymaga jawnego `confirmEarly: true` (409 APPLY_BEFORE_EFFECTIVE).
+ * Fikstury tego pliku używają przyszłych dat startu — każdy POST …/win dostaje potwierdzenie (w trybie zlecenia pole jest ignorowane).
+ */
+function withConfirmEarly(method: string, path: string, body: unknown): unknown {
+  return method === "POST" && /\/win$/.test(path) && body && typeof body === "object" && !Array.isArray(body) && !("confirmEarly" in body)
+    ? { confirmEarly: true, ...(body as Record<string, unknown>) }
+    : body;
+}
+
+
 let failures = 0;
 function ok(label: string, cond: boolean, extra?: unknown) {
   console.log(`${cond ? "OK  " : "FAIL"} ${label}${cond ? "" : `\n     got: ${JSON.stringify(extra)?.slice(0, 900)}`}`);
@@ -90,7 +101,7 @@ function clientFor(user: User) {
   return async (method: string, path: string, body?: unknown, raw = false): Promise<Res> => {
     const res = await app.request(`/api${path}`, {
       method,
-      ...(body !== undefined ? { body: JSON.stringify(body), headers: { "Content-Type": "application/json" } } : {}),
+      ...(body !== undefined ? { body: JSON.stringify(withConfirmEarly(method, path, body)), headers: { "Content-Type": "application/json" } } : {}),
     });
     const text = await res.text();
     if (raw) return { status: res.status, text, ct: res.headers.get("content-type") };
@@ -339,7 +350,9 @@ try {
   const rid = rq.data?.request?.id as number;
   const t1 = await T("POST", `/monitoring/lead-requests/${rid}/project`, {});
   const techProj = t1.data?.project?.id as number;
-  ok("W3-1a: technik zakłada projekt z prośby → 201, done", t1.status === 201 && t1.data?.request?.status === "done", t1);
+  // K4 (ekipa K2): założenie nie zamyka prośby — „gotowe” jawnie przez …/done (pusty projekt → force).
+  const t1done = await T("POST", `/monitoring/lead-requests/${rid}/done`, { force: true });
+  ok("W3-1a: technik zakłada projekt z prośby → 201 pending, potem …/done → done", t1.status === 201 && t1.data?.request?.status === "pending" && t1done.status === 200 && t1done.data?.request?.status === "done", [t1, t1done]);
   const cX = contractor("Klient obcy X", spB.id);
   const oX = object(cX.id, "Obiekt obcy X", spB.id, [{ service: "kamery", cameraCount: 3 }]);
   const p0 = db.insert(schema.monitoringProjects).values({ name: `${P} projekt obiektu X`, address: "ul. Tajna 5", objectId: oX.id, data: "{}" }).returning().get();

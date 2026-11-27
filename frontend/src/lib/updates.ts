@@ -63,6 +63,33 @@ export interface VersionUpdate {
  */
 export const UPDATES_CURRENT: VersionUpdate[] = [
   {
+    version: "1.26.0",
+    date: "2026-11-27",
+    title: "Zlecenia na istniejącym obiekcie i wspólna praca w designerze",
+    entries: [
+      {
+        text: "Formularz zlecenia przyjmuje też rozszerzenie usługi na obiekcie z kartoteki, zamiast zakładać ten sam obiekt drugi raz",
+        type: "feat",
+        module: "kadry",
+      },
+      {
+        text: "Nad jednym projektem monitoringu mogą pracować dwie osoby naraz: zmiany w różnych elementach łączą się same, a pytanie pojawia się tylko przy tym samym elemencie",
+        type: "feat",
+        module: "techniczny",
+      },
+      {
+        text: "Do etapu „Kontakt” wystarczy telefon albo e-mail, a do wizji lokalnej pinezka albo adres obiektu",
+        type: "tweak",
+        module: "handlowy",
+      },
+      {
+        text: "Zlecenie na istniejącym obiekcie pokazuje zestawienie „było → będzie” z kwotami GI i OFI jeszcze przed zapisem",
+        type: "fix",
+        module: "kadry",
+      },
+    ],
+  },
+  {
     version: "1.25.0–1.25.1",
     date: "2026-11-26",
     title: "Lejek sprzedaży: od szansy do zlecenia",

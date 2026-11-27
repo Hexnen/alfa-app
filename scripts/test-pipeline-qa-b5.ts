@@ -235,7 +235,7 @@ function newLeadBody(title: string, nip: string, extra: Record<string, unknown> 
     ...extra,
   };
 }
-const winBody = { serviceStartDate: today, contractLengthMonths: 36, cameraCount: 6, payerInvoiceEmail: "faktury@example.invalid" };
+const winBody = { serviceStartDate: today, contractLengthMonths: 36, cameraCount: 6, payerInvoiceEmail: "faktury@example.invalid", noSubscription: true };   // Ekipa S (S-3): bez kwoty → jawne „bez abonamentu”
 
 try {
   // =========================================================================

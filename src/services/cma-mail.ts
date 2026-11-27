@@ -5,6 +5,7 @@ import nodemailer from "nodemailer";
 import Database from "better-sqlite3";
 import { eq, sql } from "drizzle-orm";
 import { db, schema } from "../db/index.js";
+import { plForm } from "../lib/pl-plural.js";
 import type {
   CmaMailSettings,
   NewCmaMailSettings,
@@ -1763,9 +1764,9 @@ function buildIssuesEmailContent(
   <p style="margin:0 0 16px;color:#64748b;font-size:13px;">Okres raportu: ${escapeHtml(range)}</p>
   <p style="margin:0 0 16px;font-size:14px;">
     Zdarzenia „${escapeHtml(classification)}”:
-    <strong>${objectCount}</strong> ${objectCount === 1 ? "obiekt" : "obiekty/obiektów"},
-    <strong>${cameraCount}</strong> ${cameraCount === 1 ? "kamera" : "kamery/kamer"},
-    <strong>${eventCount}</strong> ${eventCount === 1 ? "zdarzenie" : "zdarzenia/zdarzeń"}.
+    <strong>${objectCount}</strong> ${plForm(objectCount, "obiekt", "obiekty", "obiektów")},
+    <strong>${cameraCount}</strong> ${plForm(cameraCount, "kamera", "kamery", "kamer")},
+    <strong>${eventCount}</strong> ${plForm(eventCount, "zdarzenie", "zdarzenia", "zdarzeń")}.
   </p>
   ${objectsHtml}
   ${footerHtml}

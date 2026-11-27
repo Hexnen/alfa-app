@@ -124,6 +124,7 @@ import {
   type Technician,
   type WeatherBrief,
   WEATHER_BATCH_MAX,
+  apiErrorText,
 } from "@/lib/api";
 import {
   assigneeIdsInput,
@@ -391,8 +392,9 @@ const monthTitle = (d: Date) =>
   new Intl.DateTimeFormat("pl-PL", { month: "long", year: "numeric" }).format(d);
 
 
+// Kontrakt ekipy L: 409 przy przywracaniu/odanulowaniu zadania prośby o projekt — wspólne mapowanie błędów API.
 const errMsg = (err: unknown, fallback: string) =>
-  err instanceof Error && err.message ? err.message : fallback;
+  err instanceof Error && err.message ? apiErrorText(err, fallback) : fallback;
 
 const isMobile = () =>
   typeof window !== "undefined" &&

@@ -68,7 +68,7 @@ import {
 import { logActivity, logFieldDiffs } from "../lib/activity-log.js";
 import { touchLead } from "../lib/sales-leads.js";
 import { GateError, autoAdvanceToOffer } from "../lib/lead-readiness.js";
-import { expandProjectPackage, projectLeadForOffer } from "../lib/lead-projects.js";
+import { camerasPl, expandProjectPackage, projectLeadForOffer } from "../lib/lead-projects.js";
 import {
   canSeeLead,
   canSeeOffer,
@@ -84,6 +84,8 @@ import { createRateLimiter, clientIp } from "../lib/rate-limit.js";
 import { createDocumentSync } from "./warehouse.js";
 import { generateOrderNumber } from "../services/orders.js";
 import { joinAddress } from "../lib/maps-url.js";
+import { pickLeadOffer } from "../lib/lead-offer-choice.js";
+import { zonedNow } from "../lib/tz.js";
 
 const app = new Hono();
 
@@ -191,16 +193,21 @@ app.use("*", async (c, next) => {
   }
 });
 
-/** Wybrana oferta szansy (zaakceptowana, inaczej najnowsza nieodrzucona) — jedna reguła. */
+/**
+ * Wybrana oferta szansy — L8 (bughunt 2026-11-L): ta sama reguła co domyślna oferta arkusza wygranej
+ * (`pickLeadOffer`: zaakceptowana > najnowsza wysłana > najnowszy szkic, gdy nie ma wysłanych). Roboczy
+ * wariant obok wysłanej oferty nie zmienia już kwoty szansy w lejku.
+ */
 function chosenLeadOffer(dbx: DbOrTx, leadId: number, exclude?: Set<number>) {
   const offers = dbx
-    .select({ id: schema.offers.id, status: schema.offers.status, updatedAt: schema.offers.updatedAt })
+    .select({ id: schema.offers.id, status: schema.offers.status, validUntil: schema.offers.validUntil, updatedAt: schema.offers.updatedAt })
     .from(schema.offers)
     .where(eq(schema.offers.leadId, leadId))
-    .orderBy(desc(schema.offers.id))
+    .orderBy(desc(schema.offers.date), desc(schema.offers.id))
     .all()
     .filter((o) => !exclude?.has(o.id));
-  return offers.find((o) => o.status === "accepted") ?? offers.find((o) => o.status !== "rejected") ?? null;
+  // ADV-L7: status efektywny (wysłana po `validUntil` = po terminie) — jak arkusz wygranej i readiness.
+  return pickLeadOffer(offers, zonedNow().slice(0, 10));
 }
 
 /** R7: podpis kwot wybranej oferty szansy (`brak` = szansa nie ma oferty do wyboru). */
@@ -256,12 +263,38 @@ export function syncLeadEstimateFromOffers(
     const row = lastEntry(field, null);
     return !!row && !row.manual;
   };
+  /*
+   * L9 (bughunt 2026-11-L): kwota sprzed bieżącego ciągu synchronizacji z oferty — `old_value`
+   * NAJSTARSZEGO wpisu „Z oferty…” po ostatnim wpisie ręcznym pola. Kwota wpisana przy zakładaniu
+   * szansy (POST nie loguje pola) albo ręcznie przed ofertą jest tam zapisana jako „było”.
+   */
+  const preOfferValue = (field: string): number | null => {
+    const rows = dbx.all<{ summary: string | null; old: string | null }>(sql`
+      select a.summary as summary, a.old_value as old
+      from activity_log a
+      where a.entity_type = 'lead' and a.entity_id = ${leadId} and a.field = ${field}
+      order by a.id desc limit 200`);
+    let old: string | null = null;
+    for (const r of rows) {
+      if (!r.summary || !r.summary.startsWith(LEAD_FROM_OFFER_SUMMARY)) break;
+      old = r.old;
+    }
+    const n = old == null || old === "" ? null : Number(old);
+    return n != null && Number.isFinite(n) && n > 0 ? round2(n) : null;
+  };
   const patch: { estimatedMonthly?: number | null; estimatedSetup?: number | null } = {};
   if (!chosen) {
     // R7 (ADV2B-11 b): oferta przepięta/usunięta/odrzucona — kwota, która przyszła z oferty, znika
     // (inaczej dwie szanse pokazywały tę samą kwotę). Kwota ręczna zostaje.
-    if (lead.estimatedMonthly != null && fromOffer("estimated_monthly")) patch.estimatedMonthly = null;
-    if (lead.estimatedSetup != null && fromOffer("estimated_setup")) patch.estimatedSetup = null;
+    // L9: „znika” = wraca kwota sprzed oferty (pusta, gdy jej nie było).
+    if (lead.estimatedMonthly != null && fromOffer("estimated_monthly")) {
+      const back = preOfferValue("estimated_monthly");
+      if (back !== lead.estimatedMonthly) patch.estimatedMonthly = back;
+    }
+    if (lead.estimatedSetup != null && fromOffer("estimated_setup")) {
+      const back = preOfferValue("estimated_setup");
+      if (back !== lead.estimatedSetup) patch.estimatedSetup = back;
+    }
     if (patch.estimatedMonthly === undefined && patch.estimatedSetup === undefined) return null;
     dbx.update(schema.leads).set(patch).where(eq(schema.leads.id, leadId)).run();
     const pl = (v: number | null) => (v == null ? "—" : `${v.toLocaleString("pl-PL")} zł`);
@@ -272,11 +305,14 @@ export function syncLeadEstimateFromOffers(
       if (patch[key] === undefined) continue;
       logActivity(dbx, {
         entityType: "lead", entityId: leadId, objectId: lead.objectId, user: opts.user ?? null, action: "updated",
-        field, oldValue: lead[key], newValue: null,
-        summary: `${LEAD_FROM_OFFER_SUMMARY} — szansa nie ma już oferty: ${label} ${pl(lead[key])} → —`,
+        field, oldValue: lead[key], newValue: patch[key],
+        summary: `${LEAD_FROM_OFFER_SUMMARY} — szansa nie ma już oferty: ${label} ${pl(lead[key])} → ${pl(patch[key] ?? null)}${patch[key] != null ? " (kwota sprzed oferty)" : ""}`,
       });
     }
-    return { monthly: null, setup: null };
+    return {
+      monthly: patch.estimatedMonthly !== undefined ? patch.estimatedMonthly : lead.estimatedMonthly,
+      setup: patch.estimatedSetup !== undefined ? patch.estimatedSetup : lead.estimatedSetup,
+    };
   }
   const detail = loadOfferSync(dbx, chosen.id);
   const monthly = round2(detail.totals.monthlyPriceNet);
@@ -293,8 +329,10 @@ export function syncLeadEstimateFromOffers(
   const pick = (v: number, cur: number | null, field: string): number | null | undefined => {
     if (v > 0) return v !== cur && !manualNewer(field) ? v : undefined;
     // R7 (ADV2B-11 a): wypełniona oferta bez abonamentu (sprzedaż jednorazowa) — kwota „z oferty”
-    // znika. Pusta oferta (dopiero założona) i kwota ręczna — bez zmian.
-    return hasItems && cur != null && fromOffer(field) ? null : undefined;
+    // znika. Pusta oferta (dopiero założona) i kwota ręczna — bez zmian. L9: wraca kwota sprzed oferty.
+    if (!(hasItems && cur != null && fromOffer(field))) return undefined;
+    const back = preOfferValue(field);
+    return back !== cur ? back : undefined;
   };
   const pm = pick(monthly, lead.estimatedMonthly, "estimated_monthly");
   const ps = pick(setup, lead.estimatedSetup, "estimated_setup");
@@ -3746,7 +3784,7 @@ app.post("/from-monitoring/:projectId{[0-9]+}", async (c) => {
           leadId: projLead?.id ?? null,
           salespersonId: projLead?.salespersonId ?? null,
           monitoringProjectId: project.id,
-          notes: `Z projektu CCTV „${project.name}” (${cameras} kamer na planie)`,
+          notes: `Z projektu CCTV „${project.name}” (${camerasPl(cameras)} na planie)`, // K5: odmiana liczebnika
           createdBy: user?.email ?? null,
         } as NewOffer)
         .returning()

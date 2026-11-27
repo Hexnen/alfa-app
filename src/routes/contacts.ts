@@ -49,7 +49,10 @@ function handleError(c: Context, error: unknown, what: string) {
 }
 
 function idParam(c: Context): number {
-  const id = Number(c.req.param("id"));
+  // L13 (bughunt 2026-11-L): same cyfry (`Number("1e1")` = 10).
+  const raw = c.req.param("id") ?? "";
+  if (!/^[0-9]+$/.test(raw)) throw new ApiError(400, "Nieprawidłowe id");
+  const id = Number(raw);
   if (!Number.isInteger(id) || id <= 0) throw new ApiError(400, "Nieprawidłowe id");
   return id;
 }

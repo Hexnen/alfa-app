@@ -5,6 +5,7 @@
 // (monitoring-system-aluzyjna25.zip); tam działało to jako skrypt PowerShell.
 import { randomBytes } from "node:crypto";
 import type { MonitoringPhoto, MonitoringProject } from "../db/schema.js";
+import { camerasPl } from "./pl-plural.js";
 
 // Pola edytowalne w dialogu "Oferta" (JSON w monitoring_projects.offer)
 export interface OfferFields {
@@ -93,13 +94,8 @@ interface OfferGroup {
   color?: string;
 }
 
-const plCams = (n: number) => {
-  const d = n % 10;
-  const s = n % 100;
-  if (n === 1) return "1 kamera";
-  if (d >= 2 && d <= 4 && !(s >= 12 && s <= 14)) return `${n} kamery`;
-  return `${n} kamer`;
-};
+// K5 (ekipa K2): wspólna odmiana zamiast lokalnej kopii.
+const plCams = camerasPl;
 
 const swatches = (colors: string[]) =>
   colors

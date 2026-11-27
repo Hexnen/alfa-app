@@ -198,7 +198,9 @@ export function previewServiceChanges(before: ServiceState, after: ServiceState,
     if ((before[k] ?? null) !== (after[k] ?? null)) labels.push(`${lineLabel[k]} ${money(before[k])} → ${money(after[k])}`);
   }
   if ((before.expectedEndDate ?? null) !== (after.expectedEndDate ?? null)) {
-    labels.push(`Koniec umowy ${before.expectedEndDate ?? "—"} → ${after.expectedEndDate ?? "—"}`);
+    // S-6 (Ekipa S): daty dla człowieka DD.MM.RRRR — lustro `computeServiceChanges` backendu.
+    const pl = (d: string | null) => (d && /^\d{4}-\d{2}-\d{2}/.test(d) ? `${d.slice(8, 10)}.${d.slice(5, 7)}.${d.slice(0, 4)}` : d ?? "—");
+    labels.push(`Koniec umowy ${pl(before.expectedEndDate)} → ${pl(after.expectedEndDate)}`);
   }
   const hasAdd = ops.some((o) => o.op === "add");
   const hasCams = ops.some((o) => o.op === "cameras");

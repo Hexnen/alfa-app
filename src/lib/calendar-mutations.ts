@@ -1021,6 +1021,7 @@ function applyUpdate(
   // Realizacje: utworzenie / synchronizacja / odpięcie wg ustawień (calendar-realizations.ts).
   // `row` (stan sprzed) pozwala wykryć przejście statusu na „wykonane” → wstępne podliczenie.
   onEventUpdated(tx, after, ctx, row);
+  if (row.status === "cancelled" && after.status !== "cancelled") reopenProjectRequestOfEvent(tx, after, ctx);   // L5 (J11)
   // Znacznik ruchu na szansie — także na tej, od której wydarzenie właśnie odpięto.
   touchLead(tx, row.leadId);
   touchLead(tx, after.leadId);
@@ -1273,8 +1274,57 @@ export function setEventProgress(
   // ale odwołanie zlecenia z tej ścieżki ma dojść do POZOSTAŁYCH z ekipy.
   queueEventChangePush(tx, row, after, [], ctx);
   onEventUpdated(tx, after, ctx, row);
+  if (row.status === "cancelled" && after.status !== "cancelled") reopenProjectRequestOfEvent(tx, after, ctx);   // L5 (J11)
   touchLead(tx, after.leadId);
   return after;
+}
+
+/**
+ * L5 (bughunt 2026-11-L, J11): zadanie „prośba o projekt” wraca do życia (przywrócenie po usunięciu
+ * albo zmiana statusu z „anulowane” na otwarty) — ruch odwrotny do haka w `deleteEvent` i do
+ * uzgodnienia `reconcileLeadProjectRequests`. Prośba zamknięta PRZEZ ZADANIE (`done_by IS NULL`)
+ * wraca do `pending`, jeśli szansa jest nadal otwarta i nie ma innej oczekującej prośby. W każdym
+ * innym wypadku (nowa prośba już czeka, szansa wygrana/przegrana/w koszu, prośbę wycofał handlowiec)
+ * zadania nie przywracamy — 409: jedna szansa nigdy nie ma dwóch otwartych zadań „przygotowanie”,
+ * a technik nie pracuje nad zadaniem, do którego nie da się podpiąć projektu.
+ */
+function reopenProjectRequestOfEvent(tx: Tx, ev: CalendarEventRow, ctx: MutationCtx): void {
+  // ADV-L6 (bughunt 2026-11-ADV-L): wznawiamy albo blokujemy TYLKO zadanie, które po operacji jest
+  // otwarte (`planned`/`confirmed`). Przywrócone zadanie ZROBIONE (`done`, np. „Przywróć” w toaście
+  // po pomyłkowym usunięciu) nie otwiera żadnej pracy — prośby nie ruszamy i nie blokujemy (200).
+  if (ev.deletedAt || (ev.status !== "planned" && ev.status !== "confirmed")) return;
+  const rq = tx
+    .select()
+    .from(schema.leadProjectRequests)
+    .where(eq(schema.leadProjectRequests.eventId, ev.id))
+    .orderBy(sql`${schema.leadProjectRequests.id} desc`)
+    .get();
+  if (!rq || rq.status !== "cancelled") return;
+  const lead = tx
+    .select({ stage: schema.leads.stage, orderId: schema.leads.orderId, wonChanges: schema.leads.wonChanges, deletedAt: schema.leads.deletedAt })
+    .from(schema.leads)
+    .where(eq(schema.leads.id, rq.leadId))
+    .get();
+  const why = (m: string) => new ApiError(409, `${m} — zadania prośby o projekt nie przywrócono`);
+  if (!lead || lead.deletedAt || lead.stage === "wygrany" || lead.stage === "przegrany" || lead.orderId != null || lead.wonChanges != null) {
+    throw why("Szansa jest zamknięta (wygrana, przegrana albo w koszu)");
+  }
+  if (rq.doneBy != null) throw why("Prośbę wycofał handlowiec albo zamknięto ją przy zamknięciu szansy; nowy projekt = nowa prośba");
+  const other = tx
+    .select({ id: schema.leadProjectRequests.id })
+    .from(schema.leadProjectRequests)
+    .where(and(eq(schema.leadProjectRequests.leadId, rq.leadId), eq(schema.leadProjectRequests.status, "pending"), ne(schema.leadProjectRequests.id, rq.id)))
+    .get();
+  if (other) throw why("Szansa ma już nową prośbę o projekt (osobne zadanie w kalendarzu)");
+  tx.update(schema.leadProjectRequests)
+    .set({ status: "pending", doneBy: null, doneAt: null })
+    .where(eq(schema.leadProjectRequests.id, rq.id))
+    .run();
+  logActivity(tx, {
+    entityType: "lead", entityId: rq.leadId, user: ctx.user, action: "updated", field: "project_request",
+    oldValue: "cancelled", newValue: "pending",
+    summary: "Prośba o projekt CCTV otwarta ponownie — zadanie w kalendarzu technicznym przywrócono",
+  });
 }
 
 /** Soft delete (z propagacją na serię wg scope). Zwraca id usuniętych. */
@@ -1344,6 +1394,7 @@ export function restoreEvent(tx: Tx, id: number, ctx: MutationCtx): CalendarEven
     summary: `Przywrócono wydarzenie „${row.title}” (${fmtDate(row.startAt)})`,
   });
   onEventRestored(tx, after, ctx);
+  reopenProjectRequestOfEvent(tx, after, ctx);   // L5 (J11)
   touchLead(tx, after.leadId);
   // Kafelki notatek wracają razem z wydarzeniem — ale tylko te, które POWINNY istnieć:
   // notatka nadal żyje, a kafelek jest ręczny albo jego wzmianka wciąż jest w treści

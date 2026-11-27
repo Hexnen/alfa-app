@@ -25,6 +25,11 @@
  * daty w przyszłości, a kwoty obiektu nie są okresowe (wprowadzenie dziś zmieniłoby
  * je od razu). Pokazujemy datę i świadome „Wprowadź mimo to” (`confirmEarly: true`);
  * łączy się z potwierdzeniem obniżek i nowej różnicy.
+ *
+ * Ekipa K2 (kontrakt ekipy L2): migawka może mieć `applied` (ostatnie wprowadzenie) i `correction`
+ * (ostatnio wprowadzone → bieżące warunki). Gdy `appliedAt == null` i jest niepusta korekta, zlecenie było
+ * już wprowadzone, a do kartoteki wchodzi TYLKO korekta — karta i okno pokazują `correction` (etykiety +
+ * tabela), główna tabela zostaje jako „było → będzie” od wygranej. Stary kształt (bez tych pól) bez zmian.
  */
 import { useState } from "react";
 import { Link } from "react-router-dom";
@@ -69,6 +74,10 @@ export function OrderApplyToObject({ order, onApplied }: { order: Order; onAppli
 
   const canApply = canEdit("orders") && (isAdmin || canEdit("objects"));
   const applied = !!order.appliedAt;
+  /** L2: korekta po wcześniejszym wprowadzeniu — to (a nie pełna różnica od wygranej) wejdzie do kartoteki. */
+  const correction = !applied && changes.correction && !changes.correction.empty ? changes.correction : null;
+  /** Różnica, którą faktycznie wprowadza „Wprowadź do kartoteki”. */
+  const toApply = correction ?? changes;
 
   const apply = async () => {
     setBusy(true);
@@ -88,7 +97,7 @@ export function OrderApplyToObject({ order, onApplied }: { order: Order; onAppli
       if (apiErrorStatus(e) === 409 && apiErrorCode(e) === "APPLY_BEFORE_EFFECTIVE") {
         const body = apiErrorBody(e);
         setError(null);
-        setEarly(typeof body?.effectiveDate === "string" ? body.effectiveDate : changes.effectiveDate);
+        setEarly(typeof body?.effectiveDate === "string" ? body.effectiveDate : toApply.effectiveDate);
         return;
       }
       if (apiErrorStatus(e) === 409 && apiErrorCode(e) === "REDUCTIONS_NEED_CONFIRM") {
@@ -129,7 +138,13 @@ export function OrderApplyToObject({ order, onApplied }: { order: Order; onAppli
         </CardTitle>
       </CardHeader>
       <CardContent className="space-y-3">
-        <ServiceChangesTable before={changes.before} after={changes.after} effectiveDate={changes.effectiveDate} testId="order-changes" />
+        <ServiceChangesTable
+          before={changes.before}
+          after={changes.after}
+          effectiveDate={changes.effectiveDate}
+          {...(changes.applied ? { beforeLabel: "Przed zleceniem", afterLabel: "Wg zlecenia" } : {})}
+          testId="order-changes"
+        />
         {applied ? (
           <p
             className="flex flex-wrap items-center gap-1.5 rounded-md border border-emerald-300 bg-emerald-50 px-3 py-2 text-sm text-emerald-900 dark:border-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-200"
@@ -138,20 +153,38 @@ export function OrderApplyToObject({ order, onApplied }: { order: Order; onAppli
             <CheckCircle2 className="h-4 w-4 shrink-0" />
             Wprowadzono do kartoteki {fmtTimestamp(order.appliedAt as string)}
             {order.appliedByLabel ? ` · ${order.appliedByLabel}` : ""}
+            {/* N2 (T1): anulowanie nie cofa kartoteki — mówimy to przy anulowanym zleceniu. */}
+            {order.status === "cancelled" && (
+              <span className="font-medium" data-testid="order-applied-cancelled">
+                {" "}· zlecenie anulowane — anulowanie nie cofa zmian w kartotece; warunki na karcie mogą różnić się od kartoteki
+              </span>
+            )}
             {order.objectId != null && (
               <Link to={`/objects/${order.objectId}`} className="inline-flex items-center gap-1 font-medium underline underline-offset-2">
                 Kartoteka obiektu <ExternalLink className="h-3 w-3" />
               </Link>
             )}
           </p>
-        ) : changes.empty ? (
+        ) : !correction && changes.empty ? (
           <p className="text-sm text-muted-foreground">Zlecenie nie zmienia usług obiektu — nie ma czego wprowadzać.</p>
         ) : (
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200">
-            <span>
-              Kartoteka obiektu pokazuje jeszcze stan „było”. Zmiany wejdą od {formatDate(changes.effectiveDate)}.
-              {changes.effectiveDate > todayIsoLocal() && " Najlepiej wprowadzić je w tym dniu."}
-            </span>
+            {correction ? (
+              <span className="min-w-0" data-testid="order-correction">
+                Zlecenie było już wprowadzone do kartoteki
+                {changes.applied?.at ? ` (${fmtTimestamp(changes.applied.at)})` : ""} — do wprowadzenia zostaje:{" "}
+                <span className="font-medium" data-testid="order-correction-labels">
+                  {correction.labels.length ? correction.labels.join("; ") : "zmiana warunków"}
+                </span>
+                . Zmiana wejdzie od {formatDate(correction.effectiveDate)}.
+                {correction.effectiveDate > todayIsoLocal() && " Najlepiej wprowadzić ją w tym dniu."}
+              </span>
+            ) : (
+              <span>
+                Kartoteka obiektu pokazuje jeszcze stan „było”. Zmiany wejdą od {formatDate(changes.effectiveDate)}.
+                {changes.effectiveDate > todayIsoLocal() && " Najlepiej wprowadzić je w tym dniu."}
+              </span>
+            )}
             {canApply ? (
               <Button className="h-11 md:h-9" onClick={() => setOpen(true)} data-testid="order-apply-open">
                 <DatabaseZap className="mr-1.5 h-4 w-4" /> Wprowadź do kartoteki
@@ -178,11 +211,21 @@ export function OrderApplyToObject({ order, onApplied }: { order: Order; onAppli
       >
         <DialogContent className="max-h-[92dvh] overflow-y-auto sm:max-w-xl" data-testid="order-apply-dialog">
           <DialogHeader>
-            <DialogTitle>{stale ? "Kartoteka zmieniła się od wygranej" : "Wprowadzić zmiany do kartoteki?"}</DialogTitle>
+            <DialogTitle>
+              {stale
+                ? changes.applied
+                  ? "Kartoteka zmieniła się od ostatniego wprowadzenia"
+                  : "Kartoteka zmieniła się od wygranej"
+                : correction
+                  ? "Wprowadzić korektę do kartoteki?"
+                  : "Wprowadzić zmiany do kartoteki?"}
+            </DialogTitle>
             <DialogDescription>
               {stale
-                ? "Ktoś zmienił obiekt po wygranej. Poniżej aktualny stan kartoteki i różnica policzona od niego — wprowadzimy tylko ją, ręczne zmiany w innych liniach zostają."
-                : `${order.objectName} · od ${formatDate(changes.effectiveDate)}. Nowe usługi i przyrost kamer dopiszemy jako osobne okresy (obecne zostają), kwoty i koniec umowy — jak w kolumnie „po zmianie”. Wpis trafi do historii obiektu. Tego nie da się zrobić drugi raz.`}
+                ? `Ktoś zmienił obiekt ${changes.applied ? "po ostatnim wprowadzeniu zlecenia" : "po wygranej"}. Poniżej aktualny stan kartoteki i różnica policzona od niego — wprowadzimy tylko ją, ręczne zmiany w innych liniach zostają.`
+                : correction
+                  ? `${order.objectName} · od ${formatDate(correction.effectiveDate)}. Zlecenie było już wprowadzone — wprowadzimy tylko zmianę warunków od ostatniego wprowadzenia (tabela poniżej: ostatnio wprowadzone → teraz). Wpis trafi do historii obiektu.`
+                  : `${order.objectName} · od ${formatDate(changes.effectiveDate)}. Nowe usługi i przyrost kamer dopiszemy jako osobne okresy (obecne zostają), kwoty i koniec umowy — jak w kolumnie „po zmianie”. Wpis trafi do historii obiektu. Późniejszą zmianę warunków zlecenia wprowadzisz jako korektę.`}
             </DialogDescription>
           </DialogHeader>
           {stale ? (
@@ -205,6 +248,15 @@ export function OrderApplyToObject({ order, onApplied }: { order: Order; onAppli
                 <p className="text-sm text-muted-foreground">Kartoteka ma już stan docelowy ze zlecenia — wystarczy oznaczyć zlecenie jako wprowadzone.</p>
               )}
             </div>
+          ) : correction ? (
+            <ServiceChangesTable
+              before={correction.before}
+              after={correction.after}
+              effectiveDate={correction.effectiveDate}
+              beforeLabel="Ostatnio wprowadzone"
+              afterLabel="Teraz"
+              testId="order-apply-correction"
+            />
           ) : (
             <ServiceChangesTable before={changes.before} after={changes.after} effectiveDate={changes.effectiveDate} testId="order-apply-changes" />
           )}
@@ -229,9 +281,12 @@ export function OrderApplyToObject({ order, onApplied }: { order: Order; onAppli
               data-testid="order-apply-early"
             >
               <p className="font-medium">Zmiana obowiązuje dopiero od {formatDate(early)}.</p>
+              {/* T1-Ś2: tak działa wprowadzenie (src/routes/orders.ts apply-to-object): kwoty i koniec umowy od razu,
+                  usługi i kamery jako okresy od daty zmiany (lista/CMA do tego dnia pokazują stan obecny). */}
               <p>
-                Wprowadzenie dziś zmieni kwoty i usługi obiektu już teraz — przed terminem (także w analityce i
-                abonamencie). Zwykle wprowadza się ją w dniu zmiany albo później.
+                Wprowadzenie dziś od razu zmieni kwoty abonamentu i koniec umowy (także w analityce i abonamencie).
+                Nowe usługi i kamery wejdą jako okresy od {formatDate(early)} — do tego dnia lista obiektów i CMA
+                pokazują obecny stan. Zwykle wprowadza się zmianę w dniu zmiany albo później.
               </p>
             </div>
           )}

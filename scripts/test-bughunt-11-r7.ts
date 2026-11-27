@@ -363,8 +363,10 @@ async function main() {
     const rq = await A("POST", `/leads/${l.id}/project-request`, {});
     const rid = rq.data.request.id as number;
     const t1 = await T("POST", `/monitoring/lead-requests/${rid}/project`, {});
+    // K4 (ekipa K2): prośbę i zadanie zamyka dopiero jawne „gotowe” (…/done), nie samo założenie projektu.
+    const t1d = await T("POST", `/monitoring/lead-requests/${rid}/done`, { force: true });
     const ev = requestRow(rid)!.eventId!;
-    ok("ADV2B-12 fikstura: projekt z prośby → zadanie done (domknięcie raz)", t1.status === 201 && eventRow(ev)?.status === "done", [t1.status, eventRow(ev)?.status]);
+    ok("ADV2B-12 fikstura: projekt z prośby + „gotowe” → zadanie done (domknięcie raz)", t1.status === 201 && t1d.status === 200 && eventRow(ev)?.status === "done", [t1.status, t1d.status, eventRow(ev)?.status]);
     db.update(schema.calendarEvents).set({ status: "in_progress" as "planned" }).where(eq(schema.calendarEvents.id, ev)).run();
     await A("GET", `/leads/${l.id}/projects`);
     await T("GET", "/monitoring/lead-requests");
@@ -412,7 +414,11 @@ async function main() {
     const nv = vv.data?.id as number;
     const nvSec = db.select().from(schema.offerSections).where(eq(schema.offerSections.offerId, nv)).all()[0];
     const add = nvSec ? await item(nv, nvSec.id, "Dopłata", 50, "monthly") : null;
-    ok("ADV2B-7e: legalna ścieżka — zmiana kwoty wybranej oferty (400 → 450) → szansa 450", add?.status === 201 && est(x.leadId) === 450, [add?.status, add?.error, est(x.leadId)]);
+    // L8 (bughunt 2026-11-L): wersja-kopia jest szkicem obok WYSŁANEJ oferty — kwotę szansy bierze
+    // wysłana (ta sama reguła co arkusz wygranej). Nowa kwota wchodzi z wysyłką nowej wersji.
+    ok("ADV2B-7e0 (L8): szkic nowej wersji 450 obok wysłanej 400 → szansa bez zmian (460)", add?.status === 201 && est(x.leadId) === 460, [add?.status, add?.error, est(x.leadId)]);
+    const snv = await A("POST", `/offers/${nv}/send`, {});
+    ok("ADV2B-7e: legalna ścieżka — wysłana nowa wersja z inną kwotą (400 → 450) → szansa 450", snv.status === 200 && est(x.leadId) === 450, [snv.status, snv.error, est(x.leadId)]);
 
     // ADV2B-11 a: oferta przerobiona na jednorazową (przez API) — kwota „z oferty” znika.
     const y = await mk("R7-11 jednorazowa");

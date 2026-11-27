@@ -277,7 +277,7 @@ app.post("/", async (c) => {
 });
 
 // Edycja handlowca
-app.put("/:id", async (c) => {
+app.put("/:id{[0-9]+}", async (c) => {
   const id = parseInt(c.req.param("id"));
   const existing = await db
     .select()
@@ -340,7 +340,7 @@ app.put("/:id", async (c) => {
  * Kasowanie tylko dla handlowca bez przypisań — inaczej 409 z podpowiedzią, żeby
  * go zarchiwizować. Kartoteka klienta ma pamiętać, kto ją prowadził.
  */
-app.delete("/:id", async (c) => {
+app.delete("/:id{[0-9]+}", async (c) => {
   const id = parseInt(c.req.param("id"));
   const existing = await db
     .select()
