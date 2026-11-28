@@ -660,8 +660,44 @@ try {
   const blockerHead = dataOf<{ offer: { acceptBlocker: string | null } }>(await S("GET", `/offers/${offer.id}`)).offer;
   ok("GET /offers/:id: acceptBlocker kieruje na kartę szansy", /karty szansy/.test(blockerHead.acceptBlocker ?? ""), blockerHead);
 
-  const won = await S("POST", `/leads/${offerLeadId}/win`, {
+  /*
+   * R1 (retest Ofert 2026-11-28): wygrana z karty szansy nie akceptuje wersji ZASTĄPIONEJ.
+   * Szkic w2 jeszcze niczego nie zastępuje (R3); dopiero wysłana w2 — wtedy w1 jest
+   * `selectable: false` z powodem, domyślnie proponowana jest w2, a `win` z w1 → 400.
+   */
+  type WinOpt = { id: number; selectable: boolean; reason: string | null; supersededBy?: { id: number } | null };
+  type WinPrefill = { offers: WinOpt[]; selectedOfferId: number | null };
+  const v2Res = await S("POST", `/offers/${offer.id}/version`);
+  ok("R1: nowa wersja w2 (szkic) → 201", v2Res.status === 201, v2Res);
+  const v2 = dataOf<{ id: number; number: string }>(v2Res);
+  const pfDraft = dataOf<WinPrefill>(await S("GET", `/leads/${offerLeadId}/win-prefill`));
+  const w1Draft = pfDraft.offers.find((o) => o.id === offer.id);
+  ok("R1/R3: przy samym szkicu w2 wersja w1 dalej do wybrania", w1Draft?.selectable === true && !w1Draft?.supersededBy, w1Draft);
+  const v2Send = await S("POST", `/offers/${v2.id}/send`);
+  ok("R1: w2 wysłana", v2Send.status === 200, v2Send);
+  const pfSent = dataOf<WinPrefill>(await S("GET", `/leads/${offerLeadId}/win-prefill`));
+  const w1Opt = pfSent.offers.find((o) => o.id === offer.id);
+  ok("R1: win-prefill: zastąpiona w1 → selectable false z powodem i supersededBy = w2",
+    w1Opt?.selectable === false && /Zastąpiona/.test(w1Opt?.reason ?? "") && w1Opt?.supersededBy?.id === v2.id, w1Opt);
+  ok("R1: win-prefill domyślnie proponuje aktualną w2", pfSent.selectedOfferId === v2.id, pfSent.selectedOfferId);
+  const wrongWin = await S("POST", `/leads/${offerLeadId}/win`, {
     offerId: offer.id,
+    requesterName: "Maria Główna",
+    requesterPhone: "601202303",
+    contactPerson: "Maria Główna",
+    contactPhone: "601202303",
+    serviceStartDate: new Date().toISOString().slice(0, 10),
+    cameraCount: 4,
+    noSubscription: true,
+  });
+  ok("R1: wygrana zastąpioną w1 → 400 „Zastąpiona…”", wrongWin.status === 400 && /Zastąpiona/.test(wrongWin.error ?? ""), wrongWin);
+  ok("R1: po odmowie szansa bez zlecenia, w1 i w2 dalej wysłane",
+    leadRow(offerLeadId).orderId === null &&
+      db.select().from(schema.offers).where(eq(schema.offers.id, offer.id)).get()?.status === "sent" &&
+      db.select().from(schema.offers).where(eq(schema.offers.id, v2.id)).get()?.status === "sent");
+
+  const won = await S("POST", `/leads/${offerLeadId}/win`, {
+    offerId: v2.id,
     requesterName: "Maria Główna",
     requesterPhone: "601202303",
     requesterEmail: "maria@example.invalid",
@@ -692,8 +728,10 @@ try {
     .get();
   ok("zlecenie z wygranej dziedziczy handlowca szansy", acceptedOrder?.salespersonId === salesperson.id, acceptedOrder);
   ok("zlecenie z wygranej: kwota abonamentu/notatka z oferty", (acceptedOrder?.notes ?? "").includes(offer.number), acceptedOrder);
-  const offerAfter = db.select().from(schema.offers).where(eq(schema.offers.id, offer.id)).get();
-  ok("wybrana oferta → accepted z orderId", offerAfter?.status === "accepted" && offerAfter.orderId === afterAccept.orderId, offerAfter);
+  const offerAfter = db.select().from(schema.offers).where(eq(schema.offers.id, v2.id)).get();
+  ok("wybrana oferta (aktualna w2) → accepted z orderId", offerAfter?.status === "accepted" && offerAfter.orderId === afterAccept.orderId, offerAfter);
+  const w1After = db.select().from(schema.offers).where(eq(schema.offers.id, offer.id)).get();
+  ok("R1: zastąpiona w1 zamknięta po wygranej (odrzucona), bez zlecenia", w1After?.status === "rejected" && w1After.orderId === null, w1After);
 } finally {
   cleanup();
 }

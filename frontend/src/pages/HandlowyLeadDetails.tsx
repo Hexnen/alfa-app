@@ -7,9 +7,9 @@
  *    Lepki od `md` (wzorzec kartoteki obiektu).
  * 2. `LeadNowPanel` (Paczka B) — „Teraz”: następny krok, braki do etapu, wszystkie
  *    ostrzeżenia. Jedyne miejsce na komunikaty o stanie szansy.
- * 3. Dwie kolumny: lewa (szersza) — `LeadHistory` (Paczka B: kompozytor notatki,
- *    aktywności i zmiany pól); prawa — `LeadSideSections` (bloki faktów w
- *    kolejności zależnej od etapu).
+ * 3. Układ v2 (docs/KARTA-SZANSY-KONTRAKT.md „Układ v2”): obszar roboczy `LeadSideSections`
+ *    (oferty szeroko na ofercie/negocjacjach, reszta w kolumnach zależnie od etapu), na końcu
+ *    `LeadHistory` zwinięta do belki (stan w localStorage). Szybka notatka jest w „Teraz”.
  * Telefon (<768): nagłówek + „Teraz” na górze, reszta w 3 zakładkach (domyślna
  * zależy od etapu), przyklejony dolny pasek: zadzwoń · akcja główna · zaplanuj · „⋯”.
  *
@@ -62,7 +62,7 @@ import { LeadWinSheet } from "@/components/sales/LeadWinSheet";
 import { LeadHeader, LeadPrimaryButton, type LeadPrimaryAction, type LeadSecondaryAction } from "@/components/sales/LeadHeader";
 import { LeadSideSections } from "@/components/sales/LeadSideSections";
 import { LeadNowPanel } from "@/components/sales/LeadNowPanel";
-import { LeadHistory } from "@/components/sales/LeadHistory";
+import { LeadHistory, fetchLeadEvents } from "@/components/sales/LeadHistory";
 import { LeadExternalOfferDialog } from "@/components/sales/LeadExternalOffer";
 import { SalesNoticeBar } from "@/components/sales/SalesNoticeBar";
 import { useLeadStageMove } from "@/components/sales/useLeadStageMove";
@@ -127,6 +127,20 @@ export function HandlowyLeadDetails() {
   const [evOpen, setEvOpen] = useState(false);
   const [evPrefill, setEvPrefill] = useState<CalendarEventPrefill | null>(null);
   const [evNonce, setEvNonce] = useState(0);
+
+  /*
+   * Układ v2 (prowadzenie): czy przy szansie jest już wizja (umówiona albo zrobiona). Ten sam
+   * bufor zapytania co „Teraz” i Historia (per obiekt `lead`) — bez dodatkowego żądania.
+   */
+  const [hasVisit, setHasVisit] = useState(false);
+  useEffect(() => {
+    if (!lead || lead.stage !== "kontakt") return;
+    let alive = true;
+    void fetchLeadEvents(lead).then((list) => alive && setHasVisit(list.some((e) => e.type === "wizja" && !e.deletedAt)));
+    return () => {
+      alive = false;
+    };
+  }, [lead]);
 
   const load = useCallback(async () => {
     // Id nieliczbowe (`/handlowy/leady/abc`): od razu „Nie znaleziono”, nie wieczne „Ładowanie…”.
@@ -338,6 +352,22 @@ export function HandlowyLeadDetails() {
       return { key: "offer", label: "Zrób ofertę", icon: FilePlus2, onClick: newOffer };
     }
     if (lead.stage === "kontakt") {
+      /*
+       * Układ v2: po umówieniu wizji „Umów wizję” nie jest już tym, co trzeba zrobić (uwaga testera).
+       * Komplet danych → przejście do etapu Wizja; braki → przewinięcie do listy w „Teraz”.
+       */
+      if (hasVisit) {
+        return (lead.readiness?.missing.length ?? 0) === 0
+          ? { key: "advance", label: "Przejdź do etapu „Wizja”", shortLabel: "Przejdź do wizji", icon: MapPin, onClick: () => void setStage("wizja") }
+          : {
+              key: "fill",
+              label: "Uzupełnij dane do wizji",
+              shortLabel: "Uzupełnij dane",
+              icon: Pencil,
+              onClick: () =>
+                document.querySelector('[data-testid="lead-next-panel"]')?.scrollIntoView({ behavior: "smooth", block: "center" }),
+            };
+      }
       return { key: "visit", label: "Umów wizję", icon: MapPin, onClick: () => planActivity({ type: "wizja" }) };
     }
     // Nowy: pierwsza rozmowa.
@@ -432,14 +462,20 @@ export function HandlowyLeadDetails() {
       )}
 
       {/* „Teraz” (Paczka B): następny krok, braki, ostrzeżenia — na całą szerokość. */}
-      <LeadNowPanel lead={lead} canEdit={editable} onChanged={reload} onAddExternalOffer={addExternal} />
+      <LeadNowPanel
+        lead={lead}
+        canEdit={editable}
+        onChanged={reload}
+        onAddExternalOffer={addExternal}
+        onWin={canWin && (lead.stage === "negocjacje" || lead.stage === "oferta") ? () => openWin(primaryWinId) : undefined}
+      />
 
       {isPhone ? (
         <Tabs value={tab} onValueChange={(v) => setPhoneTab(v as PhoneTab)} data-testid="lead-tabs">
           <TabsList className="grid h-auto w-full grid-cols-3 rounded-none border-b bg-transparent p-0">
             {(
               [
-                ["activity", "Aktywność"],
+                ["activity", "Historia"],
                 ["client", "Klient i obiekt"],
                 ["offers", "Oferty i projekt"],
               ] as [PhoneTab, string][]
@@ -465,14 +501,14 @@ export function HandlowyLeadDetails() {
           </TabsContent>
         </Tabs>
       ) : (
-        <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.75fr)_minmax(18rem,1fr)]">
-          <div className="min-w-0">
-            <LeadHistory lead={lead} canEdit={editable} onChanged={reload} />
-          </div>
-          <aside className="min-w-0">
-            <LeadSideSections {...sideProps} />
-          </aside>
-        </div>
+        /*
+         * Układ v2: pod „Teraz” obszar roboczy (bloki w kolumnach zależnie od etapu), a Historia
+         * jako zwinięta belka na końcu — rozwinięcie pamiętane na użytkownika.
+         */
+        <>
+          <LeadSideSections {...sideProps} />
+          <LeadHistory lead={lead} canEdit={editable} onChanged={reload} collapsible />
+        </>
       )}
 
       {/* --- Telefon: przyklejony dolny pasek: zadzwoń · akcja główna · zaplanuj · „⋯” --- */}

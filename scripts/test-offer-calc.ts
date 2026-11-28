@@ -15,6 +15,7 @@ import {
   computeOffer,
   leaseMonthsOf,
   lineTotal,
+  effectiveUnitPrice,
   type ItemCalcInput,
   type OfferCalcInput,
   type SectionCalcInput,
@@ -568,18 +569,44 @@ ok(
   computeOffer(noLease, s1, base, 30).belowMinMargin === false
 );
 
-// Jedna pozycja bez kosztu unieważnia marżę CAŁEJ oferty.
+// O3 (bughunt 2026-11-28): pozycja bez kosztu NIE kasuje marży całej oferty.
+// Marża liczy się z pozycji o znanym koszcie (ich przychód vs ich koszt), a obok
+// leci jawny znacznik „niepełna: N pozycji bez kosztu”.
 const unknownCost = computeOffer(noLease, s1, [
   ...base,
   item({ sectionId: 1, qty: 1, unitPrice: 1000, unitCost: null }),
 ]);
-ok("koszt sumy = null, gdy choć jedna pozycja go nie ma", unknownCost.oneTimeCost === null, unknownCost);
-ok("marża wtedy też null, a nie zawyżona", unknownCost.margin === null, unknownCost);
+ok("O3: znacznik marginIncomplete", unknownCost.marginIncomplete === true, unknownCost);
+ok("O3: missingCostCount = 1", unknownCost.missingCostCount === 1, unknownCost);
+ok("O3: koszt wdrożenia z pozycji znanych (4480), nie null", unknownCost.oneTimeCost === 4480, unknownCost);
+ok("O3: marża jak bez tej pozycji (40,93%), a nie zawyżona przez jej przychód", unknownCost.margin?.marginPct === 40.93, unknownCost.margin);
+ok("O3: marginRevenue = przychód pozycji znanych (8600)", unknownCost.marginRevenue === 8600, unknownCost);
+ok("O3: horizonRevenue = pełny przychód (9600)", unknownCost.horizonRevenue === 9600, unknownCost);
+ok("O3: pełne dane → marginIncomplete false, missingCostCount 0, marginRevenue = horizonRevenue",
+  plain.marginIncomplete === false && plain.missingCostCount === 0 && plain.marginRevenue === plain.horizonRevenue, plain);
 ok(
-  "bez znanej marży nie ma ostrzeżenia o progu",
-  computeOffer(noLease, s1, [...base, item({ sectionId: 1, unitPrice: 1000 })], 90)
-    .belowMinMargin === false
+  "O3: próg liczony z marży częściowej (90% → ostrzeżenie)",
+  computeOffer(noLease, s1, [...base, item({ sectionId: 1, unitPrice: 1000 })], 90).belowMinMargin === true
 );
+{
+  // Wszystkie pozycje bez kosztu — nadal uczciwe null.
+  const none = computeOffer(noLease, s1, [item({ sectionId: 1, qty: 2, unitPrice: 1000 })], 20, 5);
+  ok("O3: żadna pozycja z kosztem → margin null", none.margin === null && none.oneTimeCost === null, none);
+  ok("O3: …prowizja null, bez ostrzeżenia progu", none.salesCommission === null && none.belowMinMargin === false, none);
+  ok("O3: …znacznik i licznik", none.marginIncomplete === true && none.missingCostCount === 1 && none.marginRevenue === 0, none);
+  // Pozycja opcjonalna bez kosztu nie psuje marży (nie wchodzi do kwoty).
+  const opt = computeOffer(noLease, s1, [...base, item({ sectionId: 1, unitPrice: 500, isOptional: true })]);
+  ok("O3: opcja bez kosztu nie ustawia znacznika", opt.marginIncomplete === false && opt.margin?.marginPct === 40.93, opt);
+  // Prowizja z zysku pozycji znanych.
+  const comm = computeOffer(noLease, s1, [...base, item({ sectionId: 1, unitPrice: 1000 })], 0, 10);
+  ok("O3: prowizja 10% z zysku pozycji znanych (3520 → 352)", comm.salesCommission === 352, comm);
+}
+
+// O14: cena po rabacie pozycji zaokrąglona do groszy, wartość = cena × ilość.
+ok("O14: 9,99 zł −12,5% = 8,74 zł/szt", effectiveUnitPrice({ unitPrice: 9.99, discountPct: 12.5 }) === 8.74);
+ok("O14: × 7 = 61,18 (zgodne z wydrukiem ilość × cena)", lineTotal({ qty: 7, unitPrice: 9.99, discountPct: 12.5 }) === 61.18,
+  lineTotal({ qty: 7, unitPrice: 9.99, discountPct: 12.5 }));
+ok("O14: ilość ułamkowa bez rabatu bez zmian (3 × 0,333 × 10,01)", lineTotal({ qty: 0.999, unitPrice: 10.01, discountPct: 0 }) === 10);
 
 // Pozycja w nieistniejącej sekcji nie może po cichu wejść do kwoty.
 const orphan = computeOffer(noLease, s1, [...base, item({ sectionId: 999, unitPrice: 5000 })]);
@@ -606,14 +633,14 @@ ok(
   // Abonament jest miesięczny — nie wchodzi do kosztu wdrożenia.
   ok("abonament nie zawyża kosztu wdrożenia", t.monthlyCost === 50, t);
 
-  // Jedna pozycja bez kosztu unieważnia tylko swój kubełek i całość.
+  // O3: pozycja bez kosztu nie zeruje kubełków — liczą się pozycje znane, plus znacznik.
   const unknown = computeOffer(noLease, s1, [
     ...base,
     item({ sectionId: 1, qty: 1, unitPrice: 100, unitCost: null, kind: "labour" }),
   ]);
-  ok("nieznany koszt robocizny → null w tym kubełku", unknown.oneTimeCostLabour === null, unknown);
+  ok("O3: nieznany koszt robocizny → kubełek z pozycji znanych (480)", unknown.oneTimeCostLabour === 480, unknown);
   ok("…sprzęt nadal policzony", unknown.oneTimeCostMaterial === 4000, unknown);
-  ok("…a całość uczciwie null", unknown.oneTimeCost === null, unknown);
+  ok("…całość z pozycji znanych + znacznik", unknown.oneTimeCost === 4480 && unknown.marginIncomplete === true, unknown);
 }
 
 console.log(failures === 0 ? "\nWszystkie testy OK" : `\n${failures} test(ów) nie przeszło`);

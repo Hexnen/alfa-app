@@ -95,6 +95,17 @@ postaci!) i tokeny wtyczki** — traktować jak hasło.
   `same-origin`/`none`; bez tego nagłówka — `Origin`/`Referer` z innym hostem niż `Host` /
   `X-Forwarded-Host`. Klienci bez żadnego z nagłówków (curl) przechodzą.
 
+### Pobranie gotowej kopii z `data/backups` (od 2026-11-28)
+
+`GET /api/admin/maintenance/backups/download?name=<plik>` — przycisk „Pobierz” przy każdej kopii na
+liście w Konserwacji (i „Pobierz kopię sprzed zasiania” na stronie Katalog startowy). Nazwa, nie
+ścieżka: wzorzec `[A-Za-z0-9][A-Za-z0-9._-]*.db` bez `..` → inaczej 400; musi być na liście
+`listBackups()` → inaczej 404; po `realpath` plik musi leżeć bezpośrednio w `data/backups`
+(dowiązanie na zewnątrz → 404). Strumień z deskryptora otwartego po sprawdzeniu, bez pliku
+pośredniego; wpis w `activity_log` „Pobrano kopię bazy z serwera (…)”. Przywraca się pobrany plik
+zwykłym „Przywróć bazę z pliku” — przywracania wprost z serwera i usuwania kopii świadomie nie ma.
+Testy: `scripts/test-admin-catalog-seed.ts`.
+
 ## Przywrócenie bazy
 
 `POST /api/admin/maintenance/restore?confirm=PRZYWRÓĆ`, ciało = surowy plik

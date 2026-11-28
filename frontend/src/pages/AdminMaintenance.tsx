@@ -264,10 +264,26 @@ export function AdminMaintenance() {
         {info.backups.length > 0 && (
           <details className="text-xs text-muted-foreground">
             <summary className="cursor-pointer select-none">Kopie w data/backups ({info.backups.length})</summary>
-            <ul className="mt-2 space-y-0.5 font-mono">
+            <p className="mt-2">
+              Kopie robione automatycznie (przed przywróceniem, przed zasianiem katalogu). Aby wrócić do którejś z nich:
+              pobierz ją, a potem wskaż pobrany plik powyżej w „Przywróć bazę z pliku”.
+            </p>
+            <ul className="mt-2 space-y-1 font-mono" data-testid="maintenance-backups">
               {info.backups.map((b) => (
-                <li key={b.name}>
-                  {b.name} · {formatBytes(b.size)} · {new Date(b.mtime).toLocaleString("pl-PL")}
+                <li key={b.name} className="flex flex-wrap items-center gap-2">
+                  <span>
+                    {b.name} · {formatBytes(b.size)} · {new Date(b.mtime).toLocaleString("pl-PL")}
+                  </span>
+                  <Button asChild size="sm" variant="outline" className="h-6 px-2 font-sans text-xs">
+                    <a
+                      href={maintenanceAdminApi.backupDownloadUrl(b.name)}
+                      download={b.name}
+                      data-testid="maintenance-backup-download"
+                      data-backup-name={b.name}
+                    >
+                      <Download className="mr-1 h-3.5 w-3.5" /> Pobierz
+                    </a>
+                  </Button>
                 </li>
               ))}
             </ul>

@@ -27,6 +27,8 @@ import {
   priceAgeLabel,
   type PriceSourceKind,
 } from "@/lib/price-age";
+import { isIntegerUnit } from "@/components/warehouse/warehouseShared";
+import { DecimalInput } from "./DecimalInput";
 import { OfferItemPicker, type PickedItem } from "./OfferItemPicker";
 import {
   OFFER_BILLING_LABEL,
@@ -63,6 +65,8 @@ interface OfferSectionCardProps {
   onSaveAsPackage?: () => Promise<void>;
   onAddItem: (picked: PickedItem) => Promise<void>;
   onUpdateItem: (itemId: number, patch: Record<string, unknown>) => Promise<void>;
+  /** Błędy pozycji z wysyłki/akceptacji (O2) — stają pod polem ilości tej pozycji. */
+  itemErrors?: Record<number, string>;
   onRemoveItem: (itemId: number) => Promise<void>;
 }
 
@@ -127,6 +131,7 @@ export function OfferSectionCard({
   onSaveAsPackage,
   onAddItem,
   onUpdateItem,
+  itemErrors,
   onRemoveItem,
 }: OfferSectionCardProps) {
   const [title, setTitle] = useState(section.title);
@@ -168,6 +173,20 @@ export function OfferSectionCard({
       await fn();
     } catch (err) {
       window.alert(err instanceof Error ? err.message : "Operacja nie powiodła się");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  /*
+   * Zapis pola pozycji BEZ alertu: błąd (np. 400 „ilość w jednostce szt musi być
+   * całkowita”) wraca do pola i staje pod nim — przy tej pozycji, której dotyczy,
+   * a nie w oknie, po którym nie wiadomo, który wiersz był winny (bughunt O2).
+   */
+  const saveItemField = async (itemId: number, patch: Record<string, unknown>) => {
+    setBusy(true);
+    try {
+      await onUpdateItem(itemId, patch);
     } finally {
       setBusy(false);
     }
@@ -227,15 +246,14 @@ export function OfferSectionCard({
                   {paramKeys.map((k) => (
                     <label key={k} className="flex items-center gap-1.5">
                       {paramLabels?.[k] ?? k}:
-                      <Input
-                        type="number"
-                        min="0"
-                        className="h-10 md:h-7 w-16 text-right tabular-nums"
+                      <DecimalInput
+                        live
+                        min={0}
+                        className="h-10 md:h-7 w-16 text-right"
                         value={paramDraft[k] ?? 0}
                         disabled={busy}
-                        onChange={(e) =>
-                          setParamDraft((p) => ({ ...p, [k]: Number(e.target.value) }))
-                        }
+                        aria-label={paramLabels?.[k] ?? k}
+                        onCommit={(v) => setParamDraft((p) => ({ ...p, [k]: v ?? 0 }))}
                       />
                     </label>
                   ))}
@@ -373,6 +391,13 @@ export function OfferSectionCard({
                     const low = minMarginPct > 0 && margin !== null && margin < minMarginPct;
                     const lowStock = item.stock !== null && item.stock < item.qty;
                     const ageKind = priceAgeKind(item);
+                    // Towar z magazynu w sztukach/kompletach nie dzieli się (bughunt O2) —
+                    // ta sama lista jednostek co w magazynie i w backendzie.
+                    const intUnitMsg =
+                      item.source === "warehouse" && isIntegerUnit(item.unit)
+                        ? `W „${item.unit}” tylko liczba całkowita`
+                        : null;
+                    const zeroPrice = item.unitPrice <= 0;
                     const staleAge =
                       ageKind && isPriceStale(item.priceUpdatedAt, ageKind)
                         ? priceAgeWarning(item.priceUpdatedAt, ageKind)
@@ -434,10 +459,48 @@ export function OfferSectionCard({
                                 {staleAge.pill}
                               </span>
                             )}
+                            {/* Pozycja ręczna startuje z ceną 0 (bughunt O13) — zapomniana
+                                cena nie może po cichu pojechać do klienta. */}
+                            {zeroPrice && (
+                              <span
+                                className={pillClass("red", { compact: true })}
+                                data-testid="offer-item-zero-price"
+                                {...tip("Pozycja ma cenę 0 zł — wpisz cenę albo usuń pozycję przed wysłaniem")}
+                              >
+                                cena 0 zł
+                              </span>
+                            )}
                           </div>
                         </td>
                         <td className="whitespace-nowrap px-2 py-1 text-xs text-muted-foreground max-md:px-0">
-                          {editable && item.kind !== "material" ? (
+                          {editable && item.source === "manual" ? (
+                            /* Pozycja RĘCZNA wybiera też rodzaj (bughunt O8): słup, szafa
+                               czy rozdzielnica spoza kartoteki to sprzęt — wchodzi do
+                               dzierżawy i do kosztu sprzętu, a nie do robocizny. */
+                            <select
+                              className="h-10 rounded-md border border-input bg-background px-1.5 text-xs text-foreground md:h-7"
+                              value={item.billing === "monthly" ? "monthly" : item.kind}
+                              disabled={busy}
+                              aria-label={`Rodzaj pozycji: ${item.name}`}
+                              data-testid="offer-item-kind"
+                              onChange={(e) => {
+                                const v = e.target.value;
+                                run(() =>
+                                  onUpdateItem(
+                                    item.id,
+                                    v === "monthly"
+                                      ? { billing: "monthly", kind: "subscription" }
+                                      : { billing: "one_time", kind: v }
+                                  )
+                                );
+                              }}
+                            >
+                              <option value="material">Sprzęt</option>
+                              <option value="labour">Robocizna</option>
+                              <option value="other">Inne</option>
+                              <option value="monthly">Abonament (co miesiąc)</option>
+                            </select>
+                          ) : editable && item.kind !== "material" ? (
                             /* Cykl pozycji jednym wyborem (QA W1): usługa albo pozycja
                                ręczna może być abonamentem miesięcznym — bez pakietu
                                z biblioteki. Sprzęt z magazynu zostaje jednorazowy. */
@@ -467,25 +530,19 @@ export function OfferSectionCard({
                         <td className="px-2 py-1 text-right max-md:px-0">
                           <span className="mr-1 text-[11px] text-muted-foreground md:hidden">Ilość</span>
                           {editable ? (
-                            <Input
-                              /* `key` z wartością serwerową: pole jest niekontrolowane
-                                 (defaultValue), więc bez remountu po „Przelicz ceny"
-                                 pokazywałoby starą liczbę, a jego onBlur zapisałby ją
-                                 z powrotem, kasując wynik przeliczenia. */
-                              key={`qty-${item.id}-${item.qty}`}
-                              type="number"
-                              min="0"
-                              step="any"
-                              inputMode="decimal"
-                              className="h-10 w-20 text-right tabular-nums md:h-7"
-                              defaultValue={item.qty}
+                            <DecimalInput
+                              value={item.qty}
+                              min={0}
+                              integer={intUnitMsg ?? undefined}
+                              staticError={
+                                itemErrors?.[item.id] ??
+                                (intUnitMsg && !Number.isInteger(item.qty) ? intUnitMsg : null)
+                              }
+                              errorAlign="right"
+                              className="h-10 w-20 text-right md:h-7"
                               aria-label={`Ilość: ${item.name}`}
-                              onBlur={(e) => {
-                                const v = Number(e.target.value);
-                                if (Number.isFinite(v) && v !== item.qty) {
-                                  run(() => onUpdateItem(item.id, { qty: v }));
-                                }
-                              }}
+                              data-testid="offer-item-qty"
+                              onCommit={(v) => saveItemField(item.id, { qty: v })}
                             />
                           ) : (
                             <span className="tabular-nums">{fmtQty(item.qty)}</span>
@@ -495,27 +552,37 @@ export function OfferSectionCard({
                         {showCosts && (
                           <td className="px-2 py-1 text-right tabular-nums text-muted-foreground max-md:px-0">
                             <span className="mr-1 text-[11px] md:hidden">Koszt</span>
-                            {fmtPlnOrDash(item.unitCost)}
+                            {editable && item.source === "manual" ? (
+                              /* Koszt pozycji RĘCZNEJ (bughunt O3) — nie ma kartoteki, z której
+                                 by przyszedł. Puste = koszt nieznany: pozycja wypada z marży,
+                                 a podsumowanie mówi, ilu pozycji brakuje. */
+                              <DecimalInput
+                                value={item.unitCost ?? null}
+                                min={0}
+                                empty="null"
+                                placeholder="brak"
+                                errorAlign="right"
+                                className="h-10 w-24 text-right md:h-7"
+                                aria-label={`Koszt jednostkowy: ${item.name}`}
+                                data-testid="offer-item-cost"
+                                onCommit={(v) => saveItemField(item.id, { unitCost: v })}
+                              />
+                            ) : (
+                              fmtPlnOrDash(item.unitCost)
+                            )}
                           </td>
                         )}
                         <td className="px-2 py-1 text-right max-md:px-0">
                           <span className="mr-1 text-[11px] text-muted-foreground md:hidden">Cena</span>
                           {editable ? (
-                            <Input
-                              key={`price-${item.id}-${item.unitPrice}`}
-                              type="number"
-                              min="0"
-                              step="0.01"
-                              inputMode="decimal"
-                              className="h-10 w-24 text-right tabular-nums md:h-7"
-                              defaultValue={item.unitPrice}
+                            <DecimalInput
+                              value={item.unitPrice}
+                              min={0}
+                              errorAlign="right"
+                              className="h-10 w-24 text-right md:h-7"
                               aria-label={`Cena jednostkowa: ${item.name}`}
-                              onBlur={(e) => {
-                                const v = Number(e.target.value);
-                                if (Number.isFinite(v) && v !== item.unitPrice) {
-                                  run(() => onUpdateItem(item.id, { unitPrice: v }));
-                                }
-                              }}
+                              data-testid="offer-item-price"
+                              onCommit={(v) => saveItemField(item.id, { unitPrice: v })}
                             />
                           ) : (
                             <span className="tabular-nums">{fmtPln(item.unitPrice)}</span>

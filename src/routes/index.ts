@@ -37,6 +37,7 @@ import adminCompanyRoutes from "./admin-company.js";
 import adminMailRoutes from "./admin-mail.js";
 import adminTechnikRoutes from "./admin-technik.js";
 import adminMaintenanceRoutes from "./admin-maintenance.js";
+import adminCatalogSeedRoutes from "./admin-catalog-seed.js";
 import { maintenanceGuard, requestIsAdmin } from "../middleware/maintenance.js";
 import { getMaintenance, isRestoreInProgress, DEFAULT_MAINTENANCE_MESSAGE } from "../lib/maintenance.js";
 import { maxUploadBytes } from "../lib/db-backup.js";
@@ -235,6 +236,7 @@ api.route("/admin/company", adminCompanyRoutes);
 api.route("/admin/mail", adminMailRoutes);
 api.route("/admin/technik", adminTechnikRoutes);
 api.route("/admin/maintenance", adminMaintenanceRoutes);
+api.route("/admin/catalog-seed", adminCatalogSeedRoutes);
 api.route("/admin", adminRoutes);
 
 // --- ASYSTENT AI (kalendarz) — dostęp wg ustawienia assistant.access (admin lub edytorzy kalendarza);

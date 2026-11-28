@@ -188,6 +188,7 @@ function Fact({
   unit,
   note,
   muted,
+  small,
   className,
   testId,
   wrapNote,
@@ -198,6 +199,8 @@ function Fact({
   unit?: string;
   note?: ReactNode;
   muted?: boolean;
+  /** Mniejsza wartość (przegrana — szacunek nie jest już ważny). */
+  small?: boolean;
   className?: string;
   testId?: string;
   /** Dopisek w kilku liniach zamiast obcięcia. */
@@ -209,13 +212,77 @@ function Fact({
     <div className={cn("min-w-0", className)} data-testid={testId} {...(title ? tip(title) : {})}>
       <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">{label}</p>
       {/* K4 (test 2026-11-28): kwota nigdy nie jest ucinana — wartość się zawija, jednostka schodzi niżej. */}
-      <p className={cn("break-words font-semibold tabular-nums leading-tight", muted ? "text-lg text-muted-foreground md:text-xl" : "text-lg md:text-[22px]")}>
+      <p className={cn("break-words font-semibold tabular-nums leading-tight", small ? "text-base text-muted-foreground" : muted ? "text-lg text-muted-foreground md:text-xl" : "text-lg md:text-[22px]")}>
         {value}
         {unit && <span className="ml-1 inline-block whitespace-nowrap text-xs font-normal text-muted-foreground">{unit}</span>}
       </p>
       {note && <p className={cn("text-xs text-muted-foreground", wrapNote ? "line-clamp-3 max-w-[22rem]" : "truncate")}>{note}</p>}
     </div>
   );
+}
+
+// --- prowadzenie przez proces ------------------------------------------------------
+
+/**
+ * Układ v2 (prowadzenie): każdy etap opisany zwykłym językiem — „Krok 3 z 5 · Wizja lokalna”
+ * + jedno zdanie, po co jest ten etap i co go kończy. Ten sam opis bierze panel „Teraz”
+ * (potwierdzenie po zmianie etapu).
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export const STAGE_GUIDE: Record<LeadStage, { name: string; what: string; next: string }> = {
+  nowy: {
+    name: "Nowe zgłoszenie",
+    what: "Zadzwoń do klienta, poznaj potrzebę i zapisz osobę do kontaktu.",
+    next: "Dalej: rozmowa i umówienie wizji lokalnej.",
+  },
+  kontakt: {
+    name: "Po pierwszej rozmowie",
+    what: "Umów wizję lokalną i zbierz podstawowe dane obiektu.",
+    next: "Dalej: wizja lokalna na obiekcie.",
+  },
+  wizja: {
+    name: "Wizja lokalna",
+    what: "Obejrzyj obiekt, ustal zakres (w razie potrzeby poproś technika o projekt kamer) i przygotuj ofertę.",
+    next: "Dalej: oferta dla klienta.",
+  },
+  oferta: {
+    name: "Oferta",
+    what: "Wyślij ofertę i dopilnuj odpowiedzi klienta.",
+    next: "Klient się zgodzi — wygrana i zlecenie; chce rozmawiać o warunkach — negocjacje.",
+  },
+  negocjacje: {
+    name: "Negocjacje",
+    what: "Uzgodnij warunki i uzupełnij dane potrzebne do zlecenia.",
+    next: "Na koniec: wygrana — powstaje zlecenie dla biura.",
+  },
+  wygrany: {
+    name: "Wygrana",
+    what: "Klient się zgodził — sprawa zamknięta.",
+    next: "Dalsza praca toczy się w zleceniu.",
+  },
+  przegrany: {
+    name: "Przegrana",
+    what: "Klient nie skorzystał — sprawa zamknięta.",
+    next: "Jeśli klient wróci, możesz ją wznowić („Wznów”).",
+  },
+};
+
+/** „Krok 3 z 5” — odnowienie pomija wizję, więc ma 4 kroki. Zamknięte: null. */
+// eslint-disable-next-line react-refresh/only-export-components
+export function stageStep(lead: Pick<LeadDetail, "stage" | "kind">): { n: number; of: number } | null {
+  const stages = LEAD_OPEN_STAGES.filter((s) => !(lead.kind === "odnowienie" && s === "wizja"));
+  const i = stages.indexOf(lead.stage);
+  return i < 0 ? null : { n: i + 1, of: stages.length };
+}
+
+/** Jedno zdanie prowadzenia pod paskiem etapu (wygrana bez zlecenia — inaczej). */
+function guideText(lead: LeadDetail): string {
+  const g = STAGE_GUIDE[lead.stage];
+  if (lead.stage === "wygrany" && lead.orderId == null && lead.kind !== "odnowienie") {
+    return "Klient się zgodził, ale zlecenie jeszcze nie powstało — kliknij „Dokończ zlecenie”.";
+  }
+  if (lead.stage === "wygrany" && lead.kind === "odnowienie") return "Nowe warunki są zapisane na obiekcie — sprawa zamknięta.";
+  return `${g.what} ${g.next}`;
 }
 
 // --- pasek etapu ----------------------------------------------------------------
@@ -242,10 +309,21 @@ function StageBar({
   const closed = isClosedStage(lead.stage);
   const hasOrder = lead.orderId != null;
   const stageIndex = LEAD_STAGE_META[lead.stage]?.order ?? 0;
+  const step = stageStep(lead);
   return (
     <div className="min-w-0">
-      <div className="mb-1 flex items-center gap-2">
-        <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">Etap</p>
+      {/* Prowadzenie (układ v2): „Krok 3 z 5 · Wizja lokalna” zamiast samego „Etap”. */}
+      <div className="mb-1 flex flex-wrap items-center gap-x-2 gap-y-0.5" data-testid="lead-stage-step">
+        <p className="text-[13px] font-semibold">
+          {step ? (
+            <>
+              <span className="text-muted-foreground">Krok {step.n} z {step.of} · </span>
+              {STAGE_GUIDE[lead.stage].name}
+            </>
+          ) : (
+            <span className="text-muted-foreground">Sprawa zakończona</span>
+          )}
+        </p>
         {closed && (
           <span className={stagePillClass(lead.stage, { compact: true })} data-testid="lead-stage-pill">
             {LEAD_STAGE_META[lead.stage].label}
@@ -313,8 +391,8 @@ function StageBar({
                   {meta.label}
                 </span>
                 {locked > 0 && (
-                  <span className="hidden shrink-0 items-center gap-0.5 tabular-nums md:inline-flex">
-                    <Lock className="h-3 w-3" aria-label="zablokowany" />
+                  <span className="hidden shrink-0 items-center gap-0.5 tabular-nums md:inline-flex" aria-label={`brakuje ${locked}`}>
+                    <Lock className="h-3 w-3" aria-hidden />
                     {locked}
                   </span>
                 )}
@@ -323,6 +401,12 @@ function StageBar({
           );
         })}
       </div>
+      <p className="mt-1 text-[13px] leading-snug text-muted-foreground" data-testid="lead-stage-guide">
+        {guideText(lead)}
+        {!closed && editable && !hasOrder && LEAD_OPEN_STAGES.some((s) => s !== lead.stage && (blockedCount(lead, s) ?? 0) > 0) && (
+          <span className="hidden text-xs md:inline"> (Kłódka z liczbą przy etapie = tyle jeszcze brakuje, żeby do niego przejść.)</span>
+        )}
+      </p>
     </div>
   );
 }
@@ -461,7 +545,7 @@ export function LeadHeader({
     }
     return (
       <Fact
-        label="Zamknięcie"
+        label="Planowane zamknięcie"
         value={lead.expectedCloseDate ? fmtDayMonth(lead.expectedCloseDate) : "—"}
         muted={!lead.expectedCloseDate}
         note={lead.expectedCloseDate ? fmtDaysFrom(lead.expectedCloseDate) : undefined}
@@ -613,15 +697,18 @@ export function LeadHeader({
           <Fact
             label="Abonament"
             value={monthly != null ? <span className="whitespace-nowrap">{ok(mSrc.estimate)}{fmtZl(monthly)}</span> : "—"}
-            unit={monthly != null ? "/ mies." : undefined}
+            unit={monthly != null ? "miesięcznie" : undefined}
             muted={monthly == null || (closed && lead.stage === "przegrany")}
-            note={monthly != null ? mSrc.note : undefined}
+            small={lead.stage === "przegrany" && monthly != null}
+            note={monthly != null ? (mSrc.estimate ? "szacunek przed ofertą" : mSrc.note) : closed ? undefined : mSrc.estimate ? "uzupełni się z oferty" : "oferta bez abonamentu"}
           />
           <Fact
             label="Wdrożenie"
             value={setup != null ? <span className="whitespace-nowrap">{ok(sSrc.estimate)}{fmtZl(setup)}</span> : "—"}
+            unit={setup != null ? "jednorazowo" : undefined}
             muted={setup == null || lead.stage === "przegrany"}
-            note={setup != null ? sSrc.note : undefined}
+            small={lead.stage === "przegrany" && setup != null}
+            note={setup != null ? (sSrc.estimate ? "szacunek przed ofertą" : sSrc.note) : closed ? undefined : sSrc.estimate ? "uzupełni się z oferty" : "oferta bez opłaty jednorazowej"}
           />
           <div className="col-span-2 min-w-0 md:contents">{closeFact}</div>
         </div>

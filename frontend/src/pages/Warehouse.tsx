@@ -512,6 +512,23 @@ export function Warehouse() {
     openFromInbox(id);
   }, [loading, searchParams, setSearchParams, openFromInbox]);
 
+  /*
+   * Deep link `?item=<id>` — otwiera edycję kartoteki (np. z listy „Do przejrzenia”
+   * w Administracja → Katalog startowy). Parametr zdejmujemy po obsłużeniu, jak `?import`.
+   */
+  useEffect(() => {
+    const raw = searchParams.get("item");
+    if (!raw || loading) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete("item");
+    setSearchParams(next, { replace: true });
+    const target = items.find((i) => i.id === Number(raw));
+    if (!target) return;
+    setTab("towary");
+    if (editable) openItemForm(target);
+    else setItemSearch(target.name);
+  }, [loading, searchParams, setSearchParams, items, editable, openItemForm]);
+
   // --- Zakładka Magazyny ---
   const [showArchivedWh, setShowArchivedWh] = useState(false);
   const [whFormOpen, setWhFormOpen] = useState(false);

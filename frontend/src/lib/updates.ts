@@ -63,7 +63,7 @@ export interface VersionUpdate {
  */
 export const UPDATES_CURRENT: VersionUpdate[] = [
   {
-    version: "1.26.1",
+    version: "1.26.1–1.26.2",
     date: "2026-11-28",
     title: "Karta szansy w nowym układzie",
     entries: [
@@ -86,6 +86,26 @@ export const UPDATES_CURRENT: VersionUpdate[] = [
         text: "Lista projektów monitoringu pokazuje, kto projekt utworzył i kto ostatnio edytował, z filtrem po osobie",
         type: "feat",
         module: "techniczny",
+      },
+      {
+        text: "Jedna oferta daje jedno zlecenie: po wysłaniu nowej wersji stara jest oznaczona jako zastąpiona i nie da się jej już zaakceptować",
+        type: "fix",
+        module: "techniczny",
+      },
+      {
+        text: "Pola liczbowe w ofertach poprawnie przyjmują zapis z przecinkiem, np. 1,5",
+        type: "fix",
+        module: "techniczny",
+      },
+      {
+        text: "Pozycja ręczna w ofercie ma własny koszt, więc marża całej oferty nie znika po jej dodaniu",
+        type: "feat",
+        module: "techniczny",
+      },
+      {
+        text: "Startowy katalog towarów, usług i pakietów zakłada się z panelu administratora, zamiast wpisywać kilkadziesiąt pozycji ręcznie",
+        type: "feat",
+        module: "ogolne",
       },
     ],
   },

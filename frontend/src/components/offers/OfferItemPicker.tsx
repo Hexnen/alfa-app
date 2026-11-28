@@ -44,6 +44,14 @@ export function OfferItemPicker({
 }: OfferItemPickerProps) {
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
+  /**
+   * Podświetlony wiersz listy (strzałki ↑/↓). Enter wybiera GO, a nie pozycję
+   * ręczną (bughunt O17): wcześniej Enter przy trafieniach z katalogu nic nie
+   * robił, a bez trafień dodawał pozycję ręczną — przy szybkim pisaniu łatwo
+   * było dorobić ręczny duplikat towaru. Indeks = suggestions.length to wiersz
+   * „Dodaj … jako własną pozycję”.
+   */
+  const [active, setActive] = useState(0);
   const blurTimer = useRef<number | null>(null);
   const boxRef = useRef<HTMLDivElement>(null);
 
@@ -84,8 +92,9 @@ export function OfferItemPicker({
   /*
    * Pozycja spoza katalogu (QA W1): przy pustym katalogu handlowiec nie miał jak
    * dopisać np. „Abonament monitoringu” — wyszukiwarka nic nie znajdowała.
-   * Ostatni wiersz listy = „Dodaj «…» jako własną pozycję”; Enter robi to samo,
-   * gdy nic z katalogu nie pasuje.
+   * Ostatni wiersz listy = „Dodaj «…» jako własną pozycję”. Enter wybiera wiersz
+   * podświetlony strzałkami — domyślnie pierwszą podpowiedź z katalogu, a pozycję
+   * ręczną dopiero wtedy, gdy nic z katalogu nie pasuje albo ktoś zjedzie na nią.
    */
   const manualName = query.trim();
   const canManual = manualName.length >= 2;
@@ -114,6 +123,21 @@ export function OfferItemPicker({
     };
   }, [showList, suggestions.length]);
 
+  const rowCount = suggestions.length + (canManual ? 1 : 0);
+
+  const pickSuggestion = (idx: number) => {
+    const s = suggestions[idx];
+    if (!s) {
+      pickManual();
+      return;
+    }
+    if (s.type === "warehouse") {
+      pick({ source: "warehouse", warehouseItemId: s.item.id, name: s.item.name, unit: s.item.unit });
+    } else {
+      pick({ source: "service", serviceId: s.service.id, name: s.service.name, unit: s.service.unit });
+    }
+  };
+
   const pick = (picked: PickedItem) => {
     onPick(picked);
     setQuery("");
@@ -128,12 +152,24 @@ export function OfferItemPicker({
         placeholder={placeholder}
         onChange={(e) => {
           setQuery(e.target.value);
+          // Nowe zapytanie = nowa lista: podświetlenie wraca na pierwszą podpowiedź.
+          setActive(0);
           setOpen(true);
         }}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && suggestions.length === 0 && canManual) {
+          if (e.key === "ArrowDown" && rowCount > 0) {
             e.preventDefault();
-            pickManual();
+            setOpen(true);
+            setActive((a) => (a + 1) % rowCount);
+          } else if (e.key === "ArrowUp" && rowCount > 0) {
+            e.preventDefault();
+            setOpen(true);
+            setActive((a) => (a - 1 + rowCount) % rowCount);
+          } else if (e.key === "Enter" && rowCount > 0) {
+            e.preventDefault();
+            pickSuggestion(Math.min(active, rowCount - 1));
+          } else if (e.key === "Escape") {
+            setOpen(false);
           }
         }}
         onFocus={() => setOpen(true)}
@@ -149,12 +185,16 @@ export function OfferItemPicker({
           }`}
           style={{ maxHeight: drop.maxH }}
         >
-          {suggestions.map((s) =>
+          {suggestions.map((s, idx) =>
             s.type === "warehouse" ? (
               <button
                 key={`w-${s.item.id}`}
                 type="button"
-                className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-accent"
+                className={`flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-accent ${
+                  idx === active ? "bg-accent" : ""
+                }`}
+                aria-selected={idx === active}
+                onMouseEnter={() => setActive(idx)}
                 onMouseDown={(e) => {
                   e.preventDefault();
                   if (blurTimer.current) window.clearTimeout(blurTimer.current);
@@ -184,7 +224,11 @@ export function OfferItemPicker({
               <button
                 key={`s-${s.service.id}`}
                 type="button"
-                className="flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-accent"
+                className={`flex w-full items-center gap-2 px-3 py-2 text-left text-sm hover:bg-accent ${
+                  idx === active ? "bg-accent" : ""
+                }`}
+                aria-selected={idx === active}
+                onMouseEnter={() => setActive(idx)}
                 onMouseDown={(e) => {
                   e.preventDefault();
                   if (blurTimer.current) window.clearTimeout(blurTimer.current);
@@ -207,7 +251,11 @@ export function OfferItemPicker({
           {canManual && (
             <button
               type="button"
-              className="flex min-h-[44px] w-full items-center gap-2 border-t px-3 py-2 text-left text-sm hover:bg-accent md:min-h-0"
+              className={`flex min-h-[44px] w-full items-center gap-2 border-t px-3 py-2 text-left text-sm hover:bg-accent md:min-h-0 ${
+                active === suggestions.length ? "bg-accent" : ""
+              }`}
+              aria-selected={active === suggestions.length}
+              onMouseEnter={() => setActive(suggestions.length)}
               onMouseDown={(e) => {
                 e.preventDefault();
                 if (blurTimer.current) window.clearTimeout(blurTimer.current);

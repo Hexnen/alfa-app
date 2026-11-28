@@ -16,8 +16,10 @@
 import { Hono } from "hono";
 import { db, schema } from "../src/db/index.js";
 import { and, eq, like, inArray } from "drizzle-orm";
-import offers, { offersPublicRoutes } from "../src/routes/offers.js";
+import offers, { acceptOfferWithOrderSync, offersPublicRoutes } from "../src/routes/offers.js";
+import activityRoutes from "../src/routes/activity.js";
 import { createRateLimiter } from "../src/lib/rate-limit.js";
+import { zonedToday } from "../src/lib/tz.js";
 import type { User } from "../src/db/schema.js";
 
 let failures = 0;
@@ -68,7 +70,7 @@ const appNoCosts = appAs(NO_COSTS);
 const pub = new Hono();
 pub.route("/", offersPublicRoutes);
 
-type Res = { status: number; success?: boolean; data?: any; error?: string; message?: string };
+type Res = { status: number; success?: boolean; data?: any; error?: string; message?: string; code?: string; [k: string]: any };
 async function callOn(a: Hono, method: string, path: string, body?: unknown): Promise<Res> {
   const res = await a.request(path, {
     method,
@@ -164,6 +166,8 @@ function cleanup() {
     db.delete(schema.warehouseItems).where(inArray(schema.warehouseItems.id, ids)).run();
   }
   db.delete(schema.services).where(like(schema.services.name, `${PREFIX}%`)).run();
+  db.delete(schema.leads).where(like(schema.leads.title, `${PREFIX}%`)).run();
+  db.delete(schema.companies).where(like(schema.companies.name, `${PREFIX}%`)).run();
   db.delete(schema.contractors).where(like(schema.contractors.name, `${PREFIX}%`)).run();
   // Fikstury widoczności ofert (handlowcy i ich konta) — po ofertach, bo FK.
   db.delete(schema.salespeople).where(like(schema.salespeople.lastName, `${PREFIX}%`)).run();
@@ -622,8 +626,41 @@ try {
     v2: v2Detail.data.totals.oneTimePrice,
     v1: repriced.data.totals.oneTimePrice,
   });
+  // O16 (bughunt 2026-11-28): w rodzinie najwyżej jeden szkic — kolejna wersja z w1 albo z w2 → 409.
+  const dupFromRoot = await call("POST", `/offers/${offerId}/version`);
+  ok("O16: druga wersja przy istniejącym szkicu → 409 OFFER_FAMILY_HAS_DRAFT",
+    dupFromRoot.status === 409 && dupFromRoot.code === "OFFER_FAMILY_HAS_DRAFT" && dupFromRoot.draftId === v2.data.id, dupFromRoot);
+  const dupFromDraft = await call("POST", `/offers/${v2.data.id}/version`);
+  ok("O16: wersja ze szkicu → 409 (szkic poprawia się wprost)", dupFromDraft.status === 409, dupFromDraft);
+  // R3 (retest 2026-11-28): sam SZKIC w2 nie zastępuje wysłanej w1.
+  const v1NotSup = await call("GET", `/offers/${offerId}`);
+  ok("R3: szkic w2 nie zastępuje w1 (status sent, supersededBy null)",
+    v1NotSup.data.offer.status === "sent" && v1NotSup.data.offer.supersededBy === null, v1NotSup.data.offer);
+  const v2Sent = await call("POST", `/offers/${v2.data.id}/send`);
+  ok("w2 wysłana", v2Sent.status === 200, v2Sent);
+  // O1: dopiero WYSŁANA w2 zastępuje w1.
+  const v1Sup = await call("GET", `/offers/${offerId}`);
+  ok("O1: po wysłaniu w2 w1 ma status superseded i wskazuje w2",
+    v1Sup.data.offer.status === "superseded" && v1Sup.data.offer.supersededBy?.id === v2.data.id, v1Sup.data.offer);
+  const w1Share = await call("POST", `/offers/${offerId}/share`);
+  ok("O1: udostępnienie zastąpionej w1 → 409 OFFER_SUPERSEDED", w1Share.status === 409 && w1Share.code === "OFFER_SUPERSEDED", w1Share);
+  const w2Share = await call("POST", `/offers/${v2.data.id}/share`);
+  ok("w2 udostępniona", w2Share.status === 200 && !!w2Share.data?.token, w2Share);
   const v3 = await call("POST", `/offers/${v2.data.id}/version`);
   ok("trzecia wersja liczy się od korzenia, nie od kopii", v3.data.number === `${offerNumber}-w3`, v3.data.number);
+  {
+    const r = await pub.request(`/public-offer/${w2Share.data.token}`);
+    const j = (await r.json()) as any;
+    ok("R3: link klienta do w2 przy samym szkicu w3 działa (200)",
+      r.status === 200 && Array.isArray(j.data?.items), { status: r.status });
+    // O1: link do w1 (zastąpionej wysłaną w2) → 410 bez kwot.
+    db.update(schema.offers).set({ shareToken: "__of_test_tok_w1__" }).where(eq(schema.offers.id, offerId)).run();
+    const r1 = await pub.request(`/public-offer/__of_test_tok_w1__`);
+    const j1 = (await r1.json()) as any;
+    ok("O1: link klienta do w1 zastąpionej wysłaną w2 → 410 „zastąpiona” bez kwot",
+      r1.status === 410 && j1.code === "OFFER_SUPERSEDED" && j1.data?.items === undefined && /zastąpiona/.test(j1.error), { status: r1.status, j1 });
+    db.update(schema.offers).set({ shareToken: null }).where(eq(schema.offers.id, offerId)).run();
+  }
 
   // Numeracja miesiąca nie łapie się na sufiksy wersji.
   const afterVersions = await call("POST", "/offers", { date: "2026-08-10", site: `${PREFIX} Trzeci`, notes: PREFIX });
@@ -769,13 +806,48 @@ try {
   // po przeliczeniu cen i dodaniu wariantu stała liczba i tak by się rozjechała,
   // a sprawdzamy tu PRZEPISANIE kwot do zlecenia, nie arytmetykę (od tego jest
   // scripts/test-offer-calc.ts).
-  const beforeAccept = await call("GET", `/offers/${offerId}`);
+  // O1: w1 jest zastąpiona (w2, w3) — akceptacja → 409, bez zlecenia.
+  const acceptOld = await call("POST", `/offers/${offerId}/accept`);
+  ok("O1: akceptacja zastąpionej w1 → 409 OFFER_SUPERSEDED", acceptOld.status === 409 && acceptOld.code === "OFFER_SUPERSEDED", acceptOld);
+  const w1Blocker = await call("GET", `/offers/${offerId}`);
+  ok("O1: acceptBlocker w1 mówi o zastąpieniu", /zastąpiona/.test(w1Blocker.data.offer.acceptBlocker ?? ""), w1Blocker.data.offer.acceptBlocker);
+
+  // --- Kaskada usuwania (szkic w3) — przed akceptacją w2, bo w3 ją zastępuje ---
+  const toDelete = v3.data.id;
+  const before = db
+    .select()
+    .from(schema.offerItems)
+    .where(eq(schema.offerItems.offerId, toDelete))
+    .all().length;
+  ok("wersja do skasowania ma pozycje", before > 0, before);
+  const del = await call("DELETE", `/offers/${toDelete}`);
+  ok("oferta usunięta", del.status === 200, del);
+  const leftItems = db
+    .select()
+    .from(schema.offerItems)
+    .where(eq(schema.offerItems.offerId, toDelete))
+    .all();
+  const leftSections = db
+    .select()
+    .from(schema.offerSections)
+    .where(eq(schema.offerSections.offerId, toDelete))
+    .all();
+  ok("pozycje poleciały kaskadą", leftItems.length === 0, leftItems);
+  ok("sekcje poleciały kaskadą", leftSections.length === 0, leftSections);
+  {
+    const r = await pub.request(`/public-offer/${w2Share.data.token}`);
+    ok("O1: po usunięciu szkicu w3 link do w2 znowu działa", r.status === 200, r.status);
+  }
+
+  // Akceptujemy NAJNOWSZĄ wysłaną wersję (w2).
+  const acceptId = v2.data.id;
+  const beforeAccept = await call("GET", `/offers/${acceptId}`);
   // Kwoty PO rabacie dokumentu — to one stoją na papierze u klienta (Faza 0, pkt 1).
   const expectedMonthly = beforeAccept.data.totals.monthlyPriceNet;
   const expectedLease = beforeAccept.data.totals.leaseMonthlyNet;
   const expectedContract = beforeAccept.data.offer.contractMonths ?? null;
 
-  const accepted = await call("POST", `/offers/${offerId}/accept`);
+  const accepted = await call("POST", `/offers/${acceptId}/accept`);
   ok("akceptacja przeszła", accepted.status === 200, accepted.error);
   ok("powstało zlecenie", !!accepted.data.created.orderNumber, accepted.data.created);
   ok("powstał szkic WZ", accepted.data.created.warehouseDocId !== null, accepted.data.created);
@@ -832,31 +904,22 @@ try {
     { stockBefore, stockAfter }
   );
 
-  const acceptTwice = await call("POST", `/offers/${offerId}/accept`);
+  const acceptTwice = await call("POST", `/offers/${acceptId}/accept`);
   ok("druga akceptacja tej samej oferty → 409", acceptTwice.status === 409, acceptTwice);
-
-  // --- Kaskada usuwania -----------------------------------------------------
-  const toDelete = v3.data.id;
-  const before = db
-    .select()
-    .from(schema.offerItems)
-    .where(eq(schema.offerItems.offerId, toDelete))
-    .all().length;
-  ok("wersja do skasowania ma pozycje", before > 0, before);
-  const del = await call("DELETE", `/offers/${toDelete}`);
-  ok("oferta usunięta", del.status === 200, del);
-  const leftItems = db
-    .select()
-    .from(schema.offerItems)
-    .where(eq(schema.offerItems.offerId, toDelete))
-    .all();
-  const leftSections = db
-    .select()
-    .from(schema.offerSections)
-    .where(eq(schema.offerSections.offerId, toDelete))
-    .all();
-  ok("pozycje poleciały kaskadą", leftItems.length === 0, leftItems);
-  ok("sekcje poleciały kaskadą", leftSections.length === 0, leftSections);
+  // O1: po akceptacji w2 ani w1, ani nowa wersja nie założą drugiego zlecenia.
+  const acceptW1After = await call("POST", `/offers/${offerId}/accept`);
+  ok("O1: w1 po akceptacji w2 → 409", acceptW1After.status === 409, acceptW1After);
+  const w4 = await call("POST", `/offers/${acceptId}/version`);
+  ok("wersja z zaakceptowanej powstaje (np. aneks)", w4.status === 201, w4);
+  const w4Sent = await call("POST", `/offers/${w4.data.id}/send`);
+  ok("…i daje się wysłać", w4Sent.status === 200, w4Sent);
+  const w4Accept = await call("POST", `/offers/${w4.data.id}/accept`);
+  ok("O1: akceptacja kolejnej wersji w rodzinie z akceptacją → 409 OFFER_FAMILY_ACCEPTED",
+    w4Accept.status === 409 && w4Accept.code === "OFFER_FAMILY_ACCEPTED", w4Accept);
+  const accRow = db.select().from(schema.offers).where(eq(schema.offers.id, acceptId)).get();
+  ok("O1: zaakceptowana w2 nie jest „zastąpiona” przez w4", accRow?.status === "accepted", accRow?.status);
+  const ordersOfFamily = db.select().from(schema.orders).where(like(schema.orders.notes, `Z oferty ${offerNumber}%`)).all();
+  ok("O1: rodzina ma dokładnie jedno zlecenie", ordersOfFamily.length === 1, ordersOfFamily.map((o) => o.notes));
 
   const missing = await call("GET", "/offers/99999999");
   ok("nieistniejąca oferta → 404", missing.status === 404, missing);
@@ -866,7 +929,7 @@ try {
   // ===================================================================
 
   // --- Kasowanie podlega zamrożeniu ---
-  const r1 = await call("POST", "/offers", { date: "2026-08-10", site: PREFIX, notes: PREFIX });
+  const r1 = await call("POST", "/offers", { date: "2026-08-10", site: PREFIX, notes: PREFIX, clientName: `${PREFIX} Klient` });
   const r1id = r1.data.id;
   const r1s = await call("POST", `/offers/${r1id}/sections`, { title: "S" });
   await call("POST", `/offers/${r1id}/items`, {
@@ -892,7 +955,7 @@ try {
   );
 
   // --- reject nie działa na szkicu ---
-  const r2 = await call("POST", "/offers", { date: "2026-08-10", site: PREFIX, notes: PREFIX });
+  const r2 = await call("POST", "/offers", { date: "2026-08-10", site: PREFIX, notes: PREFIX, clientName: `${PREFIX} Klient` });
   const rejectDraft = await call("POST", `/offers/${r2.data.id}/reject`);
   ok("odrzucenie SZKICU → 409", rejectDraft.status === 409, rejectDraft);
   const shareDraft = await call("POST", `/offers/${r2.data.id}/share`);
@@ -967,7 +1030,7 @@ try {
     );
 
     // Pusta sekcja to zakładka bez treści — nie zakres.
-    const empty = await call("POST", "/offers", { date: "2026-08-10", site: PREFIX, notes: PREFIX });
+    const empty = await call("POST", "/offers", { date: "2026-08-10", site: PREFIX, notes: PREFIX, clientName: `${PREFIX} Klient` });
     await call("POST", `/offers/${empty.data.id}/sections`, { category: "sswin", title: "Pusta" });
     const afterEmpty = ((await call("GET", "/offers")).data as any[]).find(
       (o: any) => o.id === empty.data.id
@@ -981,7 +1044,7 @@ try {
   const defaultRate = cfgRes.data.leaseAnnualRate;
   ok("domyślny procent dzierżawy = 117", defaultRate === 117, cfgRes.data);
 
-  const r3 = await call("POST", "/offers", { date: "2026-08-10", site: PREFIX, notes: PREFIX });
+  const r3 = await call("POST", "/offers", { date: "2026-08-10", site: PREFIX, notes: PREFIX, clientName: `${PREFIX} Klient` });
   const r3s = await call("POST", `/offers/${r3.data.id}/sections`, { title: "Sprzęt" });
   await call("POST", `/offers/${r3.data.id}/items`, {
     sectionId: r3s.data.sections[0].id, source: "manual", name: "Kamera", qty: 10,
@@ -1039,6 +1102,7 @@ try {
     date: "2026-08-10",
     site: PREFIX,
     notes: PREFIX,
+    clientName: `${PREFIX} Klient`,
   });
   const wtId: number = withTexts.data.id;
   const wtFresh = await call("GET", `/offers/${wtId}`);
@@ -1398,7 +1462,7 @@ try {
   // ===================================================================
 
   // --- Odrzucenie gasi link dla klienta ---
-  const rj = await call("POST", "/offers", { date: "2026-08-10", site: PREFIX, notes: PREFIX });
+  const rj = await call("POST", "/offers", { date: "2026-08-10", site: PREFIX, notes: PREFIX, clientName: `${PREFIX} Klient` });
   const rjId = rj.data.id;
   const rjSec = await call("POST", `/offers/${rjId}/sections`, { title: "S" });
   await call("POST", `/offers/${rjId}/items`, {
@@ -1427,15 +1491,20 @@ try {
   );
 
   // --- share wymaga pozycji WLICZONEJ w kwotę ---
-  const zero = await call("POST", "/offers", { date: "2026-08-10", site: PREFIX, notes: PREFIX });
+  const zero = await call("POST", "/offers", { date: "2026-08-10", site: PREFIX, notes: PREFIX, clientName: `${PREFIX} Klient` });
   const zeroId = zero.data.id;
   const zeroSec = await call("POST", `/offers/${zeroId}/sections`, { title: "Opcja", isOptional: true });
   await call("POST", `/offers/${zeroId}/items`, {
     sectionId: zeroSec.data.sections[0].id, source: "manual", name: "X", qty: 1, unitPrice: 100,
   });
+  // O13 (bughunt 2026-11-28): oferta na 0,00 zł nie wychodzi do klienta.
   const zeroSent = await call("POST", `/offers/${zeroId}/send`);
-  ok("oferta z samą sekcją opcjonalną daje się wysłać (jak dotąd)", zeroSent.status === 200, zeroSent);
-  ok("…i ma 0,00 do zapłaty", zeroSent.data.totals.oneTimePayable === 0, zeroSent.data.totals);
+  ok("O13: oferta z samą sekcją opcjonalną (0,00 zł) → 400 OFFER_SEND_INCOMPLETE",
+    zeroSent.status === 400 && zeroSent.code === "OFFER_SEND_INCOMPLETE" && Array.isArray(zeroSent.problems), zeroSent);
+  // Obrona w głąb `share`: status „wysłana” ustawiony z pominięciem trasy (stara baza).
+  const forceSent = (id: number) =>
+    db.update(schema.offers).set({ status: "sent", sentAt: "2026-08-10" }).where(eq(schema.offers.id, id)).run();
+  forceSent(zeroId);
   const zeroShare = await call("POST", `/offers/${zeroId}/share`);
   ok(
     "share oferty bez pozycji wliczonych → 409",
@@ -1455,7 +1524,8 @@ try {
     sectionId: zvSecB.id, source: "manual", name: "Y", qty: 1, unitPrice: 50,
   });
   const zvSent = await call("POST", `/offers/${zvId}/send`);
-  ok("oferta z opcją i niewybranym wariantem wysłana", zvSent.status === 200, zvSent);
+  ok("O13: oferta z opcją i niewybranym wariantem (0,00 zł) → 400", zvSent.status === 400, zvSent);
+  forceSent(zvId);
   const zvShare = await call("POST", `/offers/${zvId}/share`);
   ok("share z niewybranym wariantem i opcją → 409", zvShare.status === 409, zvShare);
   const zeroW = await call("POST", `/offers/${zvId}/version`);
@@ -1464,7 +1534,9 @@ try {
     sectionId: zwSec.data.sections.find((s: any) => s.title === "C").id,
     source: "manual", name: "Z", qty: 1, unitPrice: 10,
   });
-  await call("POST", `/offers/${zeroW.data.id}/send`);
+  const zwSent = await call("POST", `/offers/${zeroW.data.id}/send`);
+  ok("O13: oferta bez terminu ważności wychodzi z domyślnymi 30 dniami",
+    zwSent.status === 200 && !!zwSent.data.offer.validUntil && /30 dni/.test(zwSent.message ?? ""), zwSent);
   ok("share z choć jedną pozycją wliczoną → 200", (await call("POST", `/offers/${zeroW.data.id}/share`)).status === 200);
 
   // --- Koszt 0 vs brak kosztu w kartotece: reprice nie kasuje kosztu ---
@@ -1473,7 +1545,7 @@ try {
     .values({ name: `${PREFIX} Uchwyt bez kosztu`, unit: "szt", purchasePrice: null, salePrice: 20 })
     .returning()
     .get();
-  const nc = await call("POST", "/offers", { date: "2026-08-10", site: PREFIX, notes: PREFIX });
+  const nc = await call("POST", "/offers", { date: "2026-08-10", site: PREFIX, notes: PREFIX, clientName: `${PREFIX} Klient` });
   const ncId = nc.data.id;
   const ncSec = await call("POST", `/offers/${ncId}/sections`, { title: "S" });
   const ncAdd = await call("POST", `/offers/${ncId}/items`, {
@@ -1577,6 +1649,431 @@ try {
     const ms = performance.now() - t0;
     ok(`limiter: 1000 check() przy pełnej mapie < 5 ms (${ms.toFixed(2)} ms)`, ms < 5, ms);
     ok("limiter: po dołożeniu 1000 kluczy rozmiar nadal ≤ maxKeys", lim.size() <= 5000, lim.size());
+  }
+
+  // ===================================================================
+  // BUGHUNT 2026-11-28 (docs/BUGHUNT-2026-11-28-OFERTY.md) — naprawy backendu
+  // ===================================================================
+  {
+    const today = zonedToday();
+    const addDays = (d: string, n: number) => {
+      const x = new Date(`${d}T00:00:00Z`);
+      x.setUTCDate(x.getUTCDate() + n);
+      return x.toISOString().slice(0, 10);
+    };
+    /** Oferta z klientem z kartoteki, jedną sekcją i pozycją ręczną 1000 zł (koszt 600). */
+    const mk = async (extra: Record<string, unknown> = {}) => {
+      const o = await call("POST", "/offers", {
+        date: "2026-08-10", site: PREFIX, notes: PREFIX, contractorId: contractor.id,
+        clientName: `${PREFIX} Klient`, clientNip: "1111111111", ...extra,
+      });
+      const sec = await call("POST", `/offers/${o.data.id}/sections`, { title: "S" });
+      const secId = sec.data.sections[0].id as number;
+      await call("POST", `/offers/${o.data.id}/items`, {
+        sectionId: secId, source: "manual", name: "Robota", qty: 1, unitPrice: 1000, unitCost: 600, kind: "labour",
+      });
+      return { id: o.data.id as number, number: o.data.number as string, secId };
+    };
+
+    // --- O2: ilość ułamkowa w jednostce niepodzielnej ---
+    {
+      const o = await mk();
+      const frac = await call("POST", `/offers/${o.id}/items`, {
+        sectionId: o.secId, source: "warehouse", warehouseItemId: camera.id, qty: 1.5,
+      });
+      ok("O2: 1,5 szt towaru przy zapisie → 400 OFFER_QTY_NOT_INTEGER",
+        frac.status === 400 && frac.code === "OFFER_QTY_NOT_INTEGER" && /Kamera/.test(frac.error ?? "") && /„szt”/.test(frac.error ?? ""), frac);
+      const whole = await call("POST", `/offers/${o.id}/items`, {
+        sectionId: o.secId, source: "warehouse", warehouseItemId: camera.id, qty: 2,
+      });
+      ok("O2: 2 szt przechodzi", whole.status === 201, whole);
+      const camItem = whole.data.items.find((i: any) => i.warehouseItemId === camera.id);
+      const put = await call("PUT", `/offers/${o.id}/items/${camItem.id}`, { qty: "1,5" });
+      ok("O2: PUT 1,5 szt → 400 z itemId", put.status === 400 && put.code === "OFFER_QTY_NOT_INTEGER" && put.itemId === camItem.id, put);
+      const manualFrac = await call("POST", `/offers/${o.id}/items`, {
+        sectionId: o.secId, source: "manual", name: "Kabel", unit: "m", qty: 12.5, unitPrice: 3,
+      });
+      ok("O2: pozycja ręczna w metrach może być ułamkowa", manualFrac.status === 201, manualFrac);
+      // Stara oferta z ułamkiem zapisanym przed naprawą: wysyłka i akceptacja → 400, nigdy 500.
+      db.update(schema.offerItems).set({ qty: 1.5 }).where(eq(schema.offerItems.id, camItem.id)).run();
+      const send = await call("POST", `/offers/${o.id}/send`);
+      ok("O2: wysyłka z ułamkiem → 400", send.status === 400 && send.code === "OFFER_QTY_NOT_INTEGER", send);
+      db.update(schema.offers).set({ status: "sent", sentAt: today, validUntil: addDays(today, 30) }).where(eq(schema.offers.id, o.id)).run();
+      const acc = await call("POST", `/offers/${o.id}/accept`);
+      ok("O2: akceptacja z ułamkiem → 400 (nie 500), oferta dalej wysłana",
+        acc.status === 400 && acc.code === "OFFER_QTY_NOT_INTEGER" &&
+          db.select().from(schema.offers).where(eq(schema.offers.id, o.id)).get()?.status === "sent", acc);
+      // Pakiet z qtyRound „none” dający 1,5 szt.
+      const halfPkg = await call("POST", "/offers/packages", {
+        name: `${PREFIX} Pół kamery`, category: "cctv", mode: "parametric",
+        params: [{ key: "cameras", label: "Kamery", default: 3, min: 1, max: 64 }],
+        items: [{ source: "warehouse", warehouseItemId: camera.id, qtyPerParam: 0.5, paramKey: "cameras", qtyRound: "none" }],
+      });
+      const o2 = await mk();
+      const addPkg = await call("POST", `/offers/${o2.id}/sections`, { packageId: halfPkg.data.id, params: { cameras: 3 } });
+      ok("O2: pakiet dający 1,5 szt → 400 przy dodaniu", addPkg.status === 400 && addPkg.code === "OFFER_QTY_NOT_INTEGER", addPkg);
+    }
+
+    // --- O3 + O12: koszt pozycji ręcznej, marża niepełna ---
+    {
+      const o = await mk();
+      const base = await call("GET", `/offers/${o.id}`);
+      ok("O3: pozycja ręczna z kosztem — marża pełna", base.data.totals.marginIncomplete === false && base.data.totals.margin?.amount === 400, base.data.totals);
+      const noCost = await call("POST", `/offers/${o.id}/items`, {
+        sectionId: o.secId, source: "manual", name: "Materiały instalacyjne", qty: 1, unitPrice: 300,
+      });
+      const t = noCost.data.totals;
+      ok("O3: pozycja bez kosztu NIE kasuje marży (400 zł z pozycji znanych)", t.margin?.amount === 400 && t.oneTimeCost === 600, t);
+      ok("O3: znacznik marginIncomplete + missingCostCount 1 + marginRevenue 1000",
+        t.marginIncomplete === true && t.missingCostCount === 1 && t.marginRevenue === 1000, t);
+      const mat = noCost.data.items.find((i: any) => i.name === "Materiały instalacyjne");
+      const setCost = await call("PUT", `/offers/${o.id}/items/${mat.id}`, { unitCost: "120,5" });
+      ok("O3: koszt pozycji ręcznej przez PUT (przecinek) → marża pełna",
+        setCost.status === 200 && setCost.data.totals.marginIncomplete === false && setCost.data.items.find((i: any) => i.id === mat.id).unitCost === 120.5, setCost.data?.totals);
+      // O12: konto bez klucza kosztów nie zmienia kosztu przez API.
+      const hack = await callOn(appNoCosts, "PUT", `/offers/${o.id}/items/${mat.id}`, { unitCost: 0 });
+      const row = db.select().from(schema.offerItems).where(eq(schema.offerItems.id, mat.id)).get();
+      ok("O12: PUT unitCost bez klucza kosztów → ignorowane (koszt dalej 120,5)", hack.status === 200 && row?.unitCost === 120.5, row);
+      const hackPost = await callOn(appNoCosts, "POST", `/offers/${o.id}/items`, {
+        sectionId: o.secId, source: "warehouse", warehouseItemId: camera.id, qty: 1, unitCost: 0,
+      });
+      const camRow = db.select().from(schema.offerItems).where(and(eq(schema.offerItems.offerId, o.id), eq(schema.offerItems.warehouseItemId, camera.id))).get();
+      ok("O12: POST unitCost bez klucza → koszt z kartoteki (400)", hackPost.status === 201 && camRow?.unitCost === 400, camRow);
+      ok("O3: konto bez kosztów nie dostaje znacznika marży",
+        hackPost.data.totals.marginIncomplete === undefined && hackPost.data.totals.missingCostCount === undefined && hackPost.data.totals.marginRevenue === undefined, hackPost.data.totals);
+      // O18: zmiany pozycji w dzienniku.
+      const logs = db.select().from(schema.activityLog)
+        .where(and(eq(schema.activityLog.entityType, "offer"), eq(schema.activityLog.entityId, o.id), eq(schema.activityLog.field, "item"))).all();
+      ok("O18: dodanie i zmiana pozycji zostawiają ślad", logs.some((l) => /Dodano pozycję „Materiały/.test(l.summary ?? "")) && logs.some((l) => /koszt jedn\. zmieniony/.test(l.summary ?? "")), logs.map((l) => l.summary));
+      ok("O18: opis zmiany kosztu bez kwot", !logs.some((l) => /120,5/.test(l.summary ?? "")), logs.map((l) => l.summary));
+      await call("PUT", `/offers/${o.id}/items/${mat.id}`, { unitPrice: 350, qty: 2 });
+      await call("DELETE", `/offers/${o.id}/items/${mat.id}`);
+      await call("PUT", `/offers/${o.id}/sections/${o.secId}`, { title: "Nowy tytuł" });
+      const logs2 = db.select().from(schema.activityLog)
+        .where(and(eq(schema.activityLog.entityType, "offer"), eq(schema.activityLog.entityId, o.id))).all().map((l) => l.summary ?? "");
+      ok("O18: PUT pozycji (cena, ilość), DELETE pozycji i PUT sekcji w dzienniku",
+        logs2.some((x) => /cena: 300 → 350/.test(x) && /ilość: 1 → 2/.test(x)) && logs2.some((x) => /Usunięto pozycję „Materiały/.test(x)) && logs2.some((x) => /tytuł: S → Nowy tytuł/.test(x)), logs2);
+    }
+
+    // --- O4: nowa wersja przeterminowanej oferty dostaje świeże daty ---
+    {
+      const o = await mk({ date: "2026-10-01", validUntil: "2026-10-31" });
+      await call("POST", `/offers/${o.id}/send`);
+      const v = await call("POST", `/offers/${o.id}/version`);
+      ok("O4: wersja ma datę = dziś i ważność = dziś + 30 dni",
+        v.status === 201 && v.data.date === today && v.data.validUntil === addDays(today, 30), v.data && { date: v.data.date, validUntil: v.data.validUntil, today });
+    }
+
+    // --- O5: wersja „osieroconej” wersji (korzeń usunięty) — bez 500 ---
+    {
+      const o = await mk();
+      await call("POST", `/offers/${o.id}/send`);
+      const w2 = await call("POST", `/offers/${o.id}/version`);
+      await call("POST", `/offers/${w2.data.id}/send`);
+      // Stara baza: korzeń był szkicem i dało się go usunąć (parent_id wersji → NULL).
+      db.update(schema.offers).set({ status: "draft" }).where(eq(schema.offers.id, o.id)).run();
+      const delRoot = await call("DELETE", `/offers/${o.id}`);
+      ok("O5: usunięcie szkicu-korzenia", delRoot.status === 200, delRoot);
+      ok("O5: parent_id wersji wyzerowany", db.select().from(schema.offers).where(eq(schema.offers.id, w2.data.id)).get()?.parentId === null);
+      const w3 = await call("POST", `/offers/${w2.data.id}/version`);
+      ok("O5: wersja z osieroconej w2 → 201 i numer -w3 (nie 500 na UNIQUE)", w3.status === 201 && w3.data.number === `${o.number}-w3`, w3);
+    }
+
+    // --- O6: oferta szansy z kosza — tylko do odczytu ---
+    {
+      const lead = db.insert(schema.leads).values({ title: `${PREFIX} Szansa`, contractorId: contractor.id }).returning().get();
+      const o = await mk({ leadId: lead.id });
+      db.update(schema.leads).set({ deletedAt: new Date().toISOString() }).where(eq(schema.leads.id, lead.id)).run();
+      const put = await call("PUT", `/offers/${o.id}`, { notes: `${PREFIX} zmiana` });
+      ok("O6: edycja oferty szansy z kosza → 409 LEAD_IN_TRASH", put.status === 409 && put.code === "LEAD_IN_TRASH", put);
+      const item = await call("POST", `/offers/${o.id}/items`, { sectionId: o.secId, source: "manual", name: "X", unitPrice: 1 });
+      ok("O6: dodanie pozycji → 409", item.status === 409, item);
+      const send = await call("POST", `/offers/${o.id}/send`);
+      ok("O6: wysyłka → 409 LEAD_IN_TRASH", send.status === 409 && send.code === "LEAD_IN_TRASH", send);
+      const ver = await call("POST", `/offers/${o.id}/version`);
+      ok("O6: nowa wersja → 409", ver.status === 409, ver);
+      db.update(schema.offers).set({ status: "sent", sentAt: today, validUntil: addDays(today, 30) }).where(eq(schema.offers.id, o.id)).run();
+      const det = await call("GET", `/offers/${o.id}`);
+      ok("O6: acceptBlocker mówi o koszu", /w koszu/.test(det.data.offer.acceptBlocker ?? ""), det.data.offer.acceptBlocker);
+      const acc = await call("POST", `/offers/${o.id}/accept`);
+      ok("O6: akceptacja → 409 LEAD_IN_TRASH, bez zlecenia", acc.status === 409 && acc.code === "LEAD_IN_TRASH", acc);
+      db.update(schema.leads).set({ deletedAt: null }).where(eq(schema.leads.id, lead.id)).run();
+      const after = await call("GET", `/offers/${o.id}`);
+      ok("O6: po przywróceniu szansy blokada wraca do „z karty szansy”", after.data.offer.acceptBlocker === "Wygraną i zlecenie zrób z karty szansy", after.data.offer.acceptBlocker);
+      db.update(schema.offers).set({ status: "draft" }).where(eq(schema.offers.id, o.id)).run();
+      const put2 = await call("PUT", `/offers/${o.id}`, { notes: `${PREFIX} zmiana` });
+      ok("O6: po przywróceniu edycja działa", put2.status === 200, put2);
+    }
+
+    // --- O10 / O15: walidacja nagłówka ---
+    {
+      const bad = await call("POST", "/offers", { date: "2026-13-45", site: PREFIX, notes: PREFIX });
+      ok("O10: data 2026-13-45 → 400", bad.status === 400, bad);
+      const bad2 = await call("POST", "/offers", { date: "2026-02-01", validUntil: "2026-02-31", site: PREFIX, notes: PREFIX });
+      ok("O10: termin 2026-02-31 → 400", bad2.status === 400, bad2);
+      const lease1 = await call("POST", "/offers", { date: "2026-08-10", leaseMode: "custom", leaseMonths: 100000, site: PREFIX, notes: PREFIX });
+      ok("O15: dzierżawa 100 000 mies. → 400", lease1.status === 400, lease1);
+      const lease2 = await call("POST", "/offers", { date: "2026-08-10", leaseMode: "y2", leaseAnnualRate: 1e9, site: PREFIX, notes: PREFIX });
+      ok("O15: procent 1e9 → 400", lease2.status === 400, lease2);
+      const lease3 = await call("POST", "/offers", { date: "2026-08-10", leaseMode: "custom", leaseMonths: 120, leaseAnnualRate: 117, site: PREFIX, notes: PREFIX });
+      ok("O15: 120 mies. i 117% przechodzą", lease3.status === 201, lease3);
+    }
+
+    // --- O11: numer nie wraca po usunięciu i idzie za datą ---
+    {
+      const a = await call("POST", "/offers", { date: "2026-09-10", site: PREFIX, notes: PREFIX });
+      await call("DELETE", `/offers/${a.data.id}`);
+      const b = await call("POST", "/offers", { date: "2026-09-10", site: PREFIX, notes: PREFIX });
+      ok("O11: numer usuniętego szkicu nie wraca", b.data.number !== a.data.number && Number(b.data.number.slice(-3)) > Number(a.data.number.slice(-3)), { a: a.data.number, b: b.data.number });
+      const moved = await call("PUT", `/offers/${b.data.id}`, { date: "2027-01-05" });
+      ok("O11: zmiana daty na inny miesiąc → numer z nowego miesiąca", moved.status === 200 && moved.data.offer.number.startsWith("OF/2027/01/"), moved.data?.offer?.number);
+    }
+
+    // --- O13: wysyłka bez klienta ---
+    {
+      const o = await call("POST", "/offers", { date: "2026-08-10", site: PREFIX, notes: PREFIX });
+      const sec = await call("POST", `/offers/${o.data.id}/sections`, { title: "S" });
+      await call("POST", `/offers/${o.data.id}/items`, { sectionId: sec.data.sections[0].id, source: "manual", name: "X", unitPrice: 100 });
+      const send = await call("POST", `/offers/${o.data.id}/send`);
+      ok("O13: wysyłka bez klienta → 400 z listą braków", send.status === 400 && send.code === "OFFER_SEND_INCOMPLETE" && send.problems?.some((p: string) => /klient/.test(p)), send);
+    }
+
+    // --- O16: dwa równoległe „Nowa wersja” → jedna wersja ---
+    {
+      const o = await mk();
+      await call("POST", `/offers/${o.id}/send`);
+      const [x, y] = await Promise.all([call("POST", `/offers/${o.id}/version`), call("POST", `/offers/${o.id}/version`)]);
+      const statuses = [x.status, y.status].sort();
+      ok("O16: równoległe wersje → 201 + 409", statuses[0] === 201 && statuses[1] === 409, statuses);
+      const fam = db.select().from(schema.offers).where(like(schema.offers.number, `${o.number}%`)).all();
+      ok("O16: w rodzinie dokładnie 2 oferty", fam.length === 2, fam.map((f) => f.number));
+    }
+
+    // --- O9 + O14: migawka sprzedawcy, cena po rabacie w groszach ---
+    {
+      const company = db.insert(schema.companies).values({ name: `${PREFIX} Spółka`, address: "ul. Stara 1", city: "Kraków" }).returning().get();
+      const o = await mk({ companyId: company.id });
+      await call("POST", `/offers/${o.id}/items`, {
+        sectionId: o.secId, source: "manual", name: "Drobne", qty: 7, unitPrice: 9.99, unitCost: 5, discountPct: 12.5,
+      });
+      const sent = await call("POST", `/offers/${o.id}/send`);
+      ok("O9: wysłana oferta ma migawkę sprzedawcy", sent.data.offer.sellerSnapshot?.company?.address === "ul. Stara 1", sent.data.offer.sellerSnapshot);
+      db.update(schema.companies).set({ address: "ul. Nowa 2" }).where(eq(schema.companies.id, company.id)).run();
+      const det = await call("GET", `/offers/${o.id}`);
+      ok("O9: po zmianie adresu spółki wysłana oferta pokazuje stary adres", det.data.offer.sellerSnapshot?.company?.address === "ul. Stara 1", det.data.offer.sellerSnapshot);
+      const sh = await call("POST", `/offers/${o.id}/share`);
+      const r = await pub.request(`/public-offer/${sh.data.token}`);
+      const j = (await r.json()) as any;
+      ok("O9: strona klienta też bierze spółkę z migawki", j.data?.company?.address === "ul. Stara 1", j.data?.company);
+      const drobne = j.data.items.find((i: any) => i.name === "Drobne");
+      ok("O14: publiczna pozycja: cena po rabacie 8,74, wartość 61,18", drobne?.effectiveUnitPrice === 8.74 && drobne?.lineTotal === 61.18, drobne);
+      const drobneInt = det.data.items.find((i: any) => i.name === "Drobne");
+      ok("O14: pozycja wewnętrzna ma effectiveUnitPrice", drobneInt?.effectiveUnitPrice === 8.74 && drobneInt?.lineTotal === 61.18, drobneInt);
+    }
+
+    // ===================================================================
+    // RETEST 2026-11-28 (docs/RETEST-2026-11-28-OFERTY.md) — naprawy R1–R8
+    // ===================================================================
+    const shareLink = async (offerId: number) => {
+      const sh = await call("POST", `/offers/${offerId}/share`);
+      return sh.data?.token as string | undefined;
+    };
+    const pubGet = async (token: string) => {
+      const r = await pub.request(`/public-offer/${token}`);
+      return { status: r.status, j: (await r.json()) as any };
+    };
+
+    // --- R3: sam SZKIC nowszej wersji nie zastępuje wysłanej; akceptacja w1 przy szkicu w2 ---
+    {
+      const o = await mk({ date: today, validUntil: addDays(today, 30) });
+      await call("POST", `/offers/${o.id}/send`);
+      const tok = await shareLink(o.id);
+      const w2 = await call("POST", `/offers/${o.id}/version`);
+      ok("R3: szkic w2 powstał", w2.status === 201 && w2.data.status === "draft", w2);
+      const link = await pubGet(tok!);
+      ok("R3: link klienta do w1 przy szkicu w2 działa (200, z pozycjami)", link.status === 200 && Array.isArray(link.j.data?.items), link.status);
+      const d1 = await call("GET", `/offers/${o.id}`);
+      ok("R3: w1 nadal „sent”, bez supersededBy i bez blokady akceptacji",
+        d1.data.offer.status === "sent" && d1.data.offer.supersededBy === null && d1.data.offer.acceptBlocker === null, d1.data.offer);
+      const list = await call("GET", "/offers");
+      const row = list.data.find((r: any) => r.id === o.id);
+      ok("R3: lista też pokazuje w1 jako wysłaną", row?.status === "sent" && row?.supersededBy === null, row && { status: row.status, sup: row.supersededBy });
+      const acc = await call("POST", `/offers/${o.id}/accept`);
+      ok("R3: akceptacja w1 przy szkicu w2 → 200", acc.status === 200 && acc.data.offer.status === "accepted", acc);
+      const d2 = await call("GET", `/offers/${w2.data.id}`);
+      ok("R3: szkic w2 zostaje szkicem z oznaczeniem familyAccepted = w1",
+        d2.data.offer.status === "draft" && d2.data.offer.familyAccepted?.id === o.id && d2.data.offer.familyAccepted?.number === o.number, d2.data.offer);
+      const s2 = await call("POST", `/offers/${w2.data.id}/send`);
+      ok("R3: szkic w2 da się wysłać jako korektę", s2.status === 200, s2);
+      const a2 = await call("POST", `/offers/${w2.data.id}/accept`);
+      ok("R3: ale nie zaakceptować (409 OFFER_FAMILY_ACCEPTED) — jedno zlecenie w rodzinie",
+        a2.status === 409 && a2.code === "OFFER_FAMILY_ACCEPTED", a2);
+      const d1b = await call("GET", `/offers/${o.id}`);
+      ok("R3: w1 dalej zaakceptowana (wysłana w2 nie „zastępuje” zaakceptowanej)", d1b.data.offer.status === "accepted", d1b.data.offer.status);
+      const orders = db.select().from(schema.orders).where(like(schema.orders.notes, `Z oferty ${o.number}%`)).all();
+      ok("R3: w rodzinie dokładnie jedno zlecenie", orders.length === 1, orders.map((x) => x.notes));
+    }
+
+    // --- R4: odrzucona nowsza wersja nie zastępuje starszej ---
+    {
+      const o = await mk({ date: today, validUntil: addDays(today, 30) });
+      await call("POST", `/offers/${o.id}/send`);
+      const w2 = await call("POST", `/offers/${o.id}/version`);
+      await call("POST", `/offers/${w2.data.id}/send`);
+      const sup = await call("GET", `/offers/${o.id}`);
+      ok("R4: po wysłaniu w2 w1 jest zastąpiona", sup.data.offer.status === "superseded" && sup.data.offer.supersededBy?.id === w2.data.id, sup.data.offer.status);
+      const rej = await call("POST", `/offers/${w2.data.id}/reject`);
+      ok("R4: klient odrzuca w2", rej.status === 200, rej);
+      const back = await call("GET", `/offers/${o.id}`);
+      ok("R4: po odrzuceniu w2 w1 wraca do „sent”", back.data.offer.status === "sent" && back.data.offer.supersededBy === null, back.data.offer.status);
+      const acc = await call("POST", `/offers/${o.id}/accept`);
+      ok("R4: w1 da się zaakceptować", acc.status === 200, acc);
+    }
+
+    // --- R1 (część ofert): wspólna akceptacja (wygrana z karty szansy) odrzuca zastąpioną ---
+    {
+      const o = await mk({ date: today, validUntil: addDays(today, 30) });
+      await call("POST", `/offers/${o.id}/send`);
+      const w2 = await call("POST", `/offers/${o.id}/version`);
+      await call("POST", `/offers/${w2.data.id}/send`);
+      let err: any = null;
+      try {
+        db.transaction((tx) => {
+          const offer = tx.select().from(schema.offers).where(eq(schema.offers.id, o.id)).get()!;
+          acceptOfferWithOrderSync(tx, {
+            offer, sections: [], items: [], orderId: -1, orderNumber: "X", objectId: null, contractorName: null, user: null,
+          });
+        });
+      } catch (e) {
+        err = e;
+      }
+      ok("R1: acceptOfferWithOrderSync na zastąpionej w1 → 409 OFFER_SUPERSEDED",
+        err?.status === 409 && err?.payload?.code === "OFFER_SUPERSEDED", err && { status: err.status, payload: err.payload, msg: err.message });
+      ok("R1: w1 dalej wysłana", db.select().from(schema.offers).where(eq(schema.offers.id, o.id)).get()?.status === "sent");
+    }
+
+    // --- R2: migawka sprzedawcy nie wycieka przez historię obiektu ---
+    {
+      const obj = db.insert(schema.objects).values({ contractorId: contractor.id, name: `${PREFIX} Obiekt R2`, type: "monitoring", installationType: "new", status: "active" }).returning().get();
+      const sp = db.insert(schema.salespeople).values({ firstName: `${PREFIX}R2`, lastName: "Handlowiec", commissionRate: 10 }).returning().get();
+      try {
+        const o = await mk({ objectId: obj.id, salespersonId: sp.id });
+        const sent = await call("POST", `/offers/${o.id}/send`);
+        ok("R2: wysłana oferta z obiektem i handlowcem", sent.status === 200, sent);
+        const snaps = db.select().from(schema.activityLog).where(and(eq(schema.activityLog.entityId, o.id), eq(schema.activityLog.field, "seller_snapshot"))).all();
+        ok("R2: migawka w osobnej encji `offer_snapshot`, bez objectId",
+          snaps.length === 1 && snaps[0].entityType === "offer_snapshot" && snaps[0].objectId === null, snaps.map((x) => ({ t: x.entityType, obj: x.objectId })));
+        const viewer = appAs(userWith({ objects: "view" }));
+        viewer.route("/activity", activityRoutes);
+        const hist = await callOn(viewer, "GET", `/activity/object/${obj.id}`);
+        const leaked = JSON.stringify(hist.data ?? []);
+        ok("R2: historia obiektu bez migawki i bez stawki prowizji",
+          hist.status === 200 && !/seller_snapshot|salesCommissionPct/.test(leaked), hist.status);
+        ok("R2: historia obiektu nadal ma wpisy oferty (wysyłka)", (hist.data ?? []).some((e: any) => e.entityType === "offer"), (hist.data ?? []).map((e: any) => e.summary));
+        // O9 nadal działa: prowizja wysłanej oferty liczona stawką z migawki.
+        db.update(schema.salespeople).set({ commissionRate: 50 }).where(eq(schema.salespeople.id, sp.id)).run();
+        const det = await call("GET", `/offers/${o.id}`);
+        ok("R2/O9: prowizja wysłanej oferty dalej stawką z chwili wysłania (10%)", det.data.totals.salesCommissionPct === 10, det.data.totals.salesCommissionPct);
+        // Stary wpis (sprzed R2, z objectId) też nie trafia do historii obiektu.
+        db.insert(schema.activityLog).values({
+          entityType: "offer", entityId: o.id, objectId: obj.id, action: "updated", field: "seller_snapshot",
+          newValue: JSON.stringify({ salesCommissionPct: 10 }), summary: `${PREFIX} stary wpis migawki`,
+        }).run();
+        const hist2 = await callOn(viewer, "GET", `/activity/object/${obj.id}`);
+        ok("R2: stary wpis migawki z objectId odfiltrowany w historii obiektu", !/salesCommissionPct/.test(JSON.stringify(hist2.data ?? [])), hist2.status);
+      } finally {
+        const offIds = db.select({ id: schema.offers.id }).from(schema.offers).where(eq(schema.offers.objectId, obj.id)).all().map((x) => x.id);
+        if (offIds.length) {
+          db.delete(schema.offerItems).where(inArray(schema.offerItems.offerId, offIds)).run();
+          db.delete(schema.offerSections).where(inArray(schema.offerSections.offerId, offIds)).run();
+          db.delete(schema.offerTextBlocks).where(inArray(schema.offerTextBlocks.offerId, offIds)).run();
+          db.delete(schema.offers).where(inArray(schema.offers.id, offIds)).run();
+        }
+        db.delete(schema.activityLog).where(eq(schema.activityLog.objectId, obj.id)).run();
+        db.delete(schema.objects).where(eq(schema.objects.id, obj.id)).run();
+        db.delete(schema.salespeople).where(eq(schema.salespeople.id, sp.id)).run();
+      }
+    }
+
+    // --- R5: szansa z kosza — nie da się przypiąć, da się odpiąć; jawne `leadInTrash` ---
+    {
+      const lead = db.insert(schema.leads).values({ title: `${PREFIX} Szansa R5`, contractorId: contractor.id }).returning().get();
+      const pinned = await mk({ leadId: lead.id });
+      const free = await mk();
+      db.update(schema.leads).set({ deletedAt: new Date().toISOString() }).where(eq(schema.leads.id, lead.id)).run();
+      const relink = await call("PUT", `/offers/${free.id}`, { leadId: lead.id });
+      ok("R5: przepięcie na szansę z kosza → 400", relink.status === 400 && /w koszu/.test(relink.error ?? ""), relink);
+      ok("R5: leadId bez zmian", db.select().from(schema.offers).where(eq(schema.offers.id, free.id)).get()?.leadId === null);
+      const det = await call("GET", `/offers/${pinned.id}`);
+      ok("R5: szczegóły mają leadInTrash = true", det.data.offer.leadInTrash === true, det.data.offer.leadInTrash);
+      const other = await call("PUT", `/offers/${pinned.id}`, { notes: `${PREFIX} zmiana` });
+      ok("R5: inna zmiana dalej 409 LEAD_IN_TRASH", other.status === 409 && other.code === "LEAD_IN_TRASH", other);
+      const unlink = await call("PUT", `/offers/${pinned.id}`, { leadId: null });
+      ok("R5: odpięcie szkicu od szansy z kosza → 200", unlink.status === 200 && unlink.data.offer.leadId === null && unlink.data.offer.leadInTrash === false, unlink);
+      const edit = await call("PUT", `/offers/${pinned.id}`, { notes: `${PREFIX} po odpięciu` });
+      ok("R5: po odpięciu oferta edytowalna", edit.status === 200, edit);
+      const free2 = await call("GET", `/offers/${free.id}`);
+      ok("R5: oferta bez szansy ma leadInTrash = false", free2.data.offer.leadInTrash === false);
+    }
+
+    // --- R6: licznik numerów nie czyta numerów z nazw pozycji ---
+    {
+      const a = await call("POST", "/offers", { date: "2031-07-10", site: PREFIX, notes: PREFIX });
+      const sec = await call("POST", `/offers/${a.data.id}/sections`, { title: "Zgodnie z OF/2031/07/950" });
+      await call("POST", `/offers/${a.data.id}/items`, {
+        sectionId: sec.data.sections[0].id, source: "manual", name: "Zgodnie z OF/2031/07/950 (poprzednia oferta)", unitPrice: 1,
+      });
+      const b = await call("POST", "/offers", { date: "2031-07-11", site: PREFIX, notes: PREFIX });
+      const na = Number(a.data.number.slice(-3));
+      ok("R6: następny numer = poprzedni + 1 (nie 951)", Number(b.data.number.slice(-3)) === na + 1, { a: a.data.number, b: b.data.number });
+      await call("DELETE", `/offers/${b.data.id}`);
+      const c2 = await call("POST", "/offers", { date: "2031-07-12", site: PREFIX, notes: PREFIX });
+      ok("R6: numer usuniętego szkicu dalej nie wraca (O11)", Number(c2.data.number.slice(-3)) === na + 2, { b: b.data.number, c: c2.data.number });
+    }
+
+    // --- R7: oferta z projektu zaokrągla w górę ilość w jednostce niepodzielnej ---
+    {
+      const kit = db.insert(schema.warehouseItems).values({ name: `${PREFIX} Zestaw montażowy`, unit: "kpl", purchasePrice: 10, salePrice: 20 }).returning().get();
+      const pkg = await call("POST", "/offers/packages", {
+        name: `${PREFIX} Pół zestawu na kamerę`, category: "cctv", mode: "parametric",
+        params: [{ key: "cameras", label: "Kamery", default: 4, min: 1, max: 64 }],
+        items: [{ source: "warehouse", warehouseItemId: kit.id, qtyPerParam: 0.5, paramKey: "cameras", qtyRound: "none" }],
+      });
+      const project = db.insert(schema.monitoringProjects).values({
+        name: `${PREFIX} Projekt R7`,
+        data: JSON.stringify({ cameras: Array.from({ length: 55 }, (_, i) => ({ id: i + 1 })) }),
+      } as any).returning().get();
+      try {
+        const projApp = appAs(userWith({ "technical/oferty": "edit", "technical/oferty-koszty": "edit", "technical/projekty": "view" }));
+        const res = await callOn(projApp, "POST", `/offers/from-monitoring/${project.id}`, { packageId: pkg.data.id });
+        ok("R7: oferta z projektu (55 kamer × 0,5 kpl) → 201", res.status === 201, res);
+        const det = await call("GET", `/offers/${res.data.id}`);
+        const it = det.data.items.find((i: any) => i.warehouseItemId === kit.id);
+        ok("R7: ilość zaokrąglona w górę do 28 kpl", it?.qty === 28, it);
+        ok("R7: ostrzeżenie z wyliczoną wartością 27,5", (res.data.warnings ?? []).some((w: string) => /27,5/.test(w) && /28/.test(w)), res.data.warnings);
+        await call("PUT", `/offers/${res.data.id}`, { clientName: `${PREFIX} Klient R7` });
+        const send = await call("POST", `/offers/${res.data.id}/send`);
+        ok("R7: taka oferta wysyła się bez OFFER_QTY_NOT_INTEGER", send.status === 200, send);
+      } finally {
+        db.delete(schema.monitoringProjects).where(eq(schema.monitoringProjects.id, project.id)).run();
+      }
+    }
+
+    // --- R8: próg minimalnej marży i prowizja przy niepełnych danych ---
+    {
+      const o = await mk();
+      const full = await call("GET", `/offers/${o.id}`);
+      ok("R8: pełne dane, marża 40% → minMarginCheck „ok”", full.data.totals.minMarginCheck === "ok", full.data.totals.minMarginCheck);
+      const part = await call("POST", `/offers/${o.id}/items`, { sectionId: o.secId, source: "manual", name: "Sprzęt bez kosztu", qty: 1, unitPrice: 500, kind: "material" });
+      ok("R8: pozycja bez kosztu → „unverified” (nie „ok”), belowMinMargin false",
+        part.data.totals.minMarginCheck === "unverified" && part.data.totals.belowMinMargin === false && part.data.totals.marginIncomplete === true, part.data.totals);
+      const noCosts = await callOn(appNoCosts, "GET", `/offers/${o.id}`);
+      ok("R8: minMarginCheck wycięty dla konta bez kosztów", noCosts.data.totals.minMarginCheck === undefined, noCosts.data.totals);
+      const bare = await call("POST", "/offers", { date: "2026-08-10", site: PREFIX, notes: PREFIX });
+      const bs = await call("POST", `/offers/${bare.data.id}/sections`, { title: "S" });
+      const bi = await call("POST", `/offers/${bare.data.id}/items`, { sectionId: bs.data.sections[0].id, source: "manual", name: "X", unitPrice: 100 });
+      ok("R8: żadna pozycja bez kosztu → „none”", bi.data.totals.minMarginCheck === "none", bi.data.totals.minMarginCheck);
+    }
   }
 } finally {
   cleanup();

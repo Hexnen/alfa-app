@@ -43,6 +43,8 @@ import { ContractorPicker } from "@/components/ContractorPicker";
 import { LeadPicker } from "@/components/sales/LeadPicker";
 import { usePerms } from "@/auth/permissions";
 import {
+  apiErrorBody,
+  apiErrorCode,
   offersApi,
   offerShareUrl,
   parsePackageParams,
@@ -60,8 +62,11 @@ import {
 } from "@/lib/api";
 import { pillClass } from "@/lib/calendar-labels";
 import { hasClientContent, printOffer } from "@/lib/offerPrint";
+import type { PrintCompany } from "@/lib/printCompanyFooter";
 import { AddPackageDialog } from "./AddPackageDialog";
 import { AddTextDialog } from "./AddTextDialog";
+import { DecimalInput } from "./DecimalInput";
+import { isIntegerUnit } from "@/components/warehouse/warehouseShared";
 import { OfferSectionCard } from "./OfferSectionCard";
 import { OfferPreviewDialog } from "./OfferPreviewDialog";
 import { RepriceDialog } from "./RepriceDialog";
@@ -76,6 +81,8 @@ import {
   fmtPct,
   fmtPln,
   fmtPlnOrDash,
+  offerStatusLabel,
+  versionOfNumber,
 } from "./offersShared";
 
 interface OfferEditorProps {
@@ -155,7 +162,29 @@ export function OfferEditor({
   // Oferta zamknięta jest tylko do odczytu, nawet gdy użytkownik ma prawo edycji —
   // zmiany robi się przez nową wersję (pilnuje tego też backend, zwracając 409).
   const frozen = offer.status !== "draft";
-  const canEdit = editable && !frozen;
+  /*
+   * O6: szansa w koszu → oferta TYLKO DO ODCZYTU (backend odpowiada 409
+   * LEAD_IN_TRASH na każdą zmianę). R5: jawna flaga `leadInTrash` z backendu,
+   * a gdyby stan zmienił się w międzyczasie — pierwszy 409 z tym kodem.
+   */
+  const [trashSeen, setTrashSeen] = useState(false);
+  const leadTrashed = offer.leadId != null && (trashSeen || !!offer.leadInTrash);
+  const canEdit = editable && !frozen && !leadTrashed;
+  const superseded = offer.status === "superseded";
+  /**
+   * Błędy pozycji zgłoszone przez backend przy wysyłce/akceptacji (O2: 400
+   * OFFER_QTY_NOT_INTEGER z `itemId`) — stają przy polu ilości tej pozycji.
+   */
+  const [itemErrors, setItemErrors] = useState<Record<number, string>>({});
+  const noteItemError = (err: unknown) => {
+    if (apiErrorCode(err) === "LEAD_IN_TRASH") setTrashSeen(true);
+    const body = apiErrorBody(err);
+    const itemId = typeof body?.itemId === "number" ? body.itemId : null;
+    if (apiErrorCode(err) === "OFFER_QTY_NOT_INTEGER" && itemId != null) {
+      const msg = typeof body?.error === "string" ? body.error : err instanceof Error ? err.message : "";
+      setItemErrors((p) => ({ ...p, [itemId]: msg }));
+    }
+  };
   // Lejek handlowy stoi za własnym kluczem — bez niego pole „Szansa” znika,
   // zamiast strzelać do /leads na 403.
   const perms = usePerms();
@@ -280,6 +309,8 @@ export function OfferEditor({
   const documentKey = `${offer.id}:${offer.version}:${offer.status}`;
   useEffect(() => {
     setForm(formFrom(offer));
+    setItemErrors({});
+    setTrashSeen(false);
     // Celowo TYLKO `documentKey` — patrz komentarz wyżej.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [documentKey]);
@@ -303,6 +334,7 @@ export function OfferEditor({
     try {
       await fn();
     } catch (err) {
+      noteItemError(err);
       window.alert(err instanceof Error ? err.message : "Operacja nie powiodła się");
     } finally {
       setBusy(false);
@@ -321,21 +353,33 @@ export function OfferEditor({
    * Gdy zapis się nie uda (409 na zamrożonej ofercie, błąd sieci), wracamy do
    * wartości serwerowej: to, co widać na ekranie, ma być tym, co jest w bazie.
    */
-  const save = (patch: Partial<typeof form>) =>
-    run(async () => {
-      setForm((prev) => ({ ...prev, ...patch }));
-      try {
-        const payload: Record<string, unknown> = {};
-        for (const [k, v] of Object.entries(patch)) {
-          payload[k] = k === "validUntil" ? (v as string) || null : v;
-        }
-        const res = await offersApi.update(await oid(), payload);
-        if (res.data) onChange(res.data);
-      } catch (err) {
-        setForm(formFrom(offer));
-        throw err;
+  const saveField = async (patch: Partial<typeof form>) => {
+    setForm((prev) => ({ ...prev, ...patch }));
+    try {
+      const payload: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(patch)) {
+        payload[k] = k === "validUntil" ? (v as string) || null : v;
       }
-    });
+      const res = await offersApi.update(await oid(), payload);
+      if (res.data) onChange(res.data);
+    } catch (err) {
+      setForm(formFrom(offer));
+      throw err;
+    }
+  };
+  const save = (patch: Partial<typeof form>) => run(() => saveField(patch));
+  /**
+   * Zapis pola liczbowego: błąd serwera (np. 400 „Rabat: 0–100”) wraca do pola
+   * i staje pod nim zamiast w alercie — patrz `DecimalInput`.
+   */
+  const saveNumber = async (patch: Partial<typeof form>) => {
+    setBusy(true);
+    try {
+      await saveField(patch);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   /*
    * OPISY — operacje na blokach dokumentu.
@@ -368,8 +412,32 @@ export function OfferEditor({
       if (res.data) onChange(res.data);
     });
 
+  /*
+   * BRAKI PRZED WYSŁANIEM (bughunt O13, O2) — wysyłka zamraża dokument, więc
+   * mówimy o nich w oknie potwierdzenia, póki da się je jeszcze poprawić.
+   * Ostateczne słowo ma backend (może odmówić 400), to tylko wczesne ostrzeżenie.
+   */
+  const sendWarnings: string[] = [];
+  if (!offer.clientName.trim() && offer.contractorId == null) sendWarnings.push("oferta nie ma klienta");
+  if (!offer.validUntil) sendWarnings.push("brak terminu ważności — ustawimy 30 dni od dziś");
+  {
+    const zero = items.filter((i) => i.unitPrice <= 0).length;
+    if (zero) sendWarnings.push(`${zero} ${zero === 1 ? "pozycja ma" : "pozycje mają"} cenę 0 zł`);
+    const fractional = items.filter(
+      (i) => i.source === "warehouse" && isIntegerUnit(i.unit) && !Number.isInteger(i.qty)
+    ).length;
+    if (fractional)
+      sendWarnings.push(
+        `${fractional} ${fractional === 1 ? "pozycja ma" : "pozycje mają"} ułamkową ilość w sztukach/kompletach`
+      );
+  }
+
   const statusMeta = OFFER_STATUS_META[offer.status];
-  const company = companies.find((c) => c.id === offer.companyId) ?? null;
+  // O9: wysłana oferta ma migawkę sprzedawcy — wydruk i podgląd biorą spółkę
+  // z niej (papier u klienta i ponowny wydruk mają się zgadzać), szkic — z kartoteki.
+  const company: PrintCompany | null = offer.sellerSnapshot
+    ? offer.sellerSnapshot.company
+    : (companies.find((c) => c.id === offer.companyId) ?? null);
   const leaseActive = offer.leaseMode !== "none" && totals.leaseMonthly > 0;
 
   /** „2026-08-23" → „23.08.2026"; puste pole zostaje kreską. */
@@ -393,6 +461,26 @@ export function OfferEditor({
   ]
     .filter(Boolean)
     .join(" · ");
+
+  /*
+   * O3: część pozycji bez kosztu. Backend liczy wtedy koszt, marżę, zysk i prowizję
+   * z pozycji o ZNANYM koszcie (zamiast kasować wszystko do „—”), a my mówimy
+   * wprost, że to wynik niepełny i ilu pozycji brakuje.
+   */
+  const missingCost = totals.marginIncomplete ? (totals.missingCostCount ?? 0) : 0;
+  const partialNote = missingCost
+    ? `niepełna: ${missingCost} ${missingCost === 1 ? "pozycja" : missingCost < 5 ? "pozycje" : "pozycji"} bez kosztu`
+    : undefined;
+  const partialHint = missingCost
+    ? `liczone tylko z pozycji o znanym koszcie (przychód ${fmtPln(totals.marginRevenue ?? 0)}) — ${missingCost} poz. bez kosztu; wpisz koszt, żeby wynik był pełny`
+    : undefined;
+  /*
+   * R8: próg minimalnej marży przy niepełnych danych NIE jest „OK” — pozycja ręczna bez
+   * kosztu (np. sprzęt sprzedany poniżej kosztu) wypada z kontroli, więc mówimy, że próg
+   * jest niepotwierdzony, a prowizja liczona z niepełnych danych. Bez blokad.
+   */
+  const marginUnverified = totals.minMarginCheck === "unverified";
+  const marginNote = marginUnverified ? `${partialNote} — próg min. marży niepotwierdzony` : partialNote;
 
   /** Skąd wziął się okres, na którym liczą się pieniądze — jedno zdanie do tooltipów. */
   const horizonHint =
@@ -505,9 +593,12 @@ export function OfferEditor({
       // wysyłka przechodzi z samymi opcjami (backend wymaga tylko niepustej listy),
       // a po niej oferta jest zamrożona — użytkownik dowiadywałby się o brakującej
       // pozycji dopiero wtedy, gdy nie może już jej dodać.
-      hint: notReadyHint ?? (frozen ? undefined : "najpierw wyślij ofertę"),
-      // Robocza oferta zmienia się pod ręką — backend też odmówi (409).
-      disabled: !frozen || !clientReady,
+      hint: superseded
+        ? "wersja zastąpiona — udostępnij aktualną"
+        : (notReadyHint ?? (frozen ? undefined : "najpierw wyślij ofertę")),
+      // Robocza oferta zmienia się pod ręką — backend też odmówi (409). Zastąpiona
+      // wersja też (O1): klient ma dostać aktualną.
+      disabled: !frozen || !clientReady || superseded,
       onSelect: copyShareLink,
     },
     ...(offer.shareToken
@@ -529,6 +620,33 @@ export function OfferEditor({
    * długiej ofercie przycisk kończący sprawę leżał pod pozycjami — a pasek
    * kwot musiał być wysoki, żeby je pomieścić.
    */
+  /** Przejście na inny dokument rodziny (aktualna wersja, istniejący szkic). */
+  const openOffer = async (id: number) => {
+    const fresh = await offersApi.get(id);
+    if (fresh.data) {
+      setItemErrors({});
+      onChange(fresh.data);
+    }
+  };
+
+  /** „Nowa wersja” po potwierdzeniu; przy istniejącym szkicu rodziny (O16) prowadzi do niego. */
+  const createVersion = async () => {
+    try {
+      const res = await offersApi.newVersion(offer.id);
+      if (res.data) {
+        const fresh = await offersApi.get(res.data.id);
+        if (fresh.data) onChange(fresh.data);
+      }
+    } catch (err) {
+      const body = apiErrorBody(err);
+      const draftId = typeof body?.draftId === "number" ? body.draftId : null;
+      if (apiErrorCode(err) !== "OFFER_FAMILY_HAS_DRAFT" || draftId == null) throw err;
+      const draftNumber = typeof body?.draftNumber === "string" ? body.draftNumber : "";
+      if (window.confirm(`W tej rodzinie jest już szkic ${draftNumber}. Otworzyć go zamiast tworzyć kolejną wersję?`))
+        await openOffer(draftId);
+    }
+  };
+
   const docActions = (
     <div className="flex flex-wrap items-center gap-2 max-md:[&>button]:h-11">
       {!unsaved && (
@@ -559,13 +677,32 @@ export function OfferEditor({
           onClick={() =>
             confirm.ask({
               title: "Oznaczyć ofertę jako wysłaną?",
-              description:
+              description: [
                 "Oferta zostanie zamknięta do edycji. Zmiany zrobisz potem przez „Nowa wersja”.",
+                // R3: dopiero WYSŁANIE nowej wersji zastępuje poprzednią wysłaną.
+                offer.familyAccepted
+                  ? `W tej rodzinie zaakceptowano już ${offer.familyAccepted.number} — ta wersja pójdzie do klienta jako korekta i nie da się jej zaakceptować.`
+                  : offer.version > 1
+                    ? "Poprzednia wysłana wersja tej oferty stanie się zastąpiona — klient z jej linkiem zobaczy informację o nowszej wersji."
+                    : "",
+                sendWarnings.length ? `Sprawdź przed wysłaniem: ${sendWarnings.join("; ")}.` : "",
+              ]
+                .filter(Boolean)
+                .join(" "),
               confirmLabel: "Wyślij",
               destructive: false,
               onConfirm: async () => {
-                const res = await offersApi.send(offer.id);
-                if (res.data) onChange(res.data);
+                const hadValidity = !!offer.validUntil;
+                try {
+                  const res = await offersApi.send(offer.id);
+                  if (res.data) onChange(res.data);
+                  setItemErrors({});
+                  // Backend dopisał domyślny termin ważności — mówimy o tym wprost.
+                  if (!hadValidity && res.message) window.alert(res.message);
+                } catch (err) {
+                  noteItemError(err);
+                  throw err; // komunikat zostaje w oknie potwierdzenia
+                }
               },
             })
           }
@@ -573,18 +710,25 @@ export function OfferEditor({
           <Send className="mr-1 h-4 w-4" /> Wyślij
         </Button>
       )}
-      {editable && frozen && (
+      {editable && frozen && !leadTrashed && (
         <Button
           variant="outline"
           size="sm"
           disabled={busy}
+          data-testid="oferta-new-version"
           onClick={() =>
-            run(async () => {
-              const res = await offersApi.newVersion(offer.id);
-              if (res.data) {
-                const fresh = await offersApi.get(res.data.id);
-                if (fresh.data) onChange(fresh.data);
-              }
+            confirm.ask({
+              title: `Utworzyć nową wersję oferty ${offer.number}?`,
+              // R3: szkic nowej wersji nie zastępuje wysłanej — dopiero jej wysłanie.
+              description:
+                offer.status === "accepted"
+                  ? "Ta oferta jest zaakceptowana. Nowa wersja to korekta dokumentu (aneks): można ją wysłać klientowi, ale nie da się jej zaakceptować — zlecenie już jest."
+                  : offer.status === "sent" || offer.status === "expired"
+                    ? "Powstanie szkic nowej wersji. Wysłana wersja zostaje ważna — klient nadal ma link i może ją przyjąć — dopóki nie wyślesz nowej wersji. Po wysłaniu nowej ta stanie się zastąpiona."
+                    : "Powstanie szkic nowej wersji z kopią pozycji tej oferty.",
+              confirmLabel: "Nowa wersja",
+              destructive: false,
+              onConfirm: () => createVersion(),
             })
           }
         >
@@ -639,6 +783,7 @@ export function OfferEditor({
                   return;
                 const res = await offersApi.accept(offer.id);
                 if (res.data) onChange(res.data);
+                setItemErrors({});
                 window.alert(res.message ?? "Oferta zaakceptowana");
               })
             }
@@ -662,7 +807,9 @@ export function OfferEditor({
           <ArrowLeft className="mr-1 h-4 w-4" /> <span className="max-w-[14rem] truncate">{backLabel}</span>
         </Button>
         <h2 className="text-xl font-semibold">{unsaved ? "Nowa oferta" : offer.number}</h2>
-        <span className={pillClass(statusMeta.tone)}>{statusMeta.label}</span>
+        <span className={pillClass(statusMeta.tone)} data-testid="oferta-status">
+          {offerStatusLabel(offer)}
+        </span>
         {offer.version > 1 && (
           <span className={pillClass("neutral")}>wersja {offer.version}</span>
         )}
@@ -721,7 +868,7 @@ export function OfferEditor({
         </div>
       )}
 
-      {offer.status === "sent" && offer.acceptBlocker && !(offer.leadId && onWin) && (
+      {offer.status === "sent" && offer.acceptBlocker && !leadTrashed && !(offer.leadId && onWin) && (
         <div
           className="flex flex-wrap items-center gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
           data-testid="oferta-accept-blocker"
@@ -739,7 +886,96 @@ export function OfferEditor({
         </div>
       )}
 
-      {frozen && (
+      {/* O1: zastąpiona wersja — wyraźnie, z drogą do aktualnej. Akceptacji tu nie
+          ma (backend 409 OFFER_SUPERSEDED), a link klienta do tej wersji pokazuje
+          komunikat o zastąpieniu zamiast starych kwot. */}
+      {superseded && (
+        <div
+          className="flex flex-wrap items-center gap-2 rounded-md border border-slate-300 bg-slate-50 p-3 text-sm text-slate-800 dark:border-slate-600 dark:bg-slate-900/40 dark:text-slate-200"
+          data-testid="oferta-superseded"
+        >
+          <CopyPlus className="h-4 w-4 shrink-0" />
+          <span>
+            Ta wersja została zastąpiona
+            {offer.supersededBy
+              ? ` wersją ${versionOfNumber(offer.supersededBy.number)} (${offer.supersededBy.number})`
+              : " nowszą wersją"}
+            , wysłaną do klienta. Nie da się jej zaakceptować ani udostępnić — klient z dawnym linkiem zobaczy informację o nowszej wersji.
+          </span>
+          {offer.supersededBy && (
+            <Button
+              size="sm"
+              variant="outline"
+              className="max-md:h-11"
+              disabled={busy}
+              data-testid="oferta-open-current"
+              onClick={() => run(() => openOffer(offer.supersededBy!.id))}
+            >
+              Otwórz wersję {versionOfNumber(offer.supersededBy.number)} →
+            </Button>
+          )}
+        </div>
+      )}
+
+      {/* R3: szkic/aneks obok zaakceptowanej wersji — da się wysłać jako korektę, nie zaakceptować. */}
+      {offer.familyAccepted && offer.status !== "accepted" && offer.status !== "rejected" && (
+        <div
+          className="flex flex-wrap items-center gap-2 rounded-md border border-sky-300 bg-sky-50 p-3 text-sm text-sky-900 dark:border-sky-700 dark:bg-sky-950/40 dark:text-sky-200"
+          data-testid="oferta-family-accepted"
+        >
+          <AlertTriangle className="h-4 w-4 shrink-0" />
+          <span>
+            W tej rodzinie zaakceptowano już wersję {versionOfNumber(offer.familyAccepted.number)} (
+            {offer.familyAccepted.number}). Tę wersję można wysłać klientowi jako korektę dokumentu, ale nie da
+            się jej zaakceptować — zlecenie jest już przy zaakceptowanej.
+          </span>
+          <Button
+            size="sm"
+            variant="outline"
+            className="max-md:h-11"
+            disabled={busy}
+            data-testid="oferta-open-accepted"
+            onClick={() => run(() => openOffer(offer.familyAccepted!.id))}
+          >
+            Otwórz wersję {versionOfNumber(offer.familyAccepted.number)} →
+          </Button>
+        </div>
+      )}
+
+      {leadTrashed && (
+        <div
+          className="flex flex-wrap items-center gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
+          data-testid="oferta-lead-trashed"
+        >
+          <Lock className="h-4 w-4 shrink-0" />
+          <span>
+            Szansa tej oferty jest w koszu — oferta jest tylko do odczytu. Przywróć szansę, żeby ją
+            zmieniać, wysyłać albo akceptować
+            {offer.status === "draft" && editable && !salesLocked ? " — albo odepnij od niej ten szkic" : ""}.
+          </span>
+          {/* R5: szkic przypięty do szansy z kosza da się odpiąć (backend przepuszcza samo `leadId: null`). */}
+          {offer.status === "draft" && editable && !salesLocked && (
+            <Button
+              size="sm"
+              variant="outline"
+              className="max-md:h-11"
+              disabled={busy}
+              data-testid="oferta-unlink-trashed-lead"
+              onClick={() =>
+                run(async () => {
+                  await offersApi.update(offer.id, { leadId: null });
+                  setTrashSeen(false);
+                  await openOffer(offer.id);
+                })
+              }
+            >
+              Odepnij od szansy
+            </Button>
+          )}
+        </div>
+      )}
+
+      {frozen && !superseded && (
         <div className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200">
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
           <span>
@@ -924,40 +1160,32 @@ export function OfferEditor({
             htmlFor="of-contract-months"
             hint="Ile miesięcy klient ma zostać. Na tym okresie liczą się marża, zysk i prowizja; puste = długość dzierżawy, a bez niej 12 mies."
           >
-            <Input
+            <DecimalInput
               id="of-contract-months"
-              type="number"
-              min="1"
-              max="120"
               placeholder="mies."
-              className="h-8 tabular-nums"
-              value={form.contractMonths ?? ""}
+              wrapperClassName="w-full"
+              className="h-8"
+              value={form.contractMonths}
+              integer="Liczba pełnych miesięcy"
+              min={1}
+              max={120}
+              empty="null"
               disabled={!canEdit}
-              onChange={(e) =>
-                setForm((p) => ({
-                  ...p,
-                  contractMonths: e.target.value ? Number(e.target.value) : null,
-                }))
-              }
-              onBlur={() =>
-                form.contractMonths !== offer.contractMonths &&
-                save({ contractMonths: form.contractMonths })
-              }
+              onCommit={(v) => saveNumber({ contractMonths: v })}
             />
           </Field>
 
           <Field label="Rabat (%)" htmlFor="of-discount">
-            <Input
+            <DecimalInput
               id="of-discount"
-              type="number"
-              min="0"
-              max="100"
-              step="0.1"
-              className="h-8 tabular-nums"
+              wrapperClassName="w-full"
+              className="h-8"
               value={form.discountPct}
+              min={0}
+              max={100}
+              empty={0}
               disabled={!canEdit}
-              onChange={(e) => setForm((p) => ({ ...p, discountPct: Number(e.target.value) }))}
-              onBlur={() => form.discountPct !== offer.discountPct && save({ discountPct: form.discountPct })}
+              onCommit={(v) => saveNumber({ discountPct: v ?? 0 })}
             />
           </Field>
         </div>
@@ -1042,9 +1270,21 @@ export function OfferEditor({
                 });
                 if (res.data) onChange(res.data);
               }}
+              itemErrors={itemErrors}
               onUpdateItem={async (itemId, patch) => {
-                const res = await offersApi.updateItem(offer.id, itemId, patch);
-                if (res.data) onChange(res.data);
+                try {
+                  const res = await offersApi.updateItem(offer.id, itemId, patch);
+                  if (res.data) onChange(res.data);
+                } catch (err) {
+                  if (apiErrorCode(err) === "LEAD_IN_TRASH") setTrashSeen(true);
+                  throw err;
+                }
+                setItemErrors((p) => {
+                  if (!(itemId in p)) return p;
+                  const next = { ...p };
+                  delete next[itemId];
+                  return next;
+                });
               }}
               onRemoveItem={async (itemId) => {
                 const res = await offersApi.removeItem(offer.id, itemId);
@@ -1095,40 +1335,31 @@ onChange={(e) => {
 
             {form.leaseMode === "custom" && (
               <Field label="Miesięcy" htmlFor="of-lease-months">
-                <Input
+                <DecimalInput
                   id="of-lease-months"
-                  type="number"
-                  min="1"
-                  className="h-9 tabular-nums"
-                  value={form.leaseMonths ?? ""}
+                  wrapperClassName="w-full"
+                  className="h-9"
+                  value={form.leaseMonths}
+                  integer="Liczba pełnych miesięcy"
+                  min={1}
+                  max={120}
+                  empty="null"
                   disabled={!canEdit}
-                  onChange={(e) =>
-                    setForm((p) => ({
-                      ...p,
-                      leaseMonths: e.target.value ? Number(e.target.value) : null,
-                    }))
-                  }
-                  onBlur={() => form.leaseMonths !== offer.leaseMonths && save({ leaseMonths: form.leaseMonths })}
+                  onCommit={(v) => saveNumber({ leaseMonths: v })}
                 />
               </Field>
             )}
 
             <Field label="Procent roczny" htmlFor="of-lease-rate">
-              <Input
+              <DecimalInput
                 id="of-lease-rate"
-                type="number"
-                min="0"
-                step="0.1"
-                className="h-9 tabular-nums"
-                value={form.leaseAnnualRate ?? ""}
+                wrapperClassName="w-full"
+                className="h-9"
+                value={form.leaseAnnualRate}
+                min={0}
+                empty="null"
                 disabled={!canEdit || form.leaseMode === "none"}
-                onChange={(e) =>
-                  setForm((p) => ({
-                    ...p,
-                    leaseAnnualRate: e.target.value ? Number(e.target.value) : null,
-                  }))
-                }
-                onBlur={() => form.leaseAnnualRate !== offer.leaseAnnualRate && save({ leaseAnnualRate: form.leaseAnnualRate })}
+                onCommit={(v) => saveNumber({ leaseAnnualRate: v })}
               />
             </Field>
 
@@ -1334,12 +1565,13 @@ onChange={(e) => {
                   <Sum
                     label="Wdrożenie"
                     value={fmtPlnOrDash(totals.oneTimeCost)}
+                    note={partialNote}
                     hint={
                       totals.oneTimeCost === null || totals.oneTimeCost === undefined
-                        ? "brak ceny zakupu na części pozycji"
+                        ? "brak ceny zakupu na pozycjach"
                         : `sprzęt ${fmtPlnOrDash(totals.oneTimeCostMaterial)} · robocizna ${fmtPlnOrDash(
                             totals.oneTimeCostLabour
-                          )}`
+                          )}${partialHint ? ` — ${partialHint}` : ""}`
                     }
                   />
                   {totals.monthlyCost !== null &&
@@ -1370,8 +1602,10 @@ onChange={(e) => {
                     strong
                     hint={
                       totals.companyProfit === null || totals.companyProfit === undefined
-                        ? "brak kosztu na części pozycji"
-                        : totals.salesCommission
+                        ? "żadna pozycja nie ma kosztu"
+                        : partialHint
+                          ? partialHint
+                          : totals.salesCommission
                           ? `zysk ${fmtPln(totals.margin?.amount ?? 0)} − prowizja ${fmtPln(
                               totals.salesCommission
                             )} (${fmtPct(totals.salesCommissionPct)} od zysku)`
@@ -1390,12 +1624,20 @@ onChange={(e) => {
                       label={`Marża (${totals.marginHorizonMonths} mies.)`}
                       value={totals.margin ? fmtPct(totals.margin.marginPct) : "—"}
                       danger={!!totals.belowMinMargin}
+                      note={marginNote}
                       hint={
-                        totals.companyProfitPct !== null && totals.companyProfitPct !== undefined
-                          ? `po prowizji ${fmtPct(totals.companyProfitPct)}`
-                          : items.length === 0
-                            ? "oferta nie ma jeszcze pozycji"
-                            : "brak kosztu na części pozycji"
+                        [
+                          totals.companyProfitPct !== null && totals.companyProfitPct !== undefined
+                            ? `po prowizji ${fmtPct(totals.companyProfitPct)}`
+                            : items.length === 0
+                              ? "oferta nie ma jeszcze pozycji"
+                              : !totals.margin
+                                ? "żadna pozycja nie ma kosztu"
+                                : null,
+                          partialHint ?? null,
+                        ]
+                          .filter(Boolean)
+                          .join(" — ") || undefined
                       }
                     />
                   )}
@@ -1414,8 +1656,15 @@ onChange={(e) => {
                         : "Prowizja"
                     }
                     value={fmtPlnOrDash(totals.salesCommission)}
+                    note={
+                      missingCost && totals.salesCommission !== null && totals.salesCommission !== undefined
+                        ? "z niepełnych danych"
+                        : undefined
+                    }
                     hint={
-                      !offer.salespersonId
+                      missingCost && totals.salesCommission !== null && totals.salesCommission !== undefined
+                        ? `${fmtPct(totals.salesCommissionPct)} od zysku ${fmtPln(totals.margin?.amount ?? 0)} — ${partialHint}`
+                        : !offer.salespersonId
                         ? "oferta nie ma przypisanego handlowca"
                         : !totals.salesCommissionPct
                           ? "handlowiec nie ma stawki prowizji w kartotece"
@@ -1669,6 +1918,7 @@ function Field({
  */
 function AutoCollapse({ onLeave, children }: { onLeave: () => void; children: ReactNode }) {
   const timer = useRef<number | null>(null);
+  const box = useRef<HTMLDivElement>(null);
   useEffect(
     () => () => {
       if (timer.current) window.clearTimeout(timer.current);
@@ -1690,8 +1940,15 @@ function AutoCollapse({ onLeave, children }: { onLeave: () => void; children: Re
          * a dzieje się to MIĘDZY mousedown a mouseup. Bez opóźnienia kliknięcie
          * w cokolwiek pod sekcją lądowało w pustce, bo cel zdążył uciec do góry.
          */
-        timer.current = window.setTimeout(onLeave, 150);
+        timer.current = window.setTimeout(() => {
+          // Pole z błędem (np. rabat „150”, kontrakt „1,5”) trzyma sekcję otwartą —
+          // zwinięcie odmontowałoby pole razem z komunikatem i wpis zniknąłby
+          // bez śladu, choć nic się nie zapisało.
+          if (box.current?.querySelector('[aria-invalid="true"]')) return;
+          onLeave();
+        }, 150);
       }}
+      ref={box}
     >
       {children}
     </div>
@@ -1702,12 +1959,15 @@ function Sum({
   label,
   value,
   hint,
+  note,
   strong = false,
   danger = false,
 }: {
   label: string;
   value: string;
   hint?: string;
+  /** Widoczny dopisek pod kwotą (np. „niepełna: 2 poz. bez kosztu”) — nie tylko w dymku. */
+  note?: string;
   strong?: boolean;
   danger?: boolean;
 }) {
@@ -1727,6 +1987,11 @@ function Sum({
         {danger && <AlertTriangle className="mr-1 inline h-3.5 w-3.5" />}
         {value}
       </div>
+      {note && (
+        <div className="text-[10px] leading-tight text-amber-700 dark:text-amber-400" data-testid="offer-sum-note">
+          {note}
+        </div>
+      )}
     </div>
   );
 }

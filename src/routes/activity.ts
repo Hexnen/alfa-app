@@ -10,7 +10,7 @@
  */
 import { Hono } from "hono";
 import { db, schema } from "../db/index.js";
-import { and, eq, desc, inArray } from "drizzle-orm";
+import { and, eq, desc, inArray, sql } from "drizzle-orm";
 import type { ActivityLogEntry } from "../db/schema.js";
 import { getUser } from "../middleware/auth.js";
 import { viewableDepartments } from "../lib/calendar-scope.js";
@@ -73,7 +73,9 @@ app.get("/object/:objectId", (c) => {
   const entries = db
     .select()
     .from(schema.activityLog)
-    .where(eq(schema.activityLog.objectId, objectId))
+    // R2 (retest Ofert 2026-11-28): migawka sprzedawcy oferty (stawka prowizji = pole kosztowe)
+    // nigdy nie trafia do historii obiektu — także stare wpisy z `objectId`.
+    .where(and(eq(schema.activityLog.objectId, objectId), sql`coalesce(${schema.activityLog.field}, '') <> 'seller_snapshot'`))
     .orderBy(desc(schema.activityLog.createdAt), desc(schema.activityLog.id))
     .limit(limit)
     .all();

@@ -3454,7 +3454,12 @@ export const servicesApi = {
 export const OFFER_KINDS = ["rozbudowa", "montaz", "serwis"] as const;
 export type OfferKind = (typeof OFFER_KINDS)[number];
 
-export const OFFER_STATUSES = ["draft", "sent", "accepted", "rejected", "expired"] as const;
+/**
+ * „superseded” (bughunt O1) jest WYLICZANY przez backend: wysłana wersja, dla której
+ * w rodzinie jest nowsza wersja WYSŁANA albo ZAAKCEPTOWANA (retest R3/R4: sam szkic
+ * i wersja odrzucona nie zastępują). W bazie dalej stoi `sent`.
+ */
+export const OFFER_STATUSES = ["draft", "sent", "accepted", "rejected", "expired", "superseded"] as const;
 export type OfferStatus = (typeof OFFER_STATUSES)[number];
 
 export const OFFER_LEASE_MODES = ["none", "y1", "y2", "custom"] as const;
@@ -3537,6 +3542,34 @@ export interface Offer {
   leaseMonthsEffective?: number | null;
   /** Kto wykonał ofertę: handlowiec prowadzący, a bez niego autor dokumentu. */
   preparedBy?: string | null;
+  /**
+   * O1 / R3–R4: najnowsza wersja rodziny, która zastąpiła tę wysłaną (status `superseded`).
+   * Zastępuje WYŁĄCZNIE nowsza wersja wysłana albo zaakceptowana — sam szkic ani wersja
+   * odrzucona nie.
+   */
+  supersededBy?: { id: number; number: string } | null;
+  /** R3: zaakceptowana INNA wersja rodziny — ta da się wysłać jako korekta, ale nie zaakceptować. Tylko szczegóły. */
+  familyAccepted?: { id: number; number: string } | null;
+  /** R5: szansa oferty jest w koszu — oferta tylko do odczytu (da się ją odpiąć). Tylko szczegóły. */
+  leadInTrash?: boolean;
+  /** O9: migawka sprzedawcy z chwili wysłania — wydruk bierze spółkę stąd, gdy jest. */
+  sellerSnapshot?: OfferSellerSnapshot | null;
+}
+
+/** Dane sprzedawcy zamrożone przy wysłaniu oferty (bughunt O9). */
+export interface OfferSellerSnapshot {
+  company: {
+    name: string;
+    fullName: string | null;
+    nip: string | null;
+    regon: string | null;
+    krs: string | null;
+    address: string | null;
+    postalCode: string | null;
+    city: string | null;
+  } | null;
+  preparedBy: string | null;
+  preparedByPublic: string | null;
 }
 
 export interface OfferSection {
@@ -3570,6 +3603,8 @@ export interface OfferItem {
   discountPct: number;
   isOptional: boolean;
   lineTotal: number;
+  /** O14: cena po rabacie pozycji zaokrąglona do groszy; `lineTotal = round2(effectiveUnitPrice × qty)`. */
+  effectiveUnitPrice?: number;
   /** Stan magazynowy towaru; null dla pozycji nietowarowych. */
   stock: number | null;
   /** Aktualna cena w kartotece, gdy odjechała od migawki. null = zgodna. */
@@ -3645,6 +3680,20 @@ export interface OfferTotals {
   companyProfit?: number | null;
   /** Ten zysk jako procent przychodu w okresie. */
   companyProfitPct?: number | null;
+  /**
+   * O3: część wliczanych pozycji nie ma kosztu — koszt, marża, zysk i prowizja
+   * liczone są wtedy WYŁĄCZNIE z pozycji o znanym koszcie.
+   */
+  marginIncomplete?: boolean;
+  /** O3: ile wliczanych pozycji nie ma kosztu. */
+  missingCostCount?: number;
+  /** O3: przychód w okresie marży z pozycji o znanym koszcie (pełne dane = `horizonRevenue`). */
+  marginRevenue?: number;
+  /**
+   * R8: próg minimalnej marży — `ok`, `below`, `unverified` (marża z pozycji o znanym koszcie
+   * spełnia próg, ale część pozycji nie ma kosztu — nie mówimy „OK”), `none` (brak kosztów).
+   */
+  minMarginCheck?: "ok" | "below" | "unverified" | "none";
 }
 
 /** Znacznik zakresu spoza kategorii sekcji — dzierżawa jest parametrem oferty. */
@@ -3721,6 +3770,8 @@ export interface PublicOfferDetail {
     isOptional: boolean;
     billing: OfferItemBilling;
     lineTotal: number;
+    /** O14: cena po rabacie pozycji, zaokrąglona do groszy. */
+    effectiveUnitPrice?: number;
   }[];
   texts: { title: string; body: string }[];
   totals: {
@@ -9044,6 +9095,111 @@ export const adminCompanyApi = {
 };
 
 // ---------------------------------------------------------------------------
+// Administracja → Katalog startowy (src/routes/admin-catalog-seed.ts)
+// ---------------------------------------------------------------------------
+
+export interface CatalogSeedPackageLine {
+  name: string;
+  unit: string;
+  qty: number;
+  unitPrice: number;
+  billing: string;
+  rule: string;
+}
+
+export interface CatalogSeedReport {
+  mode: "dry-run" | "apply";
+  before: { towary: number; uslugi: number; pakiety: number; pozycjePakietow: number };
+  after: { towary: number; uslugi: number; pakiety: number; pozycjePakietow: number };
+  towary: {
+    added: { klucz: string; id: number; name: string; sku: string | null; category: string | null; unit: string; purchasePrice: number | null; salePrice: number | null }[];
+    skipped: { klucz: string; reason: string; existingId: number; name: string }[];
+  };
+  uslugi: {
+    added: { klucz: string; id: number; name: string; unit: string; cost: number; price: number; billing: "one_time" | "monthly" }[];
+    skipped: { klucz: string; reason: string; existingId: number; name: string }[];
+  };
+  pakiety: {
+    added: {
+      key: string;
+      id: number;
+      name: string;
+      active: boolean;
+      description: string | null;
+      params: { key: string; label: string; default: number }[];
+      lines: CatalogSeedPackageLine[];
+      oneTime: number;
+      monthly: number;
+      cost: number | null;
+      expected: number;
+      match: boolean;
+    }[];
+    skipped: { key: string; reason: string; name: string }[];
+  };
+  warnings: string[];
+  toVerify: string[];
+  backupFile: string | null;
+  meta: {
+    data: { towary: number; uslugi: number; pakiety: number; aktywne: number; szkice: number };
+    company: { warehouseMarkup: number; minMarginPct: number };
+  };
+}
+
+export interface CatalogReviewEntry {
+  type: "item" | "service";
+  id: number;
+  name: string;
+  link: string;
+  problems: string[];
+  confirmOnly: boolean;
+  note: string | null;
+  purchasePrice?: number | null;
+  salePrice?: number | null;
+  cost?: number;
+  price?: number;
+  unit: string;
+}
+
+export interface CatalogReview {
+  total: number;
+  seeded: number;
+  open: CatalogReviewEntry[];
+  marginThreshold: number;
+}
+
+export interface CatalogSeedStatus {
+  /** backupFile = kopia sprzed tego zasiania, o ile nadal jest na serwerze (do pobrania). */
+  lastRun: { at: string; by: string | null; summary: string; backupFile: string | null } | null;
+  seededRows: { towary: number; uslugi: number };
+  running: boolean;
+}
+
+export interface CatalogSeedSettings {
+  warehouseMarkup: number;
+  minMarginPct: number;
+  recommended: { warehouseMarkup: string; minMarginPct: number };
+}
+
+export const adminCatalogSeedApi = {
+  async plan() {
+    const r = await request<
+      ApiResponse<{ plan: CatalogSeedReport; status: CatalogSeedStatus; review: CatalogReview; settings: CatalogSeedSettings }>
+    >("/admin/catalog-seed/plan");
+    return r.data!;
+  },
+  async review() {
+    const r = await request<ApiResponse<{ review: CatalogReview; settings: CatalogSeedSettings }>>("/admin/catalog-seed/review");
+    return r.data!;
+  },
+  async apply() {
+    const r = await request<
+      ApiResponse<{ report: CatalogSeedReport; status: CatalogSeedStatus; review: CatalogReview; settings: CatalogSeedSettings }>
+    >("/admin/catalog-seed/apply", { method: "POST", body: JSON.stringify({ confirm: true }) });
+    return r.data!;
+  },
+};
+
+// ---------------------------------------------------------------------------
 // Administracja → Poczta (SMTP, nadawca, adresaci maili ze zleceń)
 // ---------------------------------------------------------------------------
 //
@@ -10963,8 +11119,10 @@ export interface LeadWinOfferOption {
   oneTimeNet: number;
   contractMonths: number | null;
   selectable: boolean;
-  /** Czemu nie da się wybrać (np. „odrzucona”). */
+  /** Czemu nie da się wybrać (np. „odrzucona”, „zastąpiona wersją …”). */
   reason: string | null;
+  /** R1: nowsza wysłana/zaakceptowana wersja z rodziny — ta jest zastąpiona i nie do wygrania. */
+  supersededBy?: { id: number; number: string } | null;
   /** Paczka D: `vtools` = oferta przepisana z V-Tools — wtedy `id` jest UJEMNE (`-externalOfferId`), a `number` = „V-Tools nr …”. */
   source?: "crm" | "vtools";
   externalOfferId?: number | null;

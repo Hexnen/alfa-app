@@ -23,6 +23,7 @@ import {
   Shield,
   Sparkles,
   DatabaseBackup,
+  PackagePlus,
   PanelLeftClose,
   PanelLeftOpen,
   type LucideIcon,
@@ -379,6 +380,12 @@ const adminSection: NavItem = {
       href: "/admin/asystent",
       icon: Sparkles,
       desc: "Dostawca modelu, zachowanie, reguły planowania, dostęp i zużycie",
+    },
+    {
+      name: "Katalog startowy",
+      href: "/admin/katalog-startowy",
+      icon: PackagePlus,
+      desc: "Zasianie towarów, usług i pakietów z ofert V-Tools; lista do przejrzenia",
     },
     {
       name: "Konserwacja",

@@ -221,7 +221,7 @@ export function LeadClientCard({
 
   const name = isContractor
     ? contractor?.name ?? lead.contractorName ?? `Kontrahent #${lead.contractorId}`
-    : lead.prospectName || "Prospekt bez nazwy";
+    : lead.prospectName || "Klient bez nazwy";
 
   // Dane klienta „na szansie”: kartoteka (tylko podgląd) albo pola prospekta.
   const current = isContractor
@@ -292,7 +292,7 @@ export function LeadClientCard({
               <p className="font-semibold break-words">{name}</p>
             )}
             <p className="text-xs text-muted-foreground">
-              {isContractor ? "Klient z kartoteki — dane zmienia się w kartotece kontrahenta" : "Prospekt — do kartoteki trafi przy wygranej"}
+              {isContractor ? "Klient z kartoteki — dane zmienia się w kartotece kontrahenta" : "Nowy klient — trafi do kartoteki przy wygranej"}
             </p>
             <KV
               rows={[

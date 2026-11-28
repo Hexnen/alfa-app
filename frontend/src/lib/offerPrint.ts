@@ -96,6 +96,11 @@ export interface OfferDocInput {
     isOptional: boolean;
     billing: OfferItemBilling;
     lineTotal: number;
+    /**
+     * Cena po rabacie pozycji zaokrąglona do groszy (backend, bughunt O14) —
+     * `lineTotal` liczy się z NIEJ, więc ilość × cena = wartość co do grosza.
+     */
+    effectiveUnitPrice?: number;
     /** Widoczne tylko z uprawnieniem do kosztów. */
     unitCost?: number | null;
   }[];
@@ -117,6 +122,9 @@ export interface OfferDocInput {
     horizonCost?: number | null;
     marginHorizonMonths?: number;
     margin?: { marginPct: number } | null;
+    /** O3: marża tylko z pozycji o znanym koszcie — wydruk mówi, ilu brakuje. */
+    marginIncomplete?: boolean;
+    missingCostCount?: number;
   };
 }
 
@@ -442,8 +450,10 @@ const sectionBadge = (s: DocSection, isClient: boolean) => {
 /**
  * Wiersz pozycji.
  *
- * CENA JEDNOSTKOWA JEST EFEKTYWNA (po rabacie pozycji): `unitPrice × (1 − rabat)`,
- * bez zaokrąglania przed dzieleniem. Wcześniej szła z `lineTotal / qty`, ale
+ * CENA JEDNOSTKOWA JEST EFEKTYWNA (po rabacie pozycji): `effectiveUnitPrice`
+ * z backendu, czyli `unitPrice × (1 − rabat)` zaokrąglone do groszy, a `lineTotal`
+ * liczy się z niej (bughunt O14: 8,74 × 7 musi dać 61,18, nie 61,19). Nie z
+ * `lineTotal / qty`: wcześniej tak było, ale
  * `lineTotal` jest zaokrąglony do grosza, więc dwa IDENTYCZNE wiersze różniące
  * się tylko ilością (0,335 zł × 1 vs × 3) dostawały inną cenę i inną marżę
  * (70,6% vs 70,3%). Bez rabatu wychodzi dokładnie `unitPrice`. Przy rabacie
@@ -459,7 +469,9 @@ const sectionBadge = (s: DocSection, isClient: boolean) => {
  * na cenę katalogową i drukowała 77,8% przy wartości 0,00 zł.
  */
 function itemRow(i: DocItem, n: number, withCosts: boolean): string {
-  const effUnit = i.unitPrice * (1 - (i.discountPct || 0) / 100);
+  // O14: cena efektywna z backendu (zaokrąglona do groszy, z niej liczy się
+  // `lineTotal`). Fallback — stara odpowiedź bez pola — zaokrągla tak samo.
+  const effUnit = i.effectiveUnitPrice ?? round2(i.unitPrice * (1 - (i.discountPct || 0) / 100));
   const margin =
     withCosts && i.unitCost != null && i.unitCost > 0 && effUnit > 0 && i.qty > 0 && i.lineTotal > 0
       ? ((effUnit - i.unitCost) / effUnit) * 100
@@ -695,8 +707,12 @@ function summaryRowsHtml(
       // Marże wierszy są PRZED rabatem dokumentu, ta — po nim; bez dopisku dwie
       // liczby na jednej kartce wyglądają na sprzeczne.
       const afterDoc = offer.discountPct > 0 ? " (po rabacie dokumentu)" : "";
+      // O3: przy pozycjach bez kosztu marża idzie tylko z pozycji o znanym koszcie.
+      const partial = totals.marginIncomplete
+        ? ` — niepełna: ${totals.missingCostCount ?? 0} poz. bez kosztu`
+        : "";
       rows.push(
-        `<div class="row cost"><span>Koszt łączny / marża za ${totals.marginHorizonMonths} mies.${afterDoc}</span><b>${fmtPln(
+        `<div class="row cost"><span>Koszt łączny / marża za ${totals.marginHorizonMonths} mies.${afterDoc}${partial}</span><b>${fmtPln(
           totals.horizonCost ?? 0
         )} · ${fmtPct(totals.margin.marginPct)}</b></div>`
       );

@@ -5,11 +5,9 @@ import type { User } from "../db/schema.js";
 /**
  * Pola kosztowe ofert — widoczne wyłącznie z kluczem `technical/oferty-koszty`.
  *
- * Kopia listy `COST_FIELDS` z `src/routes/offers.ts` dla tras SPOZA modułu Ofert,
- * które też wydają oferty (karta szansy `GET /leads/:id` → `offers[]`,
- * docs/AUDYT-UPRAWNIEN-B.md #2). TODO: `offers.ts` powinien importować stąd —
- * przepięcie odłożone, bo plik był w tym samym czasie edytowany przez inną paczkę
- * (przy zmianie listy aktualizować OBA miejsca, dopóki nie zostaną scalone).
+ * Jedna lista dla modułu Ofert (`src/routes/offers.ts` importuje ją jako `COST_FIELDS`)
+ * i tras SPOZA modułu, które też wydają oferty (karta szansy `GET /leads/:id` → `offers[]`,
+ * docs/AUDYT-UPRAWNIEN-B.md #2).
  */
 export const OFFER_COST_FIELDS = [
   "unitCost",
@@ -27,6 +25,12 @@ export const OFFER_COST_FIELDS = [
   "salesCommission",
   "companyProfit",
   "companyProfitPct",
+  // O3 (bughunt 2026-11-28): znacznik marży niepełnej — mówi o kosztach, więc jedzie z nimi.
+  "marginIncomplete",
+  "missingCostCount",
+  "marginRevenue",
+  // R8 (retest 2026-11-28): wynik progu minimalnej marży (ok / below / unverified / none).
+  "minMarginCheck",
 ] as const;
 
 /** Czy użytkownik może oglądać koszty i marżę na ofertach. */

@@ -388,7 +388,7 @@ export function LeadProjectSection({
           <div className="space-y-2" data-testid="lead-project-locked">
             <p className="flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
               <Lock className="h-3.5 w-3.5 shrink-0" aria-hidden />
-              Projekt po uzupełnieniu danych do wizji
+              Projekt będzie można zrobić po uzupełnieniu danych obiektu
               {missingItems.length > 0 ? ` (brakuje ${missingItems.length})` : ""}
               {editable && missingItems.length > 0 && !fillOpen && (
                 <button type="button" className={linkBtn} onClick={() => setFillOpen(true)} data-testid="lead-project-fill">
@@ -412,7 +412,7 @@ export function LeadProjectSection({
 
         {projects.length === 0 && ready && !pending && (
           <p className="text-xs text-muted-foreground" data-testid="lead-project-empty">
-            Brak projektu — jest opcjonalny.
+            Projektu nie ma — nie jest wymagany. Projekt to rozmieszczenie kamer na planie obiektu: narysuj go sam albo poproś technika.
           </p>
         )}
 

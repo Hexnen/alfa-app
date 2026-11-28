@@ -35,7 +35,7 @@ import { canEdit, canView, isAdmin } from "../lib/auth/permissions.js";
 import { createOrderInTransactionSync, parseOrderInput } from "../services/orders.js";
 import { isValidEmail, ValidationError } from "../lib/validate.js";
 import { WON_ORDER_CHANGES_SQL, WON_ORDER_MONTHLY_SQL, wonLeadMonthly } from "../lib/abonament-split.js";
-import { acceptOfferWithOrderSync, chosenLeadOfferInfo, offerToOrderFields } from "./offers.js";
+import { acceptOfferWithOrderSync, assertOfferFamilyAcceptableSync, chosenLeadOfferInfo, offerSupersededBySync, offerToOrderFields } from "./offers.js";
 import { getUser } from "../middleware/auth.js";
 import { canSeeOfferCosts, redactOfferCosts } from "../lib/offer-costs.js";
 import { ApiError } from "../lib/calendar-labels.js";
@@ -2763,6 +2763,8 @@ type WinOfferOption = {
   contractMonths: number | null;
   selectable: boolean;
   reason: string | null;
+  /** R1 (retest Ofert 2026-11-28): nowsza wysłana/zaakceptowana wersja z rodziny (wtedy `selectable: false`). */
+  supersededBy: { id: number; number: string } | null;
   /** Paczka D: `vtools` = oferta przepisana z V-Tools; jej `id` w tej liście jest UJEMNE (`-externalOfferId`). */
   source: "crm" | "vtools";
   externalOfferId: number | null;
@@ -2773,6 +2775,33 @@ type WinOfferOption = {
 function winOfferOptions(leadId: number, today: string): WinOfferOption[] {
   const crm: WinOfferOption[] = offerRows(leadId).map((r) => {
     const status = offerEffectiveStatus(r, today);
+    /*
+     * R1 (retest Ofert 2026-11-28): wersja ZASTĄPIONA (w rodzinie jest nowsza wysłana albo
+     * zaakceptowana) nie jest do wygrania — ta sama reguła co `POST /offers/:id/accept`.
+     * Status zostaje słownikowy (`sent`), powód mówi, którą wersję wybrać.
+     */
+    const sup = offerSupersededBySync(db, r);
+    if (sup) {
+      return {
+        id: r.id,
+        number: r.number,
+        status,
+        date: r.date,
+        monthlyNet: r.totals.monthlyPriceNet,
+        leaseMonthlyNet: r.totals.leaseMonthlyNet,
+        leaseMode: r.leaseMode,
+        leaseMonths: r.leaseMonths ?? null,
+        oneTimeNet: r.totals.oneTimePayable,
+        contractMonths: r.contractMonths ?? null,
+        selectable: false,
+        reason: `Zastąpiona wersją ${sup.number} — wybierz najnowszą wersję`,
+        supersededBy: sup,
+        source: "crm",
+        externalOfferId: null,
+        createdAt: r.createdAt,
+        validUntil: r.validUntil ?? null,
+      };
+    }
     return {
       id: r.id,
       number: r.number,
@@ -2785,6 +2814,7 @@ function winOfferOptions(leadId: number, today: string): WinOfferOption[] {
       oneTimeNet: r.totals.oneTimePayable,
       contractMonths: r.contractMonths ?? null,
       ...offerSelectable(status),
+      supersededBy: null,
       source: "crm",
       externalOfferId: null,
       createdAt: r.createdAt,
@@ -2810,6 +2840,7 @@ function winOfferOptions(leadId: number, today: string): WinOfferOption[] {
         contractMonths: r.contractMonths ?? null,
         selectable: r.status !== "rejected",
         reason: r.status === "rejected" ? "Oferta odrzucona" : null,
+        supersededBy: null,
         source: "vtools",
         externalOfferId: r.id,
         createdAt: r.createdAt,
@@ -3650,6 +3681,8 @@ app.post("/:id{[0-9]+}/win", async (c) => {
         });
         let acceptedOfferId: number | null = null;
         if (ctx.offer && ctx.offer.status === "sent") {
+          // R1 (retest Ofert 2026-11-28): odnowienie też nie akceptuje wersji zastąpionej ani drugiej w rodzinie.
+          assertOfferFamilyAcceptableSync(tx, ctx.offer);
           tx.update(schema.offers)
             .set({ status: "accepted", updatedAt: new Date().toISOString() })
             .where(eq(schema.offers.id, ctx.offer.id))

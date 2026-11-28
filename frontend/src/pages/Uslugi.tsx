@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import {
   AlertTriangle,
   Archive,
@@ -167,6 +168,24 @@ export function Uslugi() {
   useEffect(() => {
     load();
   }, [load]);
+
+  // Deep link `?edit=<id>` — otwiera edycję usługi (np. z listy „Do przejrzenia”
+  // w Administracja → Katalog startowy). Parametr zdejmujemy po obsłużeniu.
+  const [searchParams, setSearchParams] = useSearchParams();
+  useEffect(() => {
+    const raw = searchParams.get("edit");
+    if (!raw || loading) return;
+    const next = new URLSearchParams(searchParams);
+    next.delete("edit");
+    setSearchParams(next, { replace: true });
+    const target = services.find((s) => s.id === Number(raw));
+    if (!target) return;
+    if (!target.active) setStatusMode("all");
+    if (editable) {
+      setEditing(target);
+      setFormOpen(true);
+    } else setSearch(target.name);
+  }, [loading, searchParams, setSearchParams, services, editable]);
 
   /** Jednostki do selecta — wolne pole tekstowe, więc listę budujemy z danych. */
   const units = useMemo(

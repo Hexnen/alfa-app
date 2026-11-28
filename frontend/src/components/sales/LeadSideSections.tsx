@@ -46,8 +46,9 @@ export type SideGroup = "all" | "client" | "offers";
 /** Kolejność bloków i czy są domyślnie rozwinięte — per etap. */
 const LAYOUT: Record<LeadStage, [SideKey, boolean][]> = {
   nowy: [["contact", true], ["client", true], ["notes", true], ["object", true], ["offers", false], ["project", false], ["details", false]],
-  kontakt: [["contact", true], ["notes", true], ["object", true], ["project", false], ["offers", false], ["client", false], ["details", false]],
-  wizja: [["contact", true], ["notes", true], ["object", true], ["project", true], ["offers", true], ["client", false], ["details", false]],
+  kontakt: [["contact", true], ["notes", true], ["object", true], ["client", false], ["project", false], ["offers", false], ["details", false]],
+  // Układ v2: na wizji najpierw obiekt i projekt (z nich powstaje wycena); oferty — pierwszy krok w „Teraz”.
+  wizja: [["object", true], ["project", true], ["notes", true], ["contact", true], ["offers", false], ["client", false], ["details", false]],
   oferta: [["offers", true], ["object", true], ["project", true], ["contact", true], ["notes", true], ["client", false], ["details", false]],
   negocjacje: [["offers", true], ["object", true], ["project", true], ["contact", true], ["notes", false], ["client", false], ["details", false]],
   wygrany: [["order", true], ["offers", true], ["object", true], ["contact", true], ["project", false], ["notes", false], ["client", false], ["details", false]],
@@ -67,7 +68,7 @@ const GROUP_OF: Record<SideKey, Exclude<SideGroup, "all">> = {
 
 // --- klocek bloku ------------------------------------------------------------
 
-/** Blok prawej kolumny: jedna ramka, cichy wersalikowy tytuł, opcjonalnie zwijany. */
+/** Blok obszaru roboczego: jedna ramka, cichy wersalikowy tytuł, opcjonalnie zwijany. */
 function SideBlock({
   id,
   title,
@@ -86,7 +87,7 @@ function SideBlock({
   children: ReactNode;
 }) {
   return (
-    <section className="rounded-lg border bg-card text-card-foreground" aria-labelledby={`${id}-h`} data-testid={`lead-side-${id}`}>
+    <section className="break-inside-avoid rounded-lg border bg-card text-card-foreground" aria-labelledby={`${id}-h`} data-testid={`lead-side-${id}`}>
       <div className="flex items-center gap-2 px-4 py-2.5">
         <button
           type="button"
@@ -97,8 +98,9 @@ function SideBlock({
         >
           <span className="shrink-0 text-[11px] font-semibold uppercase tracking-[0.08em] text-muted-foreground">{title}</span>
           {!open && summary && <span className="min-w-0 truncate text-xs text-muted-foreground/90">— {summary}</span>}
-          <span className="ml-auto shrink-0 text-muted-foreground">
-            {open ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+          <span className="ml-auto inline-flex shrink-0 items-center gap-0.5 text-[11px] text-muted-foreground">
+            {!open && <span className="hidden sm:inline">pokaż</span>}
+            {open ? <ChevronDown className="h-4 w-4" aria-label="zwiń" /> : <ChevronRight className="h-4 w-4" />}
           </span>
         </button>
         {open && action}
@@ -202,7 +204,7 @@ export function LeadSideSections({
   const isOpen = (k: SideKey, def: boolean) => open[k] ?? defOpen(k, def);
   const toggle = (k: SideKey, def: boolean) => setOpen((o) => ({ ...o, [k]: !(o[k] ?? defOpen(k, def)) }));
 
-  const render = (k: SideKey, def: boolean): ReactNode => {
+  const render = (k: SideKey, def: boolean, wideBlock = false): ReactNode => {
     const common = { open: isOpen(k, def), onToggle: () => toggle(k, def) };
     switch (k) {
       case "contact":
@@ -231,6 +233,7 @@ export function LeadSideSections({
             onAddExternal={onAddExternal}
             onOpenOffer={onOpenOffer}
             onWin={onWin}
+            wide={wideBlock}
             {...common}
           />
         );
@@ -241,7 +244,31 @@ export function LeadSideSections({
     }
   };
 
-  return <div className="space-y-3">{layout.map(([k, def]) => render(k, def))}</div>;
+  if (group !== "all") return <div className="space-y-3">{layout.map(([k, def]) => render(k, def))}</div>;
+
+  /*
+   * UKŁAD v2 (PC/tablet): obszar roboczy pod panelem „Teraz”, bez jednej wysokiej kolumny.
+   * — Oferta/Negocjacje: Oferty na całą szerokość (karty wariantów obok siebie — porównanie kwot).
+   * — Bloki domyślnie rozwinięte: kolumny gazetowe (CSS columns: 2 od md, 3 od xl) — przeglądarka
+   *   sama wyrównuje wysokość kolumn, kolejność czytania = kolejność ważności dla etapu.
+   * — Bloki domyślnie zwinięte (puste / nieistotne na tym etapie): jednowierszowe paski na końcu
+   *   tego samego przepływu kolumn (kolejność liczona z DOMYŚLNEGO rozwinięcia).
+   */
+  const wideKey: SideKey | null = (lead.stage === "oferta" || lead.stage === "negocjacje") && !empty("offers") ? "offers" : null;
+  const wide = layout.filter(([k]) => k === wideKey);
+  const rest = layout.filter(([k]) => k !== wideKey);
+  // Zwinięte (jednowierszowe) idą na koniec tego samego przepływu kolumn — dopełniają krótsze kolumny.
+  const cols = [...rest.filter(([k, def]) => defOpen(k, def)), ...rest.filter(([k, def]) => !defOpen(k, def))];
+  return (
+    <div className="space-y-3" data-testid="lead-work">
+      {wide.map(([k, def]) => render(k, def, true))}
+      {cols.length > 0 && (
+        <div className="gap-3 md:columns-2 xl:columns-3 [&>*]:mb-3 [&>*]:break-inside-avoid" data-testid="lead-work-columns">
+          {cols.map(([k, def]) => render(k, def))}
+        </div>
+      )}
+    </div>
+  );
 }
 
 type BlockState = { open: boolean; onToggle: () => void };
@@ -267,7 +294,7 @@ function ContactBlock({
   const prospectEmail = lead.prospectEmail && !emails.has(lead.prospectEmail) ? lead.prospectEmail : null;
   const summary = primary
     ? `${primary.fullName || `${primary.firstName} ${primary.lastName}`.trim()}${contacts.length > 1 ? ` +${contacts.length - 1}` : ""}`
-    : "brak osób";
+    : "nie dodano osoby";
   return (
     <SideBlock
       id="contact"
@@ -276,15 +303,24 @@ function ContactBlock({
       action={
         editable ? (
           <BlockAction onClick={() => setFormOpen((o) => !o)} data-testid="lead-contact-add">
-            <Plus className="h-3.5 w-3.5" /> Dodaj
+            <Plus className="h-3.5 w-3.5" /> Dodaj osobę
           </BlockAction>
         ) : undefined
       }
       {...st}
     >
       <div className="divide-y">
-        {contacts.length === 0 && !formOpen && !prospectPhone && !prospectEmail && (
-          <p className="pb-1 text-sm text-muted-foreground">Brak osób kontaktowych.</p>
+        {contacts.length === 0 && !formOpen && (
+          <div className="space-y-1.5 pb-2" data-testid="lead-contact-empty">
+            <p className="text-sm text-muted-foreground">
+              Nie ma jeszcze osoby kontaktowej. Dodaj ją, żeby było wiadomo, z kim rozmawiać i do kogo dzwonić.
+            </p>
+            {editable && (
+              <Button size="sm" variant="outline" className="h-10 md:h-8" onClick={() => setFormOpen(true)} data-testid="lead-contact-empty-add">
+                <Plus className="mr-1 h-3.5 w-3.5" /> Dodaj osobę
+              </Button>
+            )}
+          </div>
         )}
         {contacts.map((c) => (
           <ContactRow key={c.id} contact={c} editable={editable} onChanged={onChanged} />
@@ -561,7 +597,7 @@ function NotesBlock({
     <SideBlock
       id="notes"
       title="Ustalenia"
-      summary={first ? first.slice(0, 60) : "brak"}
+      summary={first ? first.slice(0, 60) : "nic nie zapisano"}
       action={
         editable && draft === null ? (
           <BlockAction onClick={() => setDraft(notes)} data-testid="lead-notes-edit">
@@ -584,7 +620,16 @@ function NotesBlock({
             )}
           </div>
         ) : (
-          <p className="text-sm text-muted-foreground">Brak ustaleń.</p>
+          <div className="space-y-1.5" data-testid="lead-notes-empty">
+            <p className="text-sm text-muted-foreground">
+              Zapisz tu stałe ustalenia: czego klient potrzebuje, budżet, kto decyduje. Przyda się przy wycenie i zleceniu.
+            </p>
+            {editable && (
+              <Button size="sm" variant="outline" className="h-10 md:h-8" onClick={() => setDraft("")} data-testid="lead-notes-empty-add">
+                <Pencil className="mr-1 h-3.5 w-3.5" /> Dodaj ustalenia
+              </Button>
+            )}
+          </div>
         )
       ) : (
         <div className="space-y-2">
@@ -639,7 +684,7 @@ function ObjectBlock({ lead, canSeeObjects, ...st }: { lead: LeadDetail; canSeeO
     <SideBlock
       id="object"
       title="Obiekt i zakres"
-      summary={address || name || "nowy obiekt"}
+      summary={address || name || "adres jeszcze nieznany"}
       action={
         mapsHref ? (
           <a
@@ -715,6 +760,7 @@ function OffersBlock({
   onAddExternal,
   onOpenOffer,
   onWin,
+  wide = false,
   ...st
 }: {
   lead: LeadDetail;
@@ -726,6 +772,8 @@ function OffersBlock({
   onAddExternal?: () => void;
   onOpenOffer: (id: number) => void;
   onWin: (offerId: number | null) => void;
+  /** Układ v2: blok na całą szerokość — karty ofert obok siebie (porównanie wariantów). */
+  wide?: boolean;
 } & BlockState) {
   const offers = lead.offers;
   const canWin = editable && lead.orderId == null && lead.stage !== "przegrany";
@@ -773,7 +821,7 @@ function OffersBlock({
     <SideBlock
       id="offers"
       title={`Oferty${total ? ` (${total})` : ""}`}
-      summary={total ? summaryLabel : "brak"}
+      summary={total ? summaryLabel : "jeszcze nie ma"}
       action={
         editable && !closed && total > 0 ? (
           <span className="flex shrink-0 items-center">
@@ -793,7 +841,9 @@ function OffersBlock({
       {total === 0 ? (
         <div className="space-y-1" data-testid="lead-offers-empty">
           <p className="text-sm text-muted-foreground">
-            {lead.stage === "przegrany" ? "Oferty nie było." : "Jeszcze nie ma oferty."}
+            {lead.stage === "przegrany"
+              ? "Oferty nie było."
+              : "Oferty jeszcze nie ma. Zwykle przygotowuje się ją po wizji lokalnej, gdy znany jest zakres."}
           </p>
           {/* Ciche linki, nie przycisk: „Zrób ofertę” jest już akcją główną i brakiem w „Teraz” (szlif po C/D). */}
           {editable && (
@@ -824,7 +874,7 @@ function OffersBlock({
           )}
         </div>
       ) : (
-        <ul className="space-y-2" data-testid="lead-offer-list">
+        <ul className={cn(wide ? "grid gap-2 sm:grid-cols-2 xl:grid-cols-3" : "space-y-2")} data-testid="lead-offer-list">
           {rows}
         </ul>
       )}
@@ -894,7 +944,7 @@ function OfferRow({
  * zapytanie (to samo co sekcja i „Teraz”), odświeżane z każdą nową wersją szansy.
  */
 function useProjectSummary(lead: LeadDetail, enabled: boolean): string {
-  const [summary, setSummary] = useState("opcjonalny");
+  const [summary, setSummary] = useState("nie ma — nieobowiązkowy");
   useEffect(() => {
     if (!enabled) return;
     let alive = true;
@@ -905,7 +955,7 @@ function useProjectSummary(lead: LeadDetail, enabled: boolean): string {
         const n = r.data?.projects.length ?? 0;
         const pending = r.data?.request?.status === "pending";
         const parts = [n > 0 ? pluralPl(n, "projekt", "projekty", "projektów") : null, pending ? "prośba czeka" : null].filter(Boolean);
-        setSummary(parts.length ? parts.join(" · ") : "opcjonalny");
+        setSummary(parts.length ? parts.join(" · ") : "nie ma — nieobowiązkowy");
       })
       .catch(() => undefined);
     return () => {
@@ -948,16 +998,25 @@ function OrderBlock({ lead, canSeeOrders, ...st }: { lead: LeadDetail; canSeeOrd
 
 function DetailsBlock({ lead, ...st }: { lead: LeadDetail } & BlockState) {
   const rows: [string, ReactNode][] = [
-    ["Źródło", leadSourceLabel(lead.source)],
-    ["Rodzaj szansy", LEAD_KIND_LABELS[lead.kind] ?? lead.kind ?? "—"],
+    ["Skąd przyszła", leadSourceLabel(lead.source)],
+    ["Rodzaj sprawy", LEAD_KIND_LABELS[lead.kind] ?? lead.kind ?? "—"],
     ["Typ instalacji", lead.installationType ? installationTypeLabels[lead.installationType] ?? lead.installationType : "—"],
-    [`Ważony abonament (${LEAD_STAGE_WEIGHT[lead.stage]}%)`, lead.estimatedMonthly != null ? `${fmtZl(weightedValue(lead))}/mies.` : "—"],
+    [
+      "Wartość w prognozie sprzedaży",
+      lead.estimatedMonthly != null ? (
+        <span {...tip(`Abonament × szansa wygranej na tym etapie (${LEAD_STAGE_WEIGHT[lead.stage]}%) — tak szansa liczy się w prognozie lejka`)}>
+          {fmtZl(weightedValue(lead))} miesięcznie ({LEAD_STAGE_WEIGHT[lead.stage]}%)
+        </span>
+      ) : (
+        "—"
+      ),
+    ],
     ["Ostatni kontakt", lead.lastActivityAt ? <span {...tip(fmtTimestamp(lead.lastActivityAt))}>{fmtRelative(lead.lastActivityAt)}</span> : "—"],
     ["Opiekun", lead.salespersonName ?? "bez opiekuna"],
     ["Utworzona", `${formatDate(lead.createdAt)}${lead.createdByLabel ? ` · ${lead.createdByLabel}` : ""}`],
   ];
   return (
-    <SideBlock id="details" title="Szczegóły szansy" summary="źródło, rodzaj, ważony abonament" {...st}>
+    <SideBlock id="details" title="Więcej o szansie" summary="skąd przyszła, rodzaj sprawy, opiekun, wartość w prognozie" {...st}>
       <Dl rows={rows} testId="lead-details" />
     </SideBlock>
   );

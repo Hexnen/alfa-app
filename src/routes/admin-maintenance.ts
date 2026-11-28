@@ -5,7 +5,8 @@
  */
 import { Hono } from "hono";
 import { getCookie } from "hono/cookie";
-import { createReadStream } from "node:fs";
+import { closeSync, createReadStream, fstatSync, openSync, realpathSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { db } from "../db/index.js";
 import { requireAdmin, getUser } from "../middleware/auth.js";
@@ -23,6 +24,7 @@ import {
   waitForIdle,
 } from "../lib/maintenance.js";
 import {
+  BACKUPS_DIR,
   RestoreValidationError,
   backupCurrent,
   carryAdminSession,
@@ -204,6 +206,52 @@ app.get("/download", async (c) => {
     removeQuiet(tmp);
     downloadActive = false;
   });
+  return new Response(Readable.toWeb(stream) as ReadableStream, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/vnd.sqlite3",
+      "Content-Length": String(size),
+      "Content-Disposition": `attachment; filename="${name}"`,
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+});
+
+/**
+ * Pobranie wskazanej kopii z `data/backups` (lista w GET /). Przyjmuje NAZWĘ pliku,
+ * nie ścieżkę: tylko nazwy faktycznie zwracane przez listBackups(), bez separatorów
+ * i `..`; po rozwiązaniu dowiązań plik musi leżeć w katalogu kopii. Bez usuwania
+ * i bez przywracania z serwera — przywraca się pobrany plik („Przywróć bazę z pliku”).
+ */
+const BACKUP_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,200}\.db$/;
+app.get("/backups/download", (c) => {
+  const name = c.req.query("name") ?? "";
+  if (!BACKUP_NAME_RE.test(name) || name.includes("..") || name !== basename(name)) {
+    return c.json({ success: false, error: "Nieprawidłowa nazwa kopii." }, 400);
+  }
+  if (!listBackups().some((b) => b.name === name)) {
+    return c.json({ success: false, error: "Nie ma takiej kopii na serwerze." }, 404);
+  }
+  let fd: number;
+  let size: number;
+  try {
+    const dir = realpathSync(BACKUPS_DIR);
+    const real = realpathSync(join(BACKUPS_DIR, name));
+    if (dirname(real) !== dir) throw new Error(`poza katalogiem kopii: ${real}`);
+    fd = openSync(real, "r");
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      closeSync(fd);
+      throw new Error("to nie jest zwykły plik");
+    }
+    size = st.size;
+  } catch (e) {
+    console.warn(`[maintenance] odrzucone pobranie kopii ${name}: ${(e as Error).message}`);
+    return c.json({ success: false, error: "Nie ma takiej kopii na serwerze." }, 404);
+  }
+  audit(getUser(c), "created", `Pobrano kopię bazy z serwera (${name}, ${(size / 1024 / 1024).toFixed(1)} MB)`);
+  const stream = createReadStream("", { fd, autoClose: true });
   return new Response(Readable.toWeb(stream) as ReadableStream, {
     status: 200,
     headers: {

@@ -59,7 +59,8 @@ export interface OfferTotals {
    * KOSZT WDROŻENIA — co firma wykłada na starcie: sprzęt, robocizna
    * i uruchomienie. Przy dzierżawie to pieniądz wydany w miesiącu zerowym,
    * który wraca dopiero ratami, więc jest to najważniejsza liczba obok raty.
-   * null, gdy choć jedna pozycja nie ma znanego kosztu.
+   * Przy pozycjach bez kosztu: suma pozycji znanych + `marginIncomplete`;
+   * null, gdy ŻADNA wliczana pozycja nie ma kosztu.
    */
   oneTimeCost: number | null;
   /** Rozbicie kosztu wdrożenia: sam sprzęt… */
@@ -132,11 +133,52 @@ export interface OfferTotals {
   companyProfitPct: number | null;
   /** Czy marża spadła poniżej progu `company.min_margin_pct`. */
   belowMinMargin: boolean;
+
+  /*
+   * MARŻA NIEPEŁNA (O3, bughunt 2026-11-28). Pozycja bez znanego kosztu (np. ręczna
+   * „Materiały instalacyjne”) zerowała wcześniej marżę, zysk i prowizję CAŁEJ oferty,
+   * a w realnych ofertach takich pozycji jest kilka. Teraz koszty, marża, zysk,
+   * prowizja i próg liczą się z pozycji o ZNANYM koszcie (ich przychód vs ich koszt —
+   * przychód pozycji bez kosztu nie zawyża marży), a te trzy pola mówią wprost, że
+   * obraz jest niepełny. Gdy żadna wliczana pozycja nie ma kosztu — jak dotąd null.
+   */
+  /** Czy choć jedna pozycja wliczana do kwoty ma nieznany koszt. */
+  marginIncomplete: boolean;
+  /** Ile wliczanych pozycji nie ma kosztu. */
+  missingCostCount: number;
+  /** Przychód w okresie marży z pozycji o znanym koszcie (pełne dane = `horizonRevenue`). */
+  marginRevenue: number;
+  /**
+   * R8 (retest 2026-11-28): wynik sprawdzenia progu minimalnej marży — bez fałszywego „OK”
+   * przy niepełnych danych:
+   *  - `ok` — pełne dane, marża ≥ progu,
+   *  - `below` — marża (choćby z pozycji o znanym koszcie) poniżej progu,
+   *  - `unverified` — marża z pozycji o znanym koszcie ≥ progu, ale część pozycji nie ma
+   *    kosztu (np. sprzęt dopisany ręcznie) — próg i prowizja liczone z niepełnych danych,
+   *  - `none` — żadna wliczana pozycja nie ma kosztu (albo brak pozycji).
+   * Pole informacyjne (kosztowe): żadna trasa po nim nie blokuje.
+   */
+  minMarginCheck: "ok" | "below" | "unverified" | "none";
+}
+
+function minMarginCheckOf(t: Omit<OfferTotals, "minMarginCheck">): OfferTotals["minMarginCheck"] {
+  if (!t.margin) return "none";
+  if (t.belowMinMargin) return "below";
+  return t.marginIncomplete ? "unverified" : "ok";
+}
+
+/**
+ * Cena jednostkowa po rabacie POZYCJI, zaokrąglona do groszy (O14). To ona stoi
+ * na wydruku w kolumnie „cena”, więc wartość pozycji liczymy z niej — inaczej
+ * 8,74 × 7 dawało na dokumencie 61,19 zamiast 61,18.
+ */
+export function effectiveUnitPrice(item: Pick<ItemCalcInput, "unitPrice" | "discountPct">): number {
+  return round2(item.unitPrice * (1 - (item.discountPct || 0) / 100));
 }
 
 /** Wartość pozycji po rabacie pozycji (bez rabatu na cały dokument). */
 export function lineTotal(item: Pick<ItemCalcInput, "qty" | "unitPrice" | "discountPct">): number {
-  return round2(item.qty * item.unitPrice * (1 - (item.discountPct || 0) / 100));
+  return round2(item.qty * effectiveUnitPrice(item));
 }
 
 /** Koszt pozycji; null = koszt nieznany, co unieważnia marżę całej sumy. */
@@ -149,6 +191,8 @@ export function lineCost(item: Pick<ItemCalcInput, "qty" | "unitCost">): number 
  * Sumuje koszty pozycji. Wystarczy JEDNA pozycja bez znanego kosztu, żeby suma
  * była `null` — inaczej marża oferty liczyłaby się z niepełnych danych i
  * wychodziła zawyżona, czyli dokładnie odwrotnie niż powinna ostrzegać.
+ * `computeOffer` liczy wtedy koszty drugi raz, bez pozycji o nieznanym koszcie
+ * (i bez ich przychodu), i oznacza wynik jako `marginIncomplete` (O3).
  */
 function sumCosts(items: ItemCalcInput[]): number | null {
   let total = 0;
@@ -208,6 +252,58 @@ export function computeOffer(
   /** Stawka prowizji handlowca z oferty (%); null = brak handlowca albo stawki. */
   salesCommissionPct: number | null = null
 ): OfferTotals {
+  const full = computeOfferCore(offer, sections, items, minMarginPct, salesCommissionPct);
+  const counted = items.filter((it) => {
+    const s = sections.find((x) => x.id === it.sectionId);
+    return itemCounts(s, it);
+  });
+  const missingCostCount = counted.filter((i) => i.unitCost === null || i.unitCost === undefined).length;
+  if (missingCostCount === 0) {
+    const r = { ...full, marginIncomplete: false, missingCostCount: 0, marginRevenue: full.horizonRevenue };
+    return { ...r, minMarginCheck: minMarginCheckOf(r) };
+  }
+  // Żadna wliczana pozycja nie ma kosztu — nie ma z czego liczyć (uczciwe null).
+  if (missingCostCount === counted.length) {
+    const r = { ...full, marginIncomplete: true, missingCostCount, marginRevenue: 0 };
+    return { ...r, minMarginCheck: minMarginCheckOf(r) };
+  }
+  // Marża z pozycji o znanym koszcie: ta sama kalkulacja (dzierżawa, rabat, okres)
+  // na ofercie bez pozycji o nieznanym koszcie. Kwoty dla klienta zostają z pełnej.
+  const known = computeOfferCore(
+    offer,
+    sections,
+    items.filter((it) => !(counted.includes(it) && (it.unitCost === null || it.unitCost === undefined))),
+    minMarginPct,
+    salesCommissionPct
+  );
+  const partial = {
+    ...full,
+    oneTimeCost: known.oneTimeCost,
+    oneTimeCostMaterial: known.oneTimeCostMaterial,
+    oneTimeCostLabour: known.oneTimeCostLabour,
+    monthlyCost: known.monthlyCost,
+    horizonCost: known.horizonCost,
+    margin: known.margin,
+    salesCommission: known.salesCommission,
+    companyProfit: known.companyProfit,
+    companyProfitPct: known.companyProfitPct,
+    belowMinMargin: known.belowMinMargin,
+    marginIncomplete: true,
+    missingCostCount,
+    marginRevenue: known.horizonRevenue,
+  };
+  return { ...partial, minMarginCheck: minMarginCheckOf(partial) };
+}
+
+type CoreTotals = Omit<OfferTotals, "marginIncomplete" | "missingCostCount" | "marginRevenue" | "minMarginCheck">;
+
+function computeOfferCore(
+  offer: OfferCalcInput,
+  sections: SectionCalcInput[],
+  items: ItemCalcInput[],
+  minMarginPct: number,
+  salesCommissionPct: number | null
+): CoreTotals {
   const byId = new Map(sections.map((s) => [s.id, s]));
 
   const counted: ItemCalcInput[] = [];

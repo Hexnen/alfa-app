@@ -11,13 +11,13 @@
 import { useEffect, useMemo, useState } from "react";
 import { Boxes, Check, Package, SlidersHorizontal } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import { pillClass } from "@/lib/calendar-labels";
 import { parsePackageParams, type OfferPackage, type OfferSectionCategory } from "@/lib/api";
 import { OFFER_CATEGORY_META, OFFER_CATEGORY_UI } from "./offersShared";
+import { DecimalInput } from "./DecimalInput";
 import { Section, ValueChip } from "./offersUi";
 
 interface AddPackageDialogProps {
@@ -71,13 +71,16 @@ export function AddPackageDialog({
     setParams(next);
   }, [paramDefs]);
 
+  /** Błąd zapisu w stopce dialogu (np. 400 o ułamkowej ilości sztuk z pakietu) — bez alertu. */
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const submit = async (packageId: number | null) => {
     setBusy(true);
+    setSubmitError(null);
     try {
       await onAdd(packageId, params);
       onClose();
     } catch (err) {
-      window.alert(err instanceof Error ? err.message : "Nie udało się dodać sekcji");
+      setSubmitError(err instanceof Error && err.message ? err.message : "Nie udało się dodać sekcji");
     } finally {
       setBusy(false);
     }
@@ -199,16 +202,16 @@ export function AddPackageDialog({
                     <div key={d.key} className="space-y-1.5">
                       <Label htmlFor={`param-${d.key}`}>{d.label}</Label>
                       <div className="flex flex-wrap items-center gap-2">
-                        <Input
+                        <DecimalInput
+                          live
                           id={`param-${d.key}`}
-                          type="number"
                           min={d.min ?? 0}
-                          max={d.max}
-                          className="h-8 w-24 text-right tabular-nums"
-                          value={params[d.key] ?? ""}
-                          onChange={(e) =>
-                            setParams((p) => ({ ...p, [d.key]: Number(e.target.value) }))
-                          }
+                          max={d.max ?? undefined}
+                          className="h-8 w-24 text-right"
+                          value={params[d.key] ?? null}
+                          onCommit={(v) => {
+                            if (v !== null) setParams((p) => ({ ...p, [d.key]: v }));
+                          }}
                         />
                         <div className="flex flex-wrap items-center gap-1">
                           {chipValues(d.min ?? 1, d.max, d.default ?? 4).map((v) => (
@@ -236,6 +239,15 @@ export function AddPackageDialog({
         </div>
 
         <div className="shrink-0 border-t bg-background px-5 py-3">
+          {submitError && (
+            <p
+              role="alert"
+              className="mb-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-xs text-destructive"
+              data-testid="add-package-error"
+            >
+              {submitError}
+            </p>
+          )}
           <div className="flex items-center justify-between gap-2">
             <Button
               type="button"

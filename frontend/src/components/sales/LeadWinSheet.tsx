@@ -1055,7 +1055,12 @@ export function LeadWinSheet({
           {prefill.offers.map((o) => {
             // Paczka D: oferta V-Tools „zaakceptowana” = wybrana na karcie szansy (jeszcze bez wygranej).
             const vtools = o.source === "vtools";
-            const meta = vtools && o.status === "accepted" ? { label: "Wybrana", tone: "emerald" as const } : OFFER_STATUS_META[o.status];
+            // R1 (retest Ofert): wersja zastąpiona nowszą wysłaną — pigułka „Zastąpiona”, nie do wyboru.
+            const meta = o.supersededBy
+              ? OFFER_STATUS_META.superseded
+              : vtools && o.status === "accepted"
+                ? { label: "Wybrana", tone: "emerald" as const }
+                : OFFER_STATUS_META[o.status];
             const checked = !noOffer && offerId === o.id;
             return (
               <label
@@ -1522,7 +1527,7 @@ export function LeadWinSheet({
         </div>
         )}
 
-        {selectedOffer && prefill.offers.filter((o) => o.selectable && o.id !== selectedOffer.id && (o.status === "draft" || o.status === "sent")).length > 0 && (
+        {selectedOffer && prefill.offers.filter((o) => (o.selectable || !!o.supersededBy) && o.id !== selectedOffer.id && (o.status === "draft" || o.status === "sent")).length > 0 && (
           <p className="text-xs text-muted-foreground">
             Pozostałe otwarte oferty tej szansy zostaną zamknięte jako odrzucone (z wpisem „zamknięta po wygranej”).
           </p>

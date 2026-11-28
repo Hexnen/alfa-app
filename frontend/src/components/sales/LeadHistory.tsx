@@ -20,8 +20,8 @@
  * przeładowuje szansę, więc obie części (ta i `LeadNowPanel`) dostają świeże
  * dane jednym zapytaniem (wspólny bufor `useLeadEvents`).
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Loader2, Mail, NotebookPen, Phone, Users } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChevronDown, ChevronRight, History as HistoryIcon, Loader2, Mail, NotebookPen, Phone, Users } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Textarea } from "@/components/ui/textarea";
@@ -30,7 +30,7 @@ import { tip } from "@/components/ui/tooltip";
 import { CalendarEventDialog, type CalendarDialogMode, type CalendarEventPrefill } from "@/components/CalendarEventDialog";
 import { calendarApi, type ActivityEntry, type CalendarEvent, type CalendarEventType, type LeadDetail } from "@/lib/api";
 import { SALES_CALENDAR } from "@/lib/calendar-config";
-import { describeActivity, fmtRelative, fmtTimestamp, parseLocal, parseTimestamp, toDateTimeStr } from "@/lib/calendar-labels";
+import { EVENT_TYPE_META, describeActivity, fmtRelative, pluralPl, fmtTimestamp, parseLocal, parseTimestamp, toDateTimeStr } from "@/lib/calendar-labels";
 import { isClosedStage } from "@/lib/sales-labels";
 import { cn } from "@/lib/utils";
 import { ActivityStreamRow, splitActivities, type ActivityBuckets, type ActivityGroup } from "./ActivityList";
@@ -55,7 +55,8 @@ const dayOffset = (days: number): string => {
  */
 const inflight = new WeakMap<LeadDetail, Promise<CalendarEvent[]>>();
 
-function fetchLeadEvents(lead: LeadDetail, force = false): Promise<CalendarEvent[]> {
+// eslint-disable-next-line react-refresh/only-export-components
+export function fetchLeadEvents(lead: LeadDetail, force = false): Promise<CalendarEvent[]> {
   const cached = !force ? inflight.get(lead) : undefined;
   if (cached) return cached;
   const p = calendarApi
@@ -178,8 +179,15 @@ function splitNote(text: string): { title: string; description: string | null } 
   return { title: first, description: rest || null };
 }
 
-function Composer({ lead, onSaved }: { lead: LeadDetail; onSaved: (planNext: boolean) => void }) {
+/**
+ * Kompozytor szybkiej notatki. Układ v2: stoi w panelu „Teraz” (tam handlowiec zamyka krok
+ * i zapisuje ustalenie) i jest ZWARTY — jedna linia pola; typy, „potem zaplanuj następny krok”
+ * i „Zapisz” pojawiają się dopiero po kliknięciu w pole (albo gdy jest w nim tekst).
+ */
+export function Composer({ lead, onSaved, compact = false }: { lead: LeadDetail; onSaved: (planNext: boolean) => void; compact?: boolean }) {
   const [text, setText] = useState("");
+  const [active, setActive] = useState(false);
+  const boxRef = useRef<HTMLDivElement>(null);
   const [kind, setKind] = useState<ComposerKind>("telefon");
   const [planNext, setPlanNext] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -220,8 +228,18 @@ function Composer({ lead, onSaved }: { lead: LeadDetail; onSaved: (planNext: boo
     }
   };
 
+  const expanded = !compact || active || !!text;
   return (
-    <div className="space-y-2 border-b p-3" data-testid="lead-composer">
+    <div
+      ref={boxRef}
+      className={cn("space-y-2", compact ? "" : "border-b p-3")}
+      data-testid="lead-composer"
+      data-expanded={expanded ? "1" : undefined}
+      onFocus={() => setActive(true)}
+      onBlur={(e) => {
+        if (!boxRef.current?.contains(e.relatedTarget as Node | null)) setActive(false);
+      }}
+    >
       <Textarea
         rows={text.includes("\n") || text.length > 80 ? 4 : text ? 2 : 1}
         value={text}
@@ -229,11 +247,13 @@ function Composer({ lead, onSaved }: { lead: LeadDetail; onSaved: (planNext: boo
         onKeyDown={(e) => {
           if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) void save();
         }}
-        placeholder="Co ustaliłeś? Dopisz notatkę z rozmowy…"
-        className="min-h-[44px] resize-y bg-muted/30"
+        placeholder={compact ? "Co ustaliłeś z klientem? Zapisz…" : "Co ustaliłeś? Dopisz notatkę z rozmowy…"}
+        aria-label="Zapisz ustalenie z klientem"
+        className={cn("resize-y bg-muted/30", compact && !expanded ? "min-h-[40px] py-2" : "min-h-[44px]")}
         maxLength={5000}
         data-testid="lead-composer-text"
       />
+      {expanded && (
       <div className="flex flex-wrap items-center gap-x-2 gap-y-2">
         <div className="flex flex-wrap gap-1 md:gap-1.5" role="radiogroup" aria-label="Rodzaj wpisu">
           {COMPOSER_KINDS.map((k) => (
@@ -270,6 +290,7 @@ function Composer({ lead, onSaved }: { lead: LeadDetail; onSaved: (planNext: boo
           </Button>
         </div>
       </div>
+      )}
       {error && (
         <p className="text-xs text-destructive" role="alert">
           {error}
@@ -328,8 +349,62 @@ type StreamItem =
   | { kind: "event"; at: number; ev: CalendarEvent }
   | { kind: "change"; at: number; group: ChangeGroup };
 
-export function LeadHistory({ lead, canEdit, onChanged }: { lead: LeadDetail; canEdit: boolean; onChanged: () => void }) {
+/** Układ v2: stan rozwinięcia Historii — jeden na użytkownika (przeglądarkę), nie na szansę. */
+const HISTORY_OPEN_KEY = "alfa:lead-history-open";
+
+function readHistoryOpen(): boolean {
+  try {
+    return window.localStorage.getItem(HISTORY_OPEN_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function writeHistoryOpen(v: boolean) {
+  try {
+    window.localStorage.setItem(HISTORY_OPEN_KEY, v ? "1" : "0");
+  } catch {
+    /* prywatne okno / zablokowany storage — stan tylko w pamięci */
+  }
+}
+
+/** Ostatni wpis w jednej linii (kto · co · kiedy) do zwiniętej belki. */
+function lastLine(it: StreamItem | undefined): { text: string; when: string } | null {
+  if (!it) return null;
+  if (it.kind === "event") {
+    const meta = EVENT_TYPE_META[it.ev.type];
+    const sp = it.ev.salespeople?.[0];
+    const who = sp ? `${sp.firstName} ${sp.lastName}`.trim() : null;
+    const when = it.ev.allDay && it.ev.type === "notatka" && it.ev.createdAt ? it.ev.createdAt : null;
+    return {
+      text: [who, `${meta?.label ?? "Wpis"}: ${it.ev.title}`].filter(Boolean).join(" · "),
+      when: when ? fmtRelative(when) : fmtRelative(it.ev.startAt),
+    };
+  }
+  return { text: it.group.lines[0], when: fmtRelative(it.group.createdAt) };
+}
+
+export function LeadHistory({
+  lead,
+  canEdit,
+  onChanged,
+  collapsible = false,
+  showComposer = false,
+}: {
+  lead: LeadDetail;
+  canEdit: boolean;
+  onChanged: () => void;
+  /** Układ v2: na PC historia jest domyślnie zwinięta do jednej belki (stan pamiętany w localStorage). */
+  collapsible?: boolean;
+  /** Kompozytor nad historią — domyślnie nie: stoi w panelu „Teraz”. */
+  showComposer?: boolean;
+}) {
   const { buckets, loading, refresh } = useLeadEvents(lead);
+  const [open, setOpenState] = useState(() => !collapsible || readHistoryOpen());
+  const setOpen = (v: boolean) => {
+    setOpenState(v);
+    writeHistoryOpen(v);
+  };
   const [filter, setFilter] = useState<Filter>("all");
   const [limit, setLimit] = useState(PAGE);
   const [allPlanned, setAllPlanned] = useState(false);
@@ -375,15 +450,62 @@ export function LeadHistory({ lead, canEdit, onChanged }: { lead: LeadDetail; ca
     return items.sort((a, b) => b.at - a.at);
   }, [buckets.done, changes, leadChanges, filter]);
 
+  /** Pełny strumień (bez filtra) — do licznika i „ostatniego wpisu” zwiniętej belki. */
+  const allCount = buckets.done.length + leadChanges.length;
+  const latest = useMemo(() => {
+    const ev = buckets.done
+      .map((e) => ({ kind: "event" as const, ev: e, at: e.allDay && e.type === "notatka" && e.createdAt ? parseTimestamp(e.createdAt).getTime() : parseLocal(e.startAt).getTime() }))
+      .sort((a, b) => b.at - a.at)[0];
+    const ch = leadChanges[0] ? { kind: "change" as const, group: leadChanges[0], at: leadChanges[0].at } : undefined;
+    return ev && ch ? (ev.at >= ch.at ? ev : ch) : ev ?? ch;
+  }, [buckets.done, leadChanges]);
+
   const shown = stream.slice(0, limit);
   const older = stream.length - shown.length;
   const showPlanned = filter !== "changes" && planned.length > 0;
   const plannedShown = allPlanned ? planned : planned.slice(0, PLANNED_PAGE);
   const plannedHidden = planned.length - plannedShown.length;
 
+  if (collapsible && !open) {
+    const last = lastLine(latest);
+    const plannedCount = buckets.overdue.length + buckets.today.length + buckets.upcoming.length;
+    return (
+      <Card className="overflow-hidden" data-testid="lead-history" data-collapsed="1">
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          aria-expanded={false}
+          className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 px-4 py-2.5 text-left hover:bg-muted/40 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          data-testid="lead-history-toggle"
+        >
+          <span className="flex shrink-0 items-center gap-1.5 text-sm font-semibold">
+            <HistoryIcon className="h-4 w-4 text-muted-foreground" aria-hidden />
+            Historia
+            <span className="font-normal text-muted-foreground" data-testid="lead-history-count">
+              {loading ? "…" : `(${pluralPl(allCount, "wpis", "wpisy", "wpisów")}${plannedCount ? `, ${plannedCount} zaplanowane` : ""})`}
+            </span>
+          </span>
+          <span className="min-w-0 flex-1 truncate text-[13px] text-muted-foreground" data-testid="lead-history-summary">
+            {loading ? "" : last ? (
+              <>
+                Ostatnio: <span className="text-foreground/80">{last.text}</span> · {last.when}
+              </>
+            ) : (
+              "Nic się jeszcze nie wydarzyło."
+            )}
+          </span>
+          <span className="ml-auto inline-flex shrink-0 items-center gap-1 text-xs font-medium text-primary">
+            Pokaż całą historię <ChevronRight className="h-3.5 w-3.5" />
+          </span>
+        </button>
+        {dlg.dialog}
+      </Card>
+    );
+  }
+
   return (
-    <Card className="overflow-hidden" data-testid="lead-history">
-      {canEdit && (
+    <Card className="overflow-hidden" data-testid="lead-history" data-collapsed={collapsible ? "0" : undefined}>
+      {canEdit && showComposer && (
         <Composer
           lead={lead}
           onSaved={(planNext) => {
@@ -395,7 +517,21 @@ export function LeadHistory({ lead, canEdit, onChanged }: { lead: LeadDetail; ca
 
       <div className="space-y-3 p-3 pt-3" data-testid="lead-activity-list">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold">Historia</h2>
+          {collapsible ? (
+            <button
+              type="button"
+              onClick={() => setOpen(false)}
+              aria-expanded
+              className="-ml-1 inline-flex items-center gap-1.5 rounded px-1 py-1 text-sm font-semibold hover:bg-muted/50"
+              data-testid="lead-history-toggle"
+            >
+              <ChevronDown className="h-4 w-4 text-muted-foreground" aria-hidden />
+              Historia
+              <span className="text-xs font-normal text-muted-foreground">— zwiń</span>
+            </button>
+          ) : (
+            <h2 className="text-sm font-semibold">Historia</h2>
+          )}
           <div className="flex gap-0.5 rounded-md p-0.5" role="tablist" aria-label="Filtr historii">
             {FILTERS.map((f) => (
               <button

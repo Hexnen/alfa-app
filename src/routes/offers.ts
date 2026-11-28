@@ -58,7 +58,8 @@ import { getUser } from "../middleware/auth.js";
 import { canEdit, canView, isAdmin } from "../lib/auth/permissions.js";
 import { getCompanyConfig } from "../lib/company-config.js";
 import { effectiveSalePrice, round2 } from "../lib/margin.js";
-import { computeOffer, itemCounts, type OfferTotals } from "../lib/offer-calc.js";
+import { computeOffer, effectiveUnitPrice, itemCounts, lineTotal, type OfferTotals } from "../lib/offer-calc.js";
+import { OFFER_COST_FIELDS } from "../lib/offer-costs.js";
 import {
   expandPackage,
   parseParamValues,
@@ -81,12 +82,12 @@ import {
 } from "../lib/sales-scope.js";
 import { normalizeNIP } from "../utils/nip.js";
 import { createRateLimiter, clientIp } from "../lib/rate-limit.js";
-import { createDocumentSync } from "./warehouse.js";
+import { createDocumentSync, isIntegerUnit } from "./warehouse.js";
 import { generateOrderNumber } from "../services/orders.js";
 import { joinAddress } from "../lib/maps-url.js";
 import { pickLeadOffer } from "../lib/lead-offer-choice.js";
 import { externalOfferLabel, externalOffersOf, mergeOfferCandidates } from "../lib/lead-external-offers.js";
-import { zonedNow } from "../lib/tz.js";
+import { zonedNow, zonedToday } from "../lib/tz.js";
 
 const app = new Hono();
 
@@ -614,6 +615,14 @@ async function guard(
       return c.json({ success: false, error: err.message, ...err.payload }, err.status as 400 | 403 | 404 | 409);
     }
     if (err instanceof ApiError) return jsonError(c, err.status, err.message);
+    /*
+     * O2 (bughunt 2026-11-28): błąd biznesowy z INNEGO modułu (np. `ApiError`
+     * z warehouse.ts przy szkicu WZ) to też odpowiedź z kodem, a nie 500.
+     */
+    const st = (err as { status?: unknown } | null)?.status;
+    if (err instanceof Error && (st === 400 || st === 403 || st === 404 || st === 409)) {
+      return jsonError(c, st, err.message);
+    }
     throw err;
   }
 }
@@ -657,6 +666,10 @@ function optDate(v: unknown, label: string): string | null {
   const s = str(v);
   if (!s) return null;
   if (!ISO_DATE_RE.test(s)) throw new ApiError(400, `${label}: oczekiwano daty RRRR-MM-DD`);
+  // O10: „2026-13-45” i „2026-02-31” pasują do wzorca, a nie są datami — round-trip przez UTC.
+  const d = new Date(`${s}T00:00:00Z`);
+  if (Number.isNaN(d.getTime()) || d.toISOString().slice(0, 10) !== s)
+    throw new ApiError(400, `${label}: ${s} nie jest poprawną datą`);
   return s;
 }
 
@@ -733,11 +746,45 @@ export function nextOfferNumberSync(tx: Tx, date: string): string {
     .from(schema.offers)
     .where(like(schema.offers.number, `${prefix}%`))
     .all();
-  const maxSeq = existing.reduce((max, r) => {
+  let maxSeq = existing.reduce((max, r) => {
     const tail = r.number.slice(prefix.length).split("-")[0];
     const n = parseInt(tail);
     return Number.isFinite(n) && n > max ? n : max;
   }, 0);
+  /*
+   * O11: numer NIE wraca po usunięciu szkicu. Numery wydane kiedykolwiek widać
+   * w dzienniku („Utworzono ofertę OF/…”, „Usunięto ofertę OF/…”), więc licznik
+   * bierze maksimum także stamtąd — bez nowej tabeli licznika (migracja).
+   */
+  /*
+   * R6 (retest 2026-11-28): numer bierzemy WYŁĄCZNIE z wpisów numeracji — początek
+   * `summary` „Utworzono ofertę / Usunięto ofertę / Utworzono wersję <numer>” oraz
+   * zmiana pola `number` (O11). Wcześniej regex szedł po całym tekście, więc nazwa
+   * pozycji „Zgodnie z OF/2026/07/950” podbijała licznik do 951.
+   * Prefiks to „OF/RRRR/MM/” — same cyfry i ukośniki, bez znaków specjalnych regexu.
+   */
+  const headRe = new RegExp(`^(?:Utworzono ofertę|Usunięto ofertę|Utworzono wersję) ${prefix}(\\d+)(?:-w\\d+)?(?:\\s|$)`);
+  const numRe = new RegExp(`^${prefix}(\\d+)(?:-w\\d+)?$`);
+  const bump = (m: RegExpExecArray | null) => {
+    const n = m ? parseInt(m[1]) : NaN;
+    if (Number.isFinite(n) && n > maxSeq) maxSeq = n;
+  };
+  const logged = tx.all<{ summary: string | null; field: string | null; oldValue: string | null; newValue: string | null }>(
+    sql`select summary, field, old_value as oldValue, new_value as newValue from activity_log
+        where entity_type = 'offer'
+          and (summary like ${"Utworzono ofertę " + prefix + "%"}
+            or summary like ${"Usunięto ofertę " + prefix + "%"}
+            or summary like ${"Utworzono wersję " + prefix + "%"}
+            or field = 'number')`
+  );
+  for (const r of logged) {
+    if (r.field === "number") {
+      bump(numRe.exec(r.oldValue ?? ""));
+      bump(numRe.exec(r.newValue ?? ""));
+    } else {
+      bump(headRe.exec(r.summary ?? ""));
+    }
+  }
   return `${prefix}${String(maxSeq + 1).padStart(3, "0")}`;
 }
 
@@ -834,31 +881,200 @@ export function priceSourceSync(
 /** Statusy, w których treści oferty nie wolno już zmieniać. */
 const FROZEN_STATUSES: OfferStatus[] = ["sent", "accepted", "rejected"];
 
-function assertEditable(offer: Offer) {
+function assertEditable(offer: Offer, dbx: DbOrTx = db, opts: { allowTrashedLead?: boolean } = {}) {
   if (FROZEN_STATUSES.includes(offer.status)) {
     throw new ApiError(
       409,
       `Oferta ${offer.number} jest zamknięta (${offer.status}) — utwórz nową wersję zamiast ją zmieniać`
     );
   }
+  if (!opts.allowTrashedLead) assertLeadNotTrashed(dbx, offer);
 }
+
+/** Kod błędu: oferta szansy, która leży w koszu (O6). */
+const LEAD_IN_TRASH = "LEAD_IN_TRASH";
+
+/** Komunikat dla oferty szansy z kosza — jeden tekst dla blokady zmian i akceptacji. */
+function trashedLeadMessage(leadId: number): string {
+  return `Szansa #${leadId} jest w koszu — przywróć ją, żeby zmieniać, wysyłać albo akceptować jej oferty`;
+}
+
+/**
+ * O6 (bughunt 2026-11-28): oferta szansy przeniesionej do kosza jest TYLKO DO ODCZYTU.
+ * Wcześniej dało się ją edytować, wysłać i zaakceptować w zakładce Oferty — powstawało
+ * zlecenie bez `lead_id`, o którym szansa po przywróceniu nie wiedziała.
+ */
+function assertLeadNotTrashed(dbx: DbOrTx, offer: Pick<Offer, "leadId">) {
+  if (offer.leadId == null) return;
+  const lead = dbx
+    .select({ deletedAt: schema.leads.deletedAt })
+    .from(schema.leads)
+    .where(eq(schema.leads.id, offer.leadId))
+    .get();
+  if (lead?.deletedAt) throw new GateError(409, trashedLeadMessage(offer.leadId), { code: LEAD_IN_TRASH });
+}
+
+// ---------------------------------------------------------------------------
+// Rodzina wersji (O1/O5/O16, bughunt 2026-11-28)
+// ---------------------------------------------------------------------------
+
+/**
+ * RODZINA = numer bazowy `OF/RRRR/MM/NNN` i wszystkie jego `-wN`. Liczymy ją po
+ * NUMERZE, nie po `parent_id`: usunięcie szkicu-korzenia zeruje `parent_id` wersji
+ * (`ON DELETE SET NULL`), a numer zostaje — po `parent_id` wersja „osierocona”
+ * zaczynała nową rodzinę i dostawała zajęty numer (O5, 500 na UNIQUE).
+ */
+function familyBase(number: string): string {
+  return number.split("-w")[0];
+}
+
+type FamilyRow = Pick<Offer, "id" | "number" | "version" | "status" | "orderId">;
+
+function familyRowsSync(dbx: DbOrTx, number: string): FamilyRow[] {
+  const base = familyBase(number);
+  return dbx
+    .select({
+      id: schema.offers.id,
+      number: schema.offers.number,
+      version: schema.offers.version,
+      status: schema.offers.status,
+      orderId: schema.offers.orderId,
+    })
+    .from(schema.offers)
+    .where(or(eq(schema.offers.number, base), like(schema.offers.number, `${base}-w%`)))
+    .all()
+    // `LIKE base-w%` łapie też np. „…/001-wx” — zostawiamy tylko liczbowe sufiksy.
+    .filter((o) => o.number === base || /^-w\d+$/.test(o.number.slice(base.length)));
+}
+
+/** Numer wersji z numeru dokumentu: „…/001” → 1, „…/001-w3” → 3. */
+function versionOfNumber(number: string): number {
+  const m = /-w(\d+)$/.exec(number);
+  return m ? Number(m[1]) : 1;
+}
+
+/**
+ * ZASTĄPIONA (O1; definicja po retescie R3/R4, 2026-11-28): wysłana wersja, dla której
+ * w rodzinie istnieje NOWSZA wersja w stanie „wysłana” albo „zaakceptowana” — czyli
+ * dokument, który klient faktycznie dostał. Sam SZKIC nowszej wersji niczego nie
+ * zastępuje (handlowiec szykuje poprawki, a klient dalej czyta i może przyjąć wysłaną
+ * w1); nowsza wersja ODRZUCONA też nie (klient odrzucił poprawkę — w1 wraca do gry).
+ * Ochronę przed drugim zleceniem daje `OFFER_FAMILY_ACCEPTED` (jedna akceptacja
+ * w rodzinie) i O16 (najwyżej jeden szkic w rodzinie).
+ * Stan WYLICZANY, nie zapisywany: kolumna `status` ma zamknięty słownik w schemacie,
+ * a migracji tu nie robimy. Zaakceptowana i odrzucona nigdy nie są „zastąpione”.
+ */
+function supersededByOf(
+  offer: Pick<Offer, "id" | "status" | "number">,
+  family: FamilyRow[]
+): { id: number; number: string } | null {
+  if (offer.status !== "sent") return null;
+  const mine = versionOfNumber(offer.number);
+  let newest: FamilyRow | null = null;
+  for (const o of family) {
+    if (o.id === offer.id) continue;
+    if (o.status !== "sent" && o.status !== "accepted") continue;
+    const v = versionOfNumber(o.number);
+    if (v > mine && (!newest || v > versionOfNumber(newest.number))) newest = o;
+  }
+  return newest ? { id: newest.id, number: newest.number } : null;
+}
+
+/** „Zastąpiona przez …” dla jednej oferty (karta szansy, arkusz wygranej — src/routes/leads.ts). */
+export function offerSupersededBySync(
+  dbx: DbOrTx,
+  offer: Pick<Offer, "id" | "status" | "number">
+): { id: number; number: string } | null {
+  if (offer.status !== "sent") return null;
+  return supersededByOf(offer, familyRowsSync(dbx, offer.number));
+}
+
+/**
+ * Zaakceptowana wersja w rodzinie (inna niż ta oferta) — dla szkicu/aneksu, który powstał
+ * obok akceptacji: da się go wysłać jako korektę dokumentu, ale nie zaakceptować (drugie
+ * zlecenie). Front pokazuje to jako baner w edytorze.
+ */
+function familyAcceptedOf(
+  offer: Pick<Offer, "id" | "status">,
+  family: FamilyRow[]
+): { id: number; number: string } | null {
+  if (offer.status === "accepted") return null;
+  const a = family.find((o) => o.id !== offer.id && o.status === "accepted");
+  return a ? { id: a.id, number: a.number } : null;
+}
+
+/** Status wyliczany na zewnątrz: słownik bazy + „zastąpiona” (O1). */
+export type OfferStatusEffective = OfferStatus | "superseded";
 
 /**
  * Status pokazywany na zewnątrz. „expired" WYLICZAMY z `validUntil`, zamiast
  * zapisywać zadaniem w tle: pole i tak trzeba przeczytać, a cron dokładałby
- * ruchomą część, która potrafi nie działać niezauważenie.
+ * ruchomą część, która potrafi nie działać niezauważenie. „superseded” (O1)
+ * wygrywa z „expired” — mówi więcej (jest nowszy dokument).
  */
-function effectiveStatus(offer: Pick<Offer, "status" | "validUntil">, today: string): OfferStatus {
+function effectiveStatus(
+  offer: Pick<Offer, "status" | "validUntil">,
+  today: string,
+  supersededBy: { id: number } | null = null
+): OfferStatusEffective {
   if (offer.status !== "sent") return offer.status;
+  if (supersededBy) return "superseded";
   if (offer.validUntil && offer.validUntil < today) return "expired";
   return offer.status;
 }
 
+/**
+ * Blokady akceptacji wynikające z rodziny wersji (O1) — jedno źródło dla
+ * `POST /:id/accept`, wygranej z karty szansy (`acceptOfferWithOrderSync`)
+ * i pola `acceptBlocker`. Wołane W TRANSAKCJI akceptacji: better-sqlite3 wykonuje
+ * transakcję synchronicznie, więc dwa równoczesne żądania nie przeplotą się
+ * między sprawdzeniem a zapisem.
+ */
+function familyAcceptBlocker(dbx: DbOrTx, offer: Pick<Offer, "id" | "status" | "number">): GateError | null {
+  const family = familyRowsSync(dbx, offer.number);
+  const accepted = family.find((o) => o.id !== offer.id && o.status === "accepted");
+  if (accepted) {
+    return new GateError(
+      409,
+      `W tej rodzinie wersji oferta ${accepted.number} jest już zaakceptowana — druga akceptacja założyłaby drugie zlecenie`,
+      { code: "OFFER_FAMILY_ACCEPTED", acceptedNumber: accepted.number }
+    );
+  }
+  const sup = supersededByOf(offer, family);
+  if (sup) {
+    return new GateError(
+      409,
+      `Oferta ${offer.number} została zastąpiona nowszą wersją ${sup.number} — akceptuje się najnowszą wersję`,
+      { code: "OFFER_SUPERSEDED", supersededBy: sup }
+    );
+  }
+  return null;
+}
+
+/**
+ * R1 (retest 2026-11-28): ta sama blokada rodziny dla KAŻDEJ drogi do akceptacji —
+ * zakładka Ofert, wygrana z karty szansy (zlecenie i odnowienie bez zlecenia).
+ */
+export function assertOfferFamilyAcceptableSync(dbx: DbOrTx, offer: Pick<Offer, "id" | "status" | "number">): void {
+  const e = familyAcceptBlocker(dbx, offer);
+  if (e) throw e;
+}
+
+/** Dzisiejsza data w strefie aplikacji (Europe/Warsaw), nie w strefie serwera (O11). */
 function todayISO(): string {
-  const d = new Date();
-  const mm = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  return `${d.getFullYear()}-${mm}-${dd}`;
+  return zonedToday();
+}
+
+/** Data ISO przesunięta o `days` dni (arytmetyka w UTC, bez stref). */
+function addDaysISO(date: string, days: number): string {
+  const d = new Date(`${date}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+
+/** Liczba dni między datami ISO (b − a). */
+function daysBetweenISO(a: string, b: string): number {
+  return Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000);
 }
 
 // ---------------------------------------------------------------------------
@@ -871,25 +1087,8 @@ function canSeeCosts(c: Context): boolean {
   return !!user && canView(user, "technical/oferty-koszty");
 }
 
-const COST_FIELDS = [
-  "unitCost",
-  "lineCost",
-  // Podgląd aktualizacji cen — koszt „przed" i „po" na pozycji.
-  "oldUnitCost",
-  "newUnitCost",
-  "oneTimeCost",
-  "oneTimeCostMaterial",
-  "oneTimeCostLabour",
-  "monthlyCost",
-  "horizonCost",
-  "margin",
-  "belowMinMargin",
-  // Prowizja i zysk firmy to liczby wewnętrzne — jadą tą samą ścieżką co koszty.
-  "salesCommissionPct",
-  "salesCommission",
-  "companyProfit",
-  "companyProfitPct",
-] as const;
+/** Pola kosztowe — jedna lista z src/lib/offer-costs.ts (wspólna z kartą szansy). */
+const COST_FIELDS = OFFER_COST_FIELDS;
 
 /**
  * Usuwa pola kosztowe z gotowej odpowiedzi.
@@ -922,8 +1121,19 @@ function respond<T>(c: Context, data: T, message?: string, status = 200) {
 // ---------------------------------------------------------------------------
 
 export interface OfferDetail {
-  offer: Offer & {
-    status: OfferStatus;
+  offer: Omit<Offer, "status"> & {
+    status: OfferStatusEffective;
+    /** O1: najnowsza wersja rodziny, która zastąpiła tę (tylko dla wysłanej). */
+    supersededBy: { id: number; number: string } | null;
+    /**
+     * R3 (retest 2026-11-28): zaakceptowana INNA wersja tej rodziny — szkic/aneks obok
+     * akceptacji da się wysłać jako korektę dokumentu, ale nie zaakceptować.
+     */
+    familyAccepted: { id: number; number: string } | null;
+    /** R5 (retest 2026-11-28): szansa oferty leży w koszu — oferta tylko do odczytu (O6). */
+    leadInTrash: boolean;
+    /** O9: dane sprzedawcy z chwili wysłania; null = brak migawki (szkic, stara oferta). */
+    sellerSnapshot: Omit<SellerSnapshot, "salesCommissionPct"> | null;
     leaseMonthsEffective: number | null;
     /** Handlowiec prowadzący, a bez niego autor dokumentu — nazwa na wydruk. */
     preparedBy: string | null;
@@ -946,6 +1156,8 @@ export interface OfferDetail {
   };
   sections: OfferSection[];
   items: (OfferItem & {
+    /** O14: cena jednostkowa po rabacie pozycji, w groszach — z niej `lineTotal`. */
+    effectiveUnitPrice: number;
     lineTotal: number;
     lineCost: number | null;
     /** Stan magazynowy towaru (suma po magazynach) — null dla pozycji nietowarowych. */
@@ -965,32 +1177,25 @@ export interface OfferDetail {
   totals: OfferTotals;
 }
 
-function loadOfferSync(dbx: DbOrTx, id: number): OfferDetail {
-  const offer = dbx.select().from(schema.offers).where(eq(schema.offers.id, id)).all()[0];
-  if (!offer) throw new ApiError(404, "Nie znaleziono oferty");
+/** Dane sprzedawcy na dokument: spółka, „Wykonanie oferty”, stawka prowizji. */
+export interface SellerSnapshot {
+  company: {
+    name: string;
+    fullName: string | null;
+    nip: string | null;
+    regon: string | null;
+    krs: string | null;
+    address: string | null;
+    postalCode: string | null;
+    city: string | null;
+  } | null;
+  preparedBy: string | null;
+  preparedByPublic: string | null;
+  salesCommissionPct: number | null;
+}
 
-  const sections = dbx
-    .select()
-    .from(schema.offerSections)
-    .where(eq(schema.offerSections.offerId, id))
-    .orderBy(asc(schema.offerSections.position), asc(schema.offerSections.id))
-    .all();
-
-  const items = dbx
-    .select()
-    .from(schema.offerItems)
-    .where(eq(schema.offerItems.offerId, id))
-    .orderBy(asc(schema.offerItems.position), asc(schema.offerItems.id))
-    .all();
-
-  const texts = dbx
-    .select()
-    .from(schema.offerTextBlocks)
-    .where(eq(schema.offerTextBlocks.offerId, id))
-    .orderBy(asc(schema.offerTextBlocks.position), asc(schema.offerTextBlocks.id))
-    .all();
-
-  const { values } = getCompanyConfig();
+/** Bieżące dane sprzedawcy z kartotek (spółka, handlowiec, autor). */
+function sellerInfoSync(dbx: DbOrTx, offer: Pick<Offer, "salespersonId" | "createdBy" | "companyId">): SellerSnapshot {
   /*
    * Stawka prowizji jest w kartotece handlowca, nie na ofercie — bierzemy ją
    * przy odczycie, żeby zmiana stawki od razu przeliczała otwarte dokumenty
@@ -1030,6 +1235,117 @@ function loadOfferSync(dbx: DbOrTx, id: number): OfferDetail {
   // zniknęło, a handlowca nie ma, lepiej pominąć linię niż pokazać e-mail
   // z sesji — na zewnątrz to nie jest „ślad", tylko wyciek.
   const preparedByPublic = salespersonName ?? authorName;
+  const company = offer.companyId
+    ? dbx.select().from(schema.companies).where(eq(schema.companies.id, offer.companyId)).get()
+    : undefined;
+  return {
+    company: company
+      ? {
+          name: company.name,
+          fullName: company.fullName,
+          nip: company.nip,
+          regon: company.regon,
+          krs: company.krs,
+          address: company.address,
+          postalCode: company.postalCode,
+          city: company.city,
+        }
+      : null,
+    preparedBy,
+    preparedByPublic,
+    salesCommissionPct,
+  };
+}
+
+/** Pole dziennika, w którym trzymamy migawkę sprzedawcy (bez migracji — `activity_log`). */
+const SELLER_SNAPSHOT_FIELD = "seller_snapshot";
+/**
+ * R2 (retest 2026-11-28): osobna encja dziennika dla migawki. Żadna trasa czytająca
+ * `activity_log` (historia obiektu, szansy, wydarzenia, feed kalendarza, Kadry) nie
+ * wystawia tego typu, a wpis nie ma `objectId` — więc stawka prowizji (pole kosztowe)
+ * nie wycieka przez historię obiektu. Czyta go wyłącznie `readSellerSnapshotSync`.
+ */
+const SELLER_SNAPSHOT_ENTITY = "offer_snapshot";
+
+/**
+ * O9: zapis migawki przy wysyłce. Trzymamy ją w `activity_log` (JSON w `new_value`),
+ * bo nowa kolumna wymaga migracji — docelowo kolumna `offers.seller_snapshot`
+ * (patrz docs/BUGHUNT-2026-11-28-OFERTY.md, „Naprawy — backend”). Stawka prowizji
+ * zostaje w migawce: prowizja wysłanej oferty (widok wewnętrzny z kluczem kosztów)
+ * liczy się stawką z chwili wysłania — ale wpis jest niewidoczny dla tras dziennika (R2).
+ */
+function writeSellerSnapshotSync(tx: Tx, offer: Offer, user: ReturnType<typeof getUser> | null) {
+  logActivity(tx, {
+    entityType: SELLER_SNAPSHOT_ENTITY,
+    entityId: offer.id,
+    objectId: null,
+    user,
+    action: "updated",
+    field: SELLER_SNAPSHOT_FIELD,
+    newValue: JSON.stringify(sellerInfoSync(tx, offer)),
+    summary: `Zapisano dane sprzedawcy na wysłanej ofercie ${offer.number}`,
+  });
+}
+
+function readSellerSnapshotSync(dbx: DbOrTx, offerId: number): SellerSnapshot | null {
+  const row = dbx
+    .select({ v: schema.activityLog.newValue })
+    .from(schema.activityLog)
+    .where(
+      and(
+        // Wpisy sprzed R2 (entity „offer”) istnieją tylko w kopiach testowych — czytamy oba.
+        inArray(schema.activityLog.entityType, [SELLER_SNAPSHOT_ENTITY, "offer"]),
+        eq(schema.activityLog.entityId, offerId),
+        eq(schema.activityLog.field, SELLER_SNAPSHOT_FIELD)
+      )
+    )
+    .orderBy(desc(schema.activityLog.id))
+    .limit(1)
+    .get();
+  if (!row?.v) return null;
+  try {
+    const parsed = JSON.parse(row.v) as SellerSnapshot;
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function loadOfferSync(dbx: DbOrTx, id: number): OfferDetail {
+  const offer = dbx.select().from(schema.offers).where(eq(schema.offers.id, id)).all()[0];
+  if (!offer) throw new ApiError(404, "Nie znaleziono oferty");
+
+  const sections = dbx
+    .select()
+    .from(schema.offerSections)
+    .where(eq(schema.offerSections.offerId, id))
+    .orderBy(asc(schema.offerSections.position), asc(schema.offerSections.id))
+    .all();
+
+  const items = dbx
+    .select()
+    .from(schema.offerItems)
+    .where(eq(schema.offerItems.offerId, id))
+    .orderBy(asc(schema.offerItems.position), asc(schema.offerItems.id))
+    .all();
+
+  const texts = dbx
+    .select()
+    .from(schema.offerTextBlocks)
+    .where(eq(schema.offerTextBlocks.offerId, id))
+    .orderBy(asc(schema.offerTextBlocks.position), asc(schema.offerTextBlocks.id))
+    .all();
+
+  const { values } = getCompanyConfig();
+  /*
+   * O9: oferta wysłana/zamknięta bierze dane sprzedawcy z MIGAWKI z chwili wysłania
+   * (spółka, „Wykonanie oferty”, stawka prowizji) — papier u klienta da się odtworzyć
+   * także po zmianie adresu spółki albo handlowca. Oferty wysłane przed tą zmianą
+   * migawki nie mają i czytają dane na żywo, jak dotąd.
+   */
+  const sellerSnapshot = FROZEN_STATUSES.includes(offer.status) ? readSellerSnapshotSync(dbx, offer.id) : null;
+  const seller = sellerSnapshot ?? sellerInfoSync(dbx, offer);
+  const { salesCommissionPct, preparedBy, preparedByPublic } = seller;
   const totals = computeOffer(
     offer,
     sections,
@@ -1055,13 +1371,17 @@ function loadOfferSync(dbx: DbOrTx, id: number): OfferDetail {
   }
   const source = priceSourceSync(dbx, values.warehouseMarkup);
 
+  const family = familyRowsSync(dbx, offer.number);
+  const supersededBy = supersededByOf(offer, family);
+  const familyAccepted = familyAcceptedOf(offer, family);
+
   // Szansa stojąca za ofertą — tytuł na etykietę pickera, etap na podpowiedź
   // „oznacz jako wygraną" po akceptacji.
   const leadRow =
     offer.leadId == null
       ? null
       : dbx
-          .select({ title: schema.leads.title, stage: schema.leads.stage })
+          .select({ title: schema.leads.title, stage: schema.leads.stage, deletedAt: schema.leads.deletedAt })
           .from(schema.leads)
           .where(eq(schema.leads.id, offer.leadId))
           .all()[0] ?? null;
@@ -1069,7 +1389,14 @@ function loadOfferSync(dbx: DbOrTx, id: number): OfferDetail {
   return {
     offer: {
       ...offer,
-      status: effectiveStatus(offer, todayISO()),
+      status: effectiveStatus(offer, todayISO(), supersededBy),
+      supersededBy,
+      familyAccepted,
+      leadInTrash: !!leadRow?.deletedAt,
+      // O9: migawka sprzedawcy bez stawki prowizji (ta jest liczbą wewnętrzną).
+      sellerSnapshot: sellerSnapshot
+        ? { company: sellerSnapshot.company, preparedBy: sellerSnapshot.preparedBy, preparedByPublic: sellerSnapshot.preparedByPublic }
+        : null,
       leaseMonthsEffective:
         offer.leaseMode === "y1" ? 12 : offer.leaseMode === "y2" ? 24 : offer.leaseMonths,
       preparedBy,
@@ -1084,7 +1411,9 @@ function loadOfferSync(dbx: DbOrTx, id: number): OfferDetail {
       const current = source.price(it.source, refId);
       return {
         ...it,
-        lineTotal: round2(it.qty * it.unitPrice * (1 - it.discountPct / 100)),
+        // O14: jedna formuła z offer-calc — cena po rabacie w groszach × ilość.
+        effectiveUnitPrice: effectiveUnitPrice(it),
+        lineTotal: lineTotal(it),
         lineCost: it.unitCost === null ? null : round2(it.qty * it.unitCost),
         stock: it.warehouseItemId !== null ? stockByItem.get(it.warehouseItemId) ?? 0 : null,
         priceDrift:
@@ -1685,6 +2014,9 @@ app.delete("/texts/:id{[0-9]+}", async (c) =>
  *
  * Jawny `null` nadal CZYŚCI pole; to inna intencja niż pominięcie.
  */
+/** O15: sufit procentu rocznego dzierżawy (fabrycznie 117%). */
+const MAX_LEASE_ANNUAL_RATE = 500;
+
 function parseOfferHead(
   body: Record<string, unknown>,
   current?: Offer
@@ -1715,6 +2047,9 @@ function parseOfferHead(
   );
   if (leaseMode === "custom" && !leaseMonths)
     throw new ApiError(400, "Dzierżawa „własny okres” wymaga liczby miesięcy");
+  // O15: te same granice, co czas kontraktu (1–120 mies.) — 100 000 miesięcy dawało horyzont marży 8333 lat.
+  if (leaseMonths != null && leaseMonths > MAX_CONTRACT_MONTHS)
+    throw new ApiError(400, `Okres dzierżawy: 1–${MAX_CONTRACT_MONTHS} miesięcy`);
 
   /*
    * Procent dzierżawy: gdy włączamy dzierżawę, a nikt nie podał stawki, bierzemy
@@ -1731,6 +2066,9 @@ function parseOfferHead(
     leaseMode !== "none" && (rateFromBody === null || rateFromBody === 0)
       ? getCompanyConfig().values.leaseAnnualRate
       : rateFromBody;
+  // O15: sufit procentu rocznego (domyślnie 117%; 1e9% to literówka, nie oferta).
+  if (has("leaseAnnualRate") && leaseAnnualRate != null && leaseAnnualRate > MAX_LEASE_ANNUAL_RATE)
+    throw new ApiError(400, `Procent dzierżawy nie może przekraczać ${MAX_LEASE_ANNUAL_RATE}% rocznie`);
 
   return {
     date,
@@ -1876,6 +2214,24 @@ app.get("/", async (c) =>
       : [];
     const { values } = getCompanyConfig();
     const today = todayISO();
+    // O1: rodziny wersji z CAŁEJ tabeli (lista bywa przefiltrowana, a nowsza wersja
+    // może nie przejść filtra) — małe kolumny, jedno zapytanie.
+    const families = new Map<string, FamilyRow[]>();
+    for (const f of db
+      .select({
+        id: schema.offers.id,
+        number: schema.offers.number,
+        version: schema.offers.version,
+        status: schema.offers.status,
+        orderId: schema.offers.orderId,
+      })
+      .from(schema.offers)
+      .all()) {
+      const k = familyBase(f.number);
+      const arr = families.get(k);
+      if (arr) arr.push(f);
+      else families.set(k, [f]);
+    }
 
     /*
      * NAZWY, NIE IDENTYFIKATORY. Lista pokazuje handlowca i autora dokumentu,
@@ -1919,9 +2275,11 @@ app.get("/", async (c) =>
     const data = rows.map((r) => {
       const sections = allSections.filter((s) => s.offerId === r.id);
       const items = allItems.filter((i) => i.offerId === r.id);
+      const supersededBy = supersededByOf(r, families.get(familyBase(r.number)) ?? []);
       return {
         ...r,
-        status: effectiveStatus(r, today),
+        status: effectiveStatus(r, today, supersededBy),
+        supersededBy,
         scope: scopeOf(r, sections, items),
         salespersonName:
           r.salespersonId === null ? null : salesById.get(r.salespersonId) ?? null,
@@ -2046,9 +2404,24 @@ app.put("/:id{[0-9]+}", async (c) => {
     const updated = db.transaction((tx) => {
       const before = tx.select().from(schema.offers).where(eq(schema.offers.id, id)).all()[0];
       if (!before) throw new ApiError(404, "Nie znaleziono oferty");
-      assertEditable(before);
+      /*
+       * R5 (retest 2026-11-28): szkic przypięty do szansy z kosza da się ODPIĄĆ
+       * (`leadId: null`) — inaczej zostawał zamrożony do czasu przywrócenia cudzej szansy.
+       * Każda inna zmiana takiej oferty nadal → 409 LEAD_IN_TRASH (O6).
+       */
+      const unlinking = before.leadId != null && body.leadId !== undefined && (body.leadId === null || body.leadId === "");
+      assertEditable(before, tx, { allowTrashedLead: unlinking });
       // Nagłówek scalamy z ISTNIEJĄCYM rekordem — pominięte pole zostaje.
       const head = parseOfferHead(body, before);
+      // R5: przepięcie NA szansę z kosza — 400, jak na nieistniejącą (POST po cichu pomija link).
+      if (head.leadId != null && head.leadId !== before.leadId) {
+        const target = tx
+          .select({ deletedAt: schema.leads.deletedAt })
+          .from(schema.leads)
+          .where(eq(schema.leads.id, head.leadId))
+          .get();
+        if (target?.deletedAt) throw new ApiError(400, `Szansa #${head.leadId} jest w koszu — nie można do niej podpiąć oferty`);
+      }
       if (isLeadMode(getUser(c), true) && head.leadId == null) {
         throw new ApiError(400, "Oferta z karty szansy musi zostać przy szansie");
       }
@@ -2056,9 +2429,21 @@ app.put("/:id{[0-9]+}", async (c) => {
       assertOfferRefsReachable(c, body, head, before);
       // D-3 (R3): przepięcie na (inną) szansę — tylko oferta tego samego klienta.
       if (head.leadId != null && head.leadId !== before.leadId) assertOfferClientMatchesLead(tx, head, head.leadId);
+      /*
+       * O11: numer idzie za datą — szkic przeniesiony na inny miesiąc dostaje numer
+       * z tego miesiąca. Tylko samodzielny szkic (bez wersji): wersje noszą numer
+       * rodziny niezależnie od daty (nowa wersja ma dzisiejszą datę, O4).
+       */
+      let renumbered: string | null = null;
+      if (head.date && head.date.slice(0, 7) !== before.date.slice(0, 7)) {
+        const family = familyRowsSync(tx, before.number);
+        if (before.number === familyBase(before.number) && family.length === 1) {
+          renumbered = nextOfferNumberSync(tx, head.date);
+        }
+      }
       const offer = tx
         .update(schema.offers)
-        .set({ ...head, updatedAt: new Date().toISOString() })
+        .set({ ...head, ...(renumbered ? { number: renumbered } : {}), updatedAt: new Date().toISOString() })
         .where(eq(schema.offers.id, id))
         .returning()
         .get();
@@ -2081,6 +2466,18 @@ app.put("/:id{[0-9]+}", async (c) => {
           "leaseIncludeLabour",
         ],
       });
+      if (renumbered)
+        logActivity(tx, {
+          entityType: "offer",
+          entityId: id,
+          objectId: offer.objectId,
+          user: getUser(c),
+          action: "updated",
+          field: "number",
+          oldValue: before.number,
+          newValue: renumbered,
+          summary: `Zmiana daty na inny miesiąc: numer ${before.number} → ${renumbered}`,
+        });
       // Oferta przepięta na (inną) szansę — ta sama reguła auto-przesunięcia, co przy tworzeniu.
       if (offer.leadId != null && offer.leadId !== before.leadId && mayAdvanceLead(getUser(c), offer.leadId)) {
         autoAdvanceToOffer(tx, offer.leadId, getUser(c));
@@ -2104,7 +2501,7 @@ app.delete("/:id{[0-9]+}", async (c) =>
        * nikt nie powiąże ze źródłem (magazynier może go zatwierdzić i zdjąć
        * stany pod nieistniejącą ofertę). Kasuje się wyłącznie szkice.
        */
-      assertEditable(offer);
+      assertEditable(offer, tx);
       // Sekcje i pozycje lecą kaskadą (ON DELETE CASCADE w schemacie).
       tx.delete(schema.offers).where(eq(schema.offers.id, id)).run();
       logActivity(tx, {
@@ -2131,16 +2528,45 @@ app.post("/:id{[0-9]+}/version", async (c) =>
     const created = db.transaction((tx) => {
       const src = tx.select().from(schema.offers).where(eq(schema.offers.id, id)).all()[0];
       if (!src) throw new ApiError(404, "Nie znaleziono oferty");
+      // O6: oferta szansy z kosza jest tylko do odczytu — także nowa wersja.
+      assertLeadNotTrashed(tx, src);
 
-      // Wersje liczymy od korzenia rodziny, nie od kopiowanej oferty — inaczej
-      // dwie wersje zrobione z tej samej „w2" dostałyby ten sam numer „w3".
-      const rootId = src.parentId ?? src.id;
-      const family = tx
-        .select()
-        .from(schema.offers)
-        .where(eq(schema.offers.parentId, rootId))
-        .all();
-      const maxVersion = family.reduce((m, o) => Math.max(m, o.version), 1);
+      /*
+       * Wersje liczymy po NUMERZE rodziny (O5), nie po `parent_id`: po usunięciu
+       * szkicu-korzenia `parent_id` wersji jest NULL, a numer bazowy zostaje.
+       * Inaczej dwie wersje zrobione z tej samej „w2" (albo z osieroconej „w2")
+       * dostałyby ten sam numer i UNIQUE kończył się 500.
+       */
+      const family = familyRowsSync(tx, src.number);
+      /*
+       * O16 + O1: w rodzinie może być najwyżej JEDEN szkic. Podwójne kliknięcie
+       * „Nowa wersja” robiło w2 i w3; drugi szkic obok pierwszego to dwie
+       * równoległe wersje dokumentu. Transakcja jest synchroniczna, więc drugie
+       * z równoczesnych żądań widzi już szkic pierwszego.
+       */
+      const draft = family.find((o) => o.status === "draft");
+      if (draft)
+        throw new GateError(
+          409,
+          draft.id === src.id
+            ? `Oferta ${src.number} jest szkicem — popraw ją bezpośrednio, nowa wersja nie jest potrzebna`
+            : `W tej rodzinie jest już szkic ${draft.number} — edytuj go zamiast tworzyć kolejną wersję`,
+          { code: "OFFER_FAMILY_HAS_DRAFT", draftId: draft.id, draftNumber: draft.number }
+        );
+      const maxVersion = family.reduce((m, o) => Math.max(m, o.version, versionOfNumber(o.number)), 1);
+      // Korzeń rodziny: oferta o numerze bazowym, jeśli jeszcze istnieje.
+      const root = family.find((o) => o.number === familyBase(src.number));
+      const rootId = root?.id ?? src.id;
+
+      /*
+       * O4: nowa wersja to NOWY dokument — dzisiejsza data i ten sam OKRES ważności,
+       * co poprzednio (np. 30 dni). Kopiowanie dat robiło z wersji przeterminowanej
+       * oferty dokument „po terminie” od pierwszej chwili.
+       */
+      const today = todayISO();
+      const validDays =
+        src.validUntil && src.date && src.validUntil >= src.date ? daysBetweenISO(src.date, src.validUntil) : null;
+      const newValidUntil = validDays === null ? null : addDaysISO(today, validDays);
 
       const offer = tx
         .insert(schema.offers)
@@ -2150,6 +2576,8 @@ app.post("/:id{[0-9]+}/version", async (c) =>
           parentId: rootId,
           version: maxVersion + 1,
           number: versionNumber(src.number, maxVersion + 1),
+          date: today,
+          validUntil: newValidUntil,
           status: "draft",
           sentAt: null,
           orderId: null,
@@ -2232,15 +2660,22 @@ app.post("/:id{[0-9]+}/version", async (c) =>
   })
 );
 
+/** Domyślna ważność oferty wysyłanej bez terminu (O13). */
+const DEFAULT_VALIDITY_DAYS = 30;
+
 /** Wysłanie: zapisuje datę i ZAMRAŻA dokument. */
 app.post("/:id{[0-9]+}/send", async (c) =>
   guard(c, () => {
     const id = requireId(c.req.param("id"), "identyfikator oferty");
+    let defaultedValidity: string | null = null;
     const updated = db.transaction((tx) => {
       const offer = tx.select().from(schema.offers).where(eq(schema.offers.id, id)).all()[0];
       if (!offer) throw new ApiError(404, "Nie znaleziono oferty");
       if (offer.status !== "draft")
         throw new ApiError(409, `Ofertę można wysłać tylko ze szkicu (jest: ${offer.status})`);
+
+      // O6: oferta szansy z kosza — tylko do odczytu.
+      assertLeadNotTrashed(tx, offer);
 
       const items = tx
         .select()
@@ -2250,12 +2685,44 @@ app.post("/:id{[0-9]+}/send", async (c) =>
       if (items.length === 0)
         throw new ApiError(400, "Pusta oferta — dodaj przynajmniej jedną pozycję");
 
+      // O2: ilości niepodzielne PRZED wysłaniem — po wysyłce dokumentu nie da się poprawić.
+      const sections = tx.select().from(schema.offerSections).where(eq(schema.offerSections.offerId, id)).all();
+      const byId = new Map(sections.map((s) => [s.id, s] as const));
+      assertWholeQtySync(
+        tx,
+        items.filter((i) => {
+          const sec = byId.get(i.sectionId);
+          return !!sec && (!sec.variantGroup || sec.variantSelected);
+        })
+      );
+
+      /*
+       * O13: minimum dokumentu dla klienta — komu i za ile. Brak terminu ważności
+       * nie blokuje (dopisujemy domyślne 30 dni i mówimy o tym), bo dokument bez
+       * terminu i tak nie powinien wyjść, a to jedyne pole z rozsądnym domyślnym.
+       */
+      const problems: string[] = [];
+      if (!offer.clientName.trim() && offer.contractorId == null) problems.push("brak klienta (nazwa albo kontrahent z kartoteki)");
+      const totals = computeOffer(offer, sections, items);
+      if (!(totals.oneTimePayable > 0 || totals.monthlyTotal > 0))
+        problems.push("kwota oferty to 0,00 zł — uzupełnij ceny pozycji");
+      if (problems.length)
+        throw new GateError(400, `Oferty nie da się wysłać: ${problems.join("; ")}`, {
+          code: "OFFER_SEND_INCOMPLETE",
+          problems,
+        });
+      const today = todayISO();
+      const validUntil = offer.validUntil ?? addDaysISO(today > offer.date ? today : offer.date, DEFAULT_VALIDITY_DAYS);
+      defaultedValidity = offer.validUntil == null ? validUntil : null;
+
       const next = tx
         .update(schema.offers)
-        .set({ status: "sent", sentAt: todayISO(), updatedAt: new Date().toISOString() })
+        .set({ status: "sent", sentAt: today, validUntil, updatedAt: new Date().toISOString() })
         .where(eq(schema.offers.id, id))
         .returning()
         .get();
+      // O9: migawka danych sprzedawcy w chwili wysłania (spółka, „Wykonanie oferty”).
+      writeSellerSnapshotSync(tx, next, getUser(c));
       logActivity(tx, {
         entityType: "offer",
         entityId: id,
@@ -2269,7 +2736,12 @@ app.post("/:id{[0-9]+}/send", async (c) =>
       });
       return next;
     });
-    return respond(c, loadOfferSync(db, updated.id), "Oferta oznaczona jako wysłana");
+    return respond(
+      c,
+      loadOfferSync(db, updated.id),
+      "Oferta oznaczona jako wysłana" +
+        (defaultedValidity ? ` — bez terminu ważności, ustawiono ${DEFAULT_VALIDITY_DAYS} dni (do ${defaultedValidity})` : "")
+    );
   })
 );
 
@@ -2321,7 +2793,7 @@ app.post("/:id{[0-9]+}/reject", async (c) =>
 function loadEditableOfferSync(tx: Tx, id: number): Offer {
   const offer = tx.select().from(schema.offers).where(eq(schema.offers.id, id)).all()[0];
   if (!offer) throw new ApiError(404, "Nie znaleziono oferty");
-  assertEditable(offer);
+  assertEditable(offer, tx);
   return offer;
 }
 
@@ -2379,6 +2851,8 @@ app.post("/:id{[0-9]+}/sections", async (c) => {
             `Brak ceny w kartotece: ${expanded.missingPrices.join(", ")} — uzupełnij ją przed dodaniem pakietu`
           );
         drafts = expanded.drafts;
+        // O2: pakiet z `qtyRound: none` potrafi dać 1,5 szt — mówimy o tym przy dodaniu.
+        assertWholeQtySync(tx, drafts);
       }
 
       /*
@@ -2458,7 +2932,7 @@ app.put("/:id{[0-9]+}/sections/:sid{[0-9]+}", async (c) => {
     const offerId = requireId(c.req.param("id"), "identyfikator oferty");
     const sid = requireId(c.req.param("sid"), "identyfikator sekcji");
     db.transaction((tx) => {
-      loadEditableOfferSync(tx, offerId);
+      const offer = loadEditableOfferSync(tx, offerId);
       const section = tx
         .select()
         .from(schema.offerSections)
@@ -2533,6 +3007,23 @@ app.put("/:id{[0-9]+}/sections/:sid{[0-9]+}", async (c) => {
           .set({ variantSelected: true })
           .where(eq(schema.offerSections.id, sid))
           .run();
+      }
+      // O18: zmiana sekcji (tytuł, opcja, wariant) zmienia kwotę dokumentu — ślad w dzienniku.
+      const after = tx.select().from(schema.offerSections).where(eq(schema.offerSections.id, sid)).get();
+      if (after) {
+        const changed = (["title", "category", "isOptional", "variantGroup", "variantSelected", "notes"] as const)
+          .filter((k) => after[k] !== section[k])
+          .map((k) => `${SECTION_FIELD_LABELS[k]}: ${fmtLog(section[k])} → ${fmtLog(after[k])}`);
+        if (changed.length)
+          logActivity(tx, {
+            entityType: "offer",
+            entityId: offerId,
+            objectId: offer.objectId,
+            user: getUser(c),
+            action: "updated",
+            field: "section",
+            summary: `Zmieniono sekcję „${after.title}” w ofercie ${offer.number} (${changed.join(", ")})`,
+          });
       }
     });
     return respond(c, loadOfferSync(db, offerId), "Sekcja zapisana");
@@ -2637,6 +3128,7 @@ app.post("/:id{[0-9]+}/sections/:sid{[0-9]+}/reexpand", async (c) => {
           400,
           `Brak ceny w kartotece: ${expanded.missingPrices.join(", ")} — uzupełnij ją przed przeliczeniem`
         );
+      assertWholeQtySync(tx, expanded.drafts);
 
       tx.delete(schema.offerItems).where(eq(schema.offerItems.sectionId, sid)).run();
       expanded.drafts.forEach((d) => {
@@ -2905,15 +3397,45 @@ app.post("/:id{[0-9]+}/texts/reorder", async (c) => {
 // POZYCJE
 // ---------------------------------------------------------------------------
 
+/** Etykiety pól do opisu zmian w dzienniku (O18). */
+const ITEM_FIELD_LABELS = {
+  name: "nazwa",
+  unit: "j.m.",
+  qty: "ilość",
+  kind: "rodzaj",
+  billing: "rozliczenie",
+  unitPrice: "cena",
+  discountPct: "rabat %",
+  isOptional: "opcja",
+} as const;
+
+const SECTION_FIELD_LABELS = {
+  title: "tytuł",
+  category: "kategoria",
+  isOptional: "opcjonalna",
+  variantGroup: "grupa wariantów",
+  variantSelected: "wybrany wariant",
+  notes: "uwagi",
+} as const;
+
+/** Wartość do opisu w dzienniku: liczby z przecinkiem, bool po polsku, pusto = „—”. */
+function fmtLog(v: unknown): string {
+  if (v === null || v === undefined || v === "") return "—";
+  if (typeof v === "boolean") return v ? "tak" : "nie";
+  if (typeof v === "number") return String(v).replace(".", ",");
+  return String(v);
+}
+
 app.post("/:id{[0-9]+}/items", async (c) => {
   const body = await readBody(c);
   return guard(c, () => {
     const offerId = requireId(c.req.param("id"), "identyfikator oferty");
     const sectionId = optId(body.sectionId, "identyfikator sekcji");
     if (sectionId === null) throw new ApiError(400, "Wskaż sekcję, do której trafia pozycja");
+    const costsAllowed = canSeeCosts(c);
 
     db.transaction((tx) => {
-      loadEditableOfferSync(tx, offerId);
+      const offer = loadEditableOfferSync(tx, offerId);
       const section = tx
         .select()
         .from(schema.offerSections)
@@ -2937,6 +3459,9 @@ app.post("/:id{[0-9]+}/items", async (c) => {
 
       const name = str(body.name) || label?.name || "";
       if (!name) throw new ApiError(400, "Pozycja musi mieć nazwę");
+      const qty = qtyNum(body.qty, "Ilość", 1) ?? 1;
+      // O2: ilość niepodzielna sprawdzana przy zapisie, nie dopiero przy akceptacji.
+      assertWholeQtySync(tx, [{ name, qty, source, warehouseItemId }]);
 
       const count = tx
         .select()
@@ -2944,7 +3469,7 @@ app.post("/:id{[0-9]+}/items", async (c) => {
         .where(eq(schema.offerItems.offerId, offerId))
         .all().length;
 
-      tx.insert(schema.offerItems)
+      const inserted = tx.insert(schema.offerItems)
         .values({
           offerId,
           sectionId,
@@ -2954,12 +3479,13 @@ app.post("/:id{[0-9]+}/items", async (c) => {
           serviceId,
           name,
           unit: str(body.unit) || label?.unit || "szt",
-          qty: qtyNum(body.qty, "Ilość", 1) ?? 1,
+          qty,
           kind: oneOf(body.kind, OFFER_ITEM_KINDS, "material"),
           billing: oneOf(body.billing, OFFER_ITEM_BILLINGS, "one_time"),
           // Domyślnie ceny z kartoteki; jawnie podane w body mają pierwszeństwo.
+          // O12: koszt z ciała tylko od konta, które koszty WIDZI — inaczej kartoteka.
           unitCost:
-            body.unitCost === undefined ? src.cost(source, refId) : num(body.unitCost, "Koszt"),
+            body.unitCost === undefined || !costsAllowed ? src.cost(source, refId) : num(body.unitCost, "Koszt"),
           unitPrice:
             body.unitPrice === undefined
               ? src.price(source, refId) ?? 0
@@ -2967,7 +3493,18 @@ app.post("/:id{[0-9]+}/items", async (c) => {
           discountPct: pct(body.discountPct, "Rabat pozycji"),
           isOptional: Boolean(body.isOptional),
         })
-        .run();
+        .returning()
+        .get();
+      // O18: ślad dodania pozycji (kto, co, za ile).
+      logActivity(tx, {
+        entityType: "offer",
+        entityId: offerId,
+        objectId: offer.objectId,
+        user: getUser(c),
+        action: "updated",
+        field: "item",
+        summary: `Dodano pozycję „${inserted.name}” (${fmtLog(inserted.qty)} ${inserted.unit} × ${fmtLog(inserted.unitPrice)} zł) do oferty ${offer.number}`,
+      });
     });
 
     return respond(c, loadOfferSync(db, offerId), "Pozycja dodana", 201);
@@ -2979,25 +3516,30 @@ app.put("/:id{[0-9]+}/items/:iid{[0-9]+}", async (c) => {
   return guard(c, () => {
     const offerId = requireId(c.req.param("id"), "identyfikator oferty");
     const iid = requireId(c.req.param("iid"), "identyfikator pozycji");
+    const costsAllowed = canSeeCosts(c);
     db.transaction((tx) => {
-      loadEditableOfferSync(tx, offerId);
+      const offer = loadEditableOfferSync(tx, offerId);
       const item = tx
         .select()
         .from(schema.offerItems)
         .where(and(eq(schema.offerItems.id, iid), eq(schema.offerItems.offerId, offerId)))
         .all()[0];
       if (!item) throw new ApiError(404, "Nie znaleziono pozycji");
+      const nextQty = body.qty === undefined ? item.qty : qtyNum(body.qty, "Ilość", item.qty) ?? item.qty;
+      // O2: ilość niepodzielna — przy zapisie, z nazwą pozycji.
+      assertWholeQtySync(tx, [{ ...item, qty: nextQty }]);
 
       tx.update(schema.offerItems)
         .set({
           name: body.name === undefined ? item.name : str(body.name) || item.name,
           unit: body.unit === undefined ? item.unit : str(body.unit) || item.unit,
-          qty: body.qty === undefined ? item.qty : qtyNum(body.qty, "Ilość", item.qty) ?? item.qty,
+          qty: nextQty,
           kind: oneOf(body.kind, OFFER_ITEM_KINDS, item.kind),
           billing: oneOf(body.billing, OFFER_ITEM_BILLINGS, item.billing),
           // `null` czyści koszt („nieznany”); pominięte pole nic nie zmienia.
+          // O12: konto bez klucza kosztów nie zmienia kosztu (pole ignorowane).
           unitCost:
-            body.unitCost === undefined
+            body.unitCost === undefined || !costsAllowed
               ? item.unitCost
               : body.unitCost === null
                 ? null
@@ -3015,6 +3557,26 @@ app.put("/:id{[0-9]+}/items/:iid{[0-9]+}", async (c) => {
         })
         .where(eq(schema.offerItems.id, iid))
         .run();
+      // O18: zmiany pozycji w dzienniku — pole po polu, tylko to, co się zmieniło.
+      const after = tx.select().from(schema.offerItems).where(eq(schema.offerItems.id, iid)).get();
+      if (after) {
+        const keys = (["name", "unit", "qty", "kind", "billing", "unitPrice", "discountPct", "isOptional"] as const).filter(
+          (k) => after[k] !== item[k]
+        );
+        const parts = keys.map((k) => `${ITEM_FIELD_LABELS[k]}: ${fmtLog(item[k])} → ${fmtLog(after[k])}`);
+        // Koszt — bez kwot w opisie (dziennik czytają też konta bez klucza kosztów).
+        if (after.unitCost !== item.unitCost) parts.push("koszt jedn. zmieniony");
+        if (parts.length)
+          logActivity(tx, {
+            entityType: "offer",
+            entityId: offerId,
+            objectId: offer.objectId,
+            user: getUser(c),
+            action: "updated",
+            field: "item",
+            summary: `Zmieniono pozycję „${after.name}” w ofercie ${offer.number} (${parts.join(", ")})`,
+          });
+      }
     });
     return respond(c, loadOfferSync(db, offerId), "Pozycja zapisana");
   });
@@ -3025,7 +3587,7 @@ app.delete("/:id{[0-9]+}/items/:iid{[0-9]+}", async (c) =>
     const offerId = requireId(c.req.param("id"), "identyfikator oferty");
     const iid = requireId(c.req.param("iid"), "identyfikator pozycji");
     db.transaction((tx) => {
-      loadEditableOfferSync(tx, offerId);
+      const offer = loadEditableOfferSync(tx, offerId);
       const item = tx
         .select()
         .from(schema.offerItems)
@@ -3033,6 +3595,16 @@ app.delete("/:id{[0-9]+}/items/:iid{[0-9]+}", async (c) =>
         .all()[0];
       if (!item) throw new ApiError(404, "Nie znaleziono pozycji");
       tx.delete(schema.offerItems).where(eq(schema.offerItems.id, iid)).run();
+      // O18: ślad po usunięciu pozycji.
+      logActivity(tx, {
+        entityType: "offer",
+        entityId: offerId,
+        objectId: offer.objectId,
+        user: getUser(c),
+        action: "updated",
+        field: "item",
+        summary: `Usunięto pozycję „${item.name}” (${fmtLog(item.qty)} ${item.unit} × ${fmtLog(item.unitPrice)} zł) z oferty ${offer.number}`,
+      });
     });
     return respond(c, loadOfferSync(db, offerId), "Pozycja usunięta");
   })
@@ -3349,7 +3921,7 @@ interface OfferAcceptRefs {
   lead: typeof schema.leads.$inferSelect | null;
   contractorId: number | null;
   objectId: number | null;
-  blocker: { status: 400 | 409; message: string } | null;
+  blocker: { status: 400 | 409; message: string; payload?: Record<string, unknown> } | null;
 }
 
 function offerAcceptRefsSync(dbx: DbOrTx, offer: Offer): OfferAcceptRefs {
@@ -3365,6 +3937,15 @@ function offerAcceptRefsSync(dbx: DbOrTx, offer: Offer): OfferAcceptRefs {
   const objectId = lead?.objectId ?? (offerObjectFits ? offer.objectId : null) ?? null;
 
   let blocker: OfferAcceptRefs["blocker"] = null;
+  // O6: szansa w koszu — ani zlecenie z zakładki Ofert, ani „przez kartę” (karta jest w koszu).
+  if (row?.deletedAt) {
+    return {
+      lead: null,
+      contractorId,
+      objectId,
+      blocker: { status: 409, message: trashedLeadMessage(row.id), payload: { code: LEAD_IN_TRASH } },
+    };
+  }
   if (lead) {
     /*
      * Faza 1, pkt 4: oferta z szansy NIE zakłada zlecenia akceptacją. Wygrana i
@@ -3373,6 +3954,8 @@ function offerAcceptRefsSync(dbx: DbOrTx, offer: Offer): OfferAcceptRefs {
      * równoległej drogi do zlecenia (decyzja właściciela 2026-11-26).
      */
     blocker = { status: 409, message: WIN_FROM_LEAD };
+  } else if ((blocker = familyBlockerOf(dbx, offer))) {
+    // O1: rodzina wersji — zastąpiona albo już zaakceptowana wersja.
   } else if (contractorId == null) {
     blocker = {
       status: 400,
@@ -3383,6 +3966,64 @@ function offerAcceptRefsSync(dbx: DbOrTx, offer: Offer): OfferAcceptRefs {
   return { lead, contractorId, objectId, blocker };
 }
 
+
+function familyBlockerOf(dbx: DbOrTx, offer: Offer): OfferAcceptRefs["blocker"] {
+  const e = familyAcceptBlocker(dbx, offer);
+  return e ? { status: 409, message: e.message, payload: e.payload } : null;
+}
+
+/**
+ * O2 (bughunt 2026-11-28): ilość TOWARU w jednostce niepodzielnej (szt, kpl, para,
+ * op… — `INTEGER_UNITS` w warehouse.ts) musi być całkowita. Ta reguła blokowała
+ * szkic WZ dopiero przy akceptacji (500, oferta już u klienta); teraz pilnujemy jej
+ * przy zapisie pozycji, rozwijaniu pakietu, wysyłce i akceptacji. Liczy się
+ * jednostka z KARTOTEKI towaru, bo to ją sprawdza magazyn.
+ */
+function assertWholeQtySync(
+  dbx: DbOrTx,
+  items: { id?: number; name: string; qty: number; source: OfferItemSource; warehouseItemId: number | null }[]
+) {
+  for (const it of items) {
+    if (it.source !== "warehouse" || it.warehouseItemId == null || Number.isInteger(it.qty)) continue;
+    const w = dbx
+      .select({ unit: schema.warehouseItems.unit })
+      .from(schema.warehouseItems)
+      .where(eq(schema.warehouseItems.id, it.warehouseItemId))
+      .get();
+    if (!w || !isIntegerUnit(w.unit)) continue;
+    throw new GateError(
+      400,
+      `Pozycja „${it.name}”: ilość w jednostce „${w.unit}” musi być liczbą całkowitą (podano ${String(it.qty).replace(".", ",")})`,
+      { code: "OFFER_QTY_NOT_INTEGER", ...(it.id != null ? { itemId: it.id } : {}) }
+    );
+  }
+}
+
+/**
+ * R7 (retest 2026-11-28): oferta Z PROJEKTU rozwija pakiet automatycznie (ilość z liczby
+ * kamer × mnożnik), więc ułamek w jednostce niepodzielnej (0,5 kpl × 55 kamer = 27,5 kpl)
+ * nie jest pomyłką handlowca, którą trzeba odrzucić, tylko wynikiem mnożnika. Zaokrąglamy
+ * w GÓRĘ do całości (towaru nie da się wydać pół sztuki, a niedobór wyszedłby przy montażu)
+ * i mówimy o tym w `warnings` z wyliczoną wartością — inaczej oferta powstawała, a błąd
+ * wychodził dopiero przy wysyłce (400 `OFFER_QTY_NOT_INTEGER`). Jednostka = jednostka
+ * towaru z kartoteki (draft ma ją z `priceSource.label`), reguła jak w `assertWholeQtySync`.
+ * Ręczne dodanie pakietu (`POST /:id/sections`) dalej odrzuca ułamek — tam handlowiec
+ * wpisał parametr i może go poprawić.
+ */
+export function roundUpProjectDraftQtys<
+  D extends { name: string; qty: number; unit: string; source: OfferItemSource; warehouseItemId: number | null }
+>(drafts: D[], warnings: string[]): D[] {
+  return drafts.map((d) => {
+    if (d.source !== "warehouse" || d.warehouseItemId == null || !isIntegerUnit(d.unit)) return d;
+    const q = Math.round(d.qty * 1e6) / 1e6;
+    if (Number.isInteger(q)) return q === d.qty ? d : { ...d, qty: q };
+    const up = Math.ceil(q);
+    warnings.push(
+      `Pozycja „${d.name}”: z pakietu wyszło ${String(q).replace(".", ",")} ${d.unit} — zaokrąglono w górę do ${up} ${d.unit} (towar w „${d.unit}” jest niepodzielny)`
+    );
+    return { ...d, qty: up };
+  });
+}
 
 /**
  * Wspólny koniec akceptacji oferty: SZKIC WZ z pozycjami sprzętowymi (do zatwierdzenia
@@ -3407,6 +4048,13 @@ export function acceptOfferWithOrderSync(
 ): { docId: number | null; shippableCount: number } {
   const { offer, sections, items, user, objectId } = p;
   const id = offer.id;
+  /*
+   * O1: w jednej rodzinie wersji jedna akceptacja i jedno zlecenie — także przy
+   * wygranej z karty szansy. Sprawdzenie w transakcji wołającego (synchronicznej).
+   */
+  // R1 (retest 2026-11-28): pełne sprawdzenie rodziny — także „zastąpiona” (wcześniej tylko akceptacja).
+  assertOfferFamilyAcceptableSync(tx, offer);
+
   // --- Szkic WZ ---
   // Tylko sprzęt z magazynu; robocizna i abonament nie mają czego wydawać.
   // Pomijamy pozycje opcjonalne i niewybrane warianty — do klienta jedzie
@@ -3425,6 +4073,8 @@ export function acceptOfferWithOrderSync(
       countedSectionIds.has(i.sectionId) &&
       i.qty > 0
   );
+  // O2: ilości niepodzielne — czytelny 400 z nazwą pozycji zamiast błędu z magazynu.
+  assertWholeQtySync(tx, shippable);
 
   /*
    * Towar ZARCHIWIZOWANY przechodzi przez `validateDocRefsSync` (ono
@@ -3544,6 +4194,11 @@ app.post("/:id{[0-9]+}/accept", async (c) => {
             ? "Najpierw wyślij ofertę do klienta"
             : `Oferta ${offer.number} jest już zamknięta (${offer.status})`
         );
+      // O1: zastąpiona wersja / rodzina z akceptacją — przed „po terminie”, bo mówi więcej.
+      if (offer.leadId == null) {
+        const fam = familyAcceptBlocker(tx, offer);
+        if (fam) throw fam;
+      }
       // `expired` nie jest zapisywane w bazie, tylko wyliczane — sprawdzamy je
       // osobno, inaczej dałoby się zaakceptować dokument po terminie ważności.
       if (effectiveStatus(offer, todayISO()) === "expired")
@@ -3572,7 +4227,10 @@ app.post("/:id{[0-9]+}/accept", async (c) => {
        * jako wygraną” jest tym, co handlowiec ma usłyszeć jako pierwsze.
        */
       const refs = offerAcceptRefsSync(tx, offer);
-      if (refs.blocker) throw new ApiError(refs.blocker.status, refs.blocker.message);
+      if (refs.blocker) {
+        if (refs.blocker.payload) throw new GateError(refs.blocker.status, refs.blocker.message, refs.blocker.payload);
+        throw new ApiError(refs.blocker.status, refs.blocker.message);
+      }
       const openLead = refs.lead;
       const contractorId = refs.contractorId;
       const objectId = refs.objectId;
@@ -3874,7 +4532,8 @@ app.post("/from-monitoring/:projectId{[0-9]+}", async (c) => {
             400,
             `Brak ceny w kartotece: ${expanded.missingPrices.join(", ")} — uzupełnij ją przed wyceną projektu`
           );
-        const drafts = expanded.drafts;
+        // R7: ułamek w jednostce niepodzielnej → w górę do całości + ostrzeżenie.
+        const drafts = roundUpProjectDraftQtys(expanded.drafts, warnings);
 
         const section = tx
           .insert(schema.offerSections)
@@ -3996,6 +4655,19 @@ app.post("/:id{[0-9]+}/share", (c) => {
     );
   }
 
+  // O1: wersji zastąpionej nowszą nie udostępniamy — klient dostałby nieaktualne ceny.
+  const sup = supersededByOf(offer, familyRowsSync(db, offer.number));
+  if (sup) {
+    return c.json(
+      {
+        success: false,
+        code: "OFFER_SUPERSEDED",
+        error: `Oferta ${offer.number} została zastąpiona wersją ${sup.number} — udostępnij najnowszą wersję`,
+      },
+      409
+    );
+  }
+
   const token = offer.shareToken ?? randomBytes(24).toString("hex");
   if (!offer.shareToken) {
     db.update(schema.offers).set({ shareToken: token }).where(eq(schema.offers.id, id)).run();
@@ -4075,6 +4747,8 @@ export interface PublicOfferDetail {
     discountPct: number;
     isOptional: boolean;
     billing: OfferItemBilling;
+    /** O14: cena po rabacie pozycji w groszach — z niej `lineTotal`. */
+    effectiveUnitPrice: number;
     lineTotal: number;
   }[];
   texts: { title: string; body: string }[];
@@ -4139,10 +4813,25 @@ offersPublicRoutes.get("/public-offer/:token", (c) => {
   if (offer.status === "draft" || offer.status === "rejected") {
     return c.json<ApiResponse<null>>({ success: false, error: "Nie znaleziono oferty" }, 404);
   }
+  /*
+   * O1: link do wersji ZASTĄPIONEJ nowszą — klient ma zobaczyć, że dokument jest
+   * nieaktualny, a nie stare ceny. 410 (Gone) bez pozycji i kwot; tokenu nowszej
+   * wersji nie zdradzamy (handlowiec wyśle nowy link świadomie).
+   */
+  if (offer.status === "superseded") {
+    return c.json(
+      {
+        success: false,
+        code: "OFFER_SUPERSEDED",
+        error: `Ta oferta (${offer.number}) została zastąpiona nowszą wersją — poproś handlowca o aktualny dokument`,
+        data: { number: offer.number },
+      },
+      410
+    );
+  }
 
-  const company = offer.companyId
-    ? db.select().from(schema.companies).where(eq(schema.companies.id, offer.companyId)).get()
-    : undefined;
+  // O9: spółka z migawki z chwili wysłania, a bez niej (stara oferta) — z kartoteki.
+  const company = offer.sellerSnapshot?.company ?? sellerInfoSync(db, offer).company;
 
   /*
    * Warianty rozstrzygamy PO STRONIE SERWERA. Gdyby filtrował tylko front,
@@ -4198,6 +4887,7 @@ offersPublicRoutes.get("/public-offer/:token", (c) => {
         discountPct: i.discountPct,
         isOptional: i.isOptional,
         billing: i.billing,
+        effectiveUnitPrice: i.effectiveUnitPrice,
         lineTotal: i.lineTotal,
       })),
     texts: detail.texts.map((t) => ({ title: t.title, body: t.body })),

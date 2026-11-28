@@ -40,14 +40,16 @@ import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { leadProjectsApi, type CalendarEvent, type LeadDetail, type LeadProjectRequest, type LeadStage, type ReadinessItem } from "@/lib/api";
 import { EVENT_TYPE_META, parseLocal, parseTimestamp, pluralPl, toDateStr } from "@/lib/calendar-labels";
+import { STAGE_GUIDE } from "./LeadHeader";
 import { LEAD_SERVICE_META, LEAD_STAGE_META } from "@/lib/sales-labels";
 import { STAGE_INDEX } from "@/lib/leadReadiness";
 import { formatNIP } from "@/lib/nip";
+import { serviceLabel } from "@/lib/serviceRegistry";
 import { cn, formatDate, installationTypeLabels, joinAddress } from "@/lib/utils";
 import { markActivityDone, moveActivityToDay, type ActivityGroup } from "./ActivityList";
 import { LeadDialog } from "./LeadDialog";
 import { ReadinessField } from "./ReadinessField";
-import { pickNextStep, useLeadEventDialog, useLeadEvents } from "./LeadHistory";
+import { Composer, pickNextStep, useLeadEventDialog, useLeadEvents } from "./LeadHistory";
 import { useLeadStageMove } from "./useLeadStageMove";
 
 // ---------------------------------------------------------------------------
@@ -134,7 +136,7 @@ function ownRequirements(lead: LeadDetail, target: LeadStage): ReqRow[] {
     case "kontakt":
       return [
         { key: "contact", label: "Osoba kontaktowa", value: c ? [personName(c), c.phone ?? c.email].filter(Boolean).join(", ") : null },
-        { key: "services", label: "Usługi", value: lead.services.map((s) => LEAD_SERVICE_META[s]?.label ?? s).join(", ") || null },
+        { key: "services", label: "Usługi", value: lead.services.map((s) => LEAD_SERVICE_META[s]?.label ?? serviceLabel(s)).join(", ") || null },
       ];
     case "wizja":
       if (kind === "rozbudowa" && lead.objectId == null) return [{ key: "objectId", label: "Obiekt z kartoteki", value: null }];
@@ -191,21 +193,28 @@ export function LeadNowPanel({
   canEdit,
   onChanged,
   onAddExternalOffer,
+  onWin,
 }: {
   lead: LeadDetail;
   canEdit: boolean;
   onChanged: () => void;
   /** Paczka D: „Mam ofertę z V-Tools” przy braku oferty (okno trzyma strona). Brak = wyłącznik. */
   onAddExternalOffer?: () => void;
+  /** Układ v2: „Wygrana — utwórz zlecenie” z ostatniego kroku listy (ten sam arkusz co akcja główna). */
+  onWin?: () => void;
 }) {
   const navigate = useNavigate();
-  const { buckets, loading, refresh } = useLeadEvents(lead);
-  const changed = () => {
+  const { buckets, events, loading, refresh } = useLeadEvents(lead);
+  /** Układ v2: krótkie potwierdzenie „co się zmieniło i co dalej” po wykonaniu kroku. */
+  const [flash, setFlash] = useState<string | null>(null);
+  const changed = (msg?: string) => {
     void refresh();
     onChanged();
+    if (msg) setFlash(msg);
   };
-  const dlg = useLeadEventDialog(lead, canEdit, changed);
+  const dlg = useLeadEventDialog(lead, canEdit, () => changed());
   const [editOpen, setEditOpen] = useState(false);
+  const [plannedOpen, setPlannedOpen] = useState(false);
   const newOffer = () => navigate(`/handlowy/leady/${lead.id}/oferta/nowa`);
   const onAction = (kind: "createOffer" | "edit") => (kind === "createOffer" ? newOffer() : setEditOpen(true));
   const stageMove = useLeadStageMove({
@@ -217,14 +226,31 @@ export function LeadNowPanel({
     onAction: (_l, kind) => onAction(kind),
   });
 
-  // Prośba o projekt (pas informacji) — jedno lekkie zapytanie, odświeżane z kartą.
+  // Zmiana etapu (z panelu, paska etapu albo „Przenieś do…”) — potwierdzenie z opisem nowego etapu.
+  const [seenStage, setSeenStage] = useState(lead.stage);
+  if (seenStage !== lead.stage) {
+    setSeenStage(lead.stage);
+    setFlash(`Szansa jest teraz na etapie „${LEAD_STAGE_META[lead.stage]?.label ?? lead.stage}”. ${STAGE_GUIDE[lead.stage].what}`);
+  }
+  useEffect(() => {
+    if (!flash) return;
+    const t = window.setTimeout(() => setFlash(null), 9000);
+    return () => window.clearTimeout(t);
+  }, [flash]);
+
+  // Prośba o projekt (pas informacji) i liczba projektów (krok „projekt kamer”) — jedno lekkie zapytanie.
   const [projectReq, setRequest] = useState<LeadProjectRequest | null>(null);
+  const [projectCount, setProjectCount] = useState(0);
   useEffect(() => {
     let alive = true;
     if (lead.stage === "wygrany" || lead.stage === "przegrany") return;
     leadProjectsApi
       .list(lead.id)
-      .then((r) => alive && setRequest(r.data?.request ?? null))
+      .then((r) => {
+        if (!alive) return;
+        setRequest(r.data?.request ?? null);
+        setProjectCount(r.data?.projects.length ?? 0);
+      })
       .catch(() => alive && setRequest(null));
     return () => {
       alive = false;
@@ -243,13 +269,28 @@ export function LeadNowPanel({
     return (own.find((c) => c.isPrimary) ?? own[0] ?? site)?.phone ?? lead.prospectPhone ?? (withPhone.find((c) => c.isPrimary) ?? withPhone[0])?.phone ?? null;
   }, [lead]);
 
+  /** Kolejne zaplanowane (poza „Następnym krokiem”) — osiągalne bez rozwijania Historii. */
+  const others = useMemo(() => {
+    const rows: { ev: CalendarEvent; group: ActivityGroup }[] = [
+      ...buckets.overdue.map((ev) => ({ ev, group: "overdue" as const })),
+      ...buckets.today.map((ev) => ({ ev, group: "today" as const })),
+      ...buckets.upcoming.map((ev) => ({ ev, group: "upcoming" as const })),
+    ];
+    return rows.filter((r) => r.ev.id !== next?.ev.id);
+  }, [buckets, next?.ev.id]);
+
   // --- pas informacji ---
   const notes: { key: string; tone: "red" | "amber" | "info"; icon: typeof Info; text: ReactNode }[] = [];
   if (lead.stage === "wygrany" && lead.orderId == null && lead.kind !== "odnowienie") {
     notes.push({ key: "resume", tone: "amber", icon: Trophy, text: "Szansa wygrana, ale zlecenie nie powstało — „Dokończ zlecenie” wypełni je z oferty i szansy." });
   }
   if (!closed && buckets.overdue.length > 1) {
-    notes.push({ key: "overdue", tone: "red", icon: AlertTriangle, text: `${pluralPl(buckets.overdue.length, "zaległa aktywność", "zaległe aktywności", "zaległych aktywności")} — najstarsza wyżej, pozostałe w Historii.` });
+    notes.push({
+      key: "overdue",
+      tone: "red",
+      icon: AlertTriangle,
+      text: `${pluralPl(buckets.overdue.length, "zaległa aktywność", "zaległe aktywności", "zaległych aktywności")} — najstarsza wyżej, pozostałe pod „Kolejne zaplanowane”.`,
+    });
   }
   if (!closed && lead.rotting && lead.rotReason === "idle") {
     notes.push({ key: "rot", tone: "amber", icon: Clock, text: "Długo bez kontaktu z klientem — czas się odezwać." });
@@ -284,11 +325,12 @@ export function LeadNowPanel({
     } else {
       const open = lead.offers.filter((o) => o.status === "draft" || o.status === "sent").length + vtOpen.length;
       const parts = [
+        "powstanie zlecenie dla biura",
         open > 1 ? `pozostałe otwarte oferty (${open - 1}) zamkną się same` : null,
         !lead.contractorId ? "klient trafi do kartoteki" : null,
-        lead.objectId == null ? `obiekt „${lead.plannedObjectName || lead.title}” powstanie razem ze zleceniem` : null,
+        lead.objectId == null ? `obiekt „${lead.plannedObjectName || lead.title}” trafi do kartoteki` : null,
       ].filter(Boolean);
-      if (parts.length) notes.push({ key: "win", tone: "info", icon: Info, text: `Przy wygranej ${parts.join(", ")}.` });
+      notes.push({ key: "win", tone: "info", icon: Info, text: `Co się stanie przy wygranej: ${parts.join(", ")}.` });
     }
   }
 
@@ -306,6 +348,8 @@ export function LeadNowPanel({
             )}
             {/* `lead-rotting` — ID z listy audytu (testy/skrypty), na treści komunikatu o ciszy. */}
             <span className="min-w-0" data-testid={n.key === "rot" ? "lead-rotting" : undefined}>
+              {n.tone === "red" && <span className="sr-only">Pilne: </span>}
+              {n.tone === "amber" && <span className="sr-only">Uwaga: </span>}
               {n.text}
             </span>
           </li>
@@ -313,27 +357,160 @@ export function LeadNowPanel({
       </ul>
     ) : null;
 
+  const flashBar = flash ? (
+    <p
+      role="status"
+      className="flex items-start gap-2 border-b bg-emerald-50 px-4 py-2 text-sm text-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200"
+      data-testid="lead-now-flash"
+    >
+      <Check className="mt-0.5 h-4 w-4 shrink-0" aria-hidden />
+      <span className="min-w-0 flex-1">{flash}</span>
+      <button type="button" className="shrink-0 text-xs underline underline-offset-2 opacity-80 hover:opacity-100" onClick={() => setFlash(null)}>
+        OK
+      </button>
+    </p>
+  ) : null;
+
+  const composer = canEdit ? (
+    <Composer
+      lead={lead}
+      compact
+      onSaved={(planNext) => {
+        changed(planNext ? "Zapisano w historii. Zaplanuj teraz następny krok — okno już się otwiera." : "Zapisano w historii szansy.");
+        if (planNext) dlg.plan();
+      }}
+    />
+  ) : null;
+
   /*
    * Stany zamknięte: panel zwija się do minimum. Datę, powód i notatkę przegranej
    * oraz zlecenie wygranej pokazuje rząd faktów nagłówka (Paczka A) — tu zostaje
-   * tylko pas informacji (np. „zlecenie nie powstało”), a bez niego nic.
+   * pas informacji (np. „zlecenie nie powstało”) i zwarta notatka (dopisanie po zamknięciu).
    */
   if (closed) {
-    if (!strip) return null;
+    if (!strip && !composer && !flashBar) return null;
     return (
       <Card className="overflow-hidden [&>ul]:border-t-0" data-testid="lead-now-panel" data-state={lead.stage}>
+        {flashBar}
         {strip}
+        {composer && <div className={cn("p-3", strip && "border-t")}>{composer}</div>}
+        {dlg.dialog}
       </Card>
     );
   }
 
+  /** Kroki-czynności (prowadzenie): rozmowa, wizja, projekt, wysłanie oferty — liczone z aktywności. */
+  const evs = (events ?? []).filter((e) => !e.deletedAt);
+  const lastTalk = evs
+    .filter((e) => e.status === "done" && (e.type === "telefon" || e.type === "spotkanie" || e.type === "email" || e.type === "wizja"))
+    .sort((a, b) => parseLocal(b.startAt).getTime() - parseLocal(a.startAt).getTime())[0];
+  const visit = evs.filter((e) => e.type === "wizja").sort((a, b) => parseLocal(b.startAt).getTime() - parseLocal(a.startAt).getTime())[0];
+  const draftOffer = lead.offers.find((o) => o.status === "draft") ?? null;
+  const hasSent =
+    lead.offers.some((o) => o.status === "sent" || o.status === "accepted") ||
+    (lead.externalOffers ?? []).some((o) => o.status === "sent" || o.status === "accepted");
+  const scrollTo = (testId: string, click?: string) => {
+    const el = document.querySelector(`[data-testid="${testId}"]`);
+    el?.scrollIntoView({ behavior: "smooth", block: "center" });
+    if (click) (document.querySelector(`[data-testid="${click}"]`) as HTMLButtonElement | null)?.click();
+  };
+
+  const activitySteps: GuideStep[] = [];
+  const afterSteps: GuideStep[] = [];
+  if (lead.stage === "nowy") {
+    // Bez telefonu klienta najpierw brak „Telefon lub e-mail”, dopiero potem rozmowa.
+    (phone ? activitySteps : afterSteps).push({
+      key: "talk",
+      label: "Porozmawiaj z klientem",
+      done: !!lastTalk,
+      value: lastTalk ? `${EVENT_TYPE_META[lastTalk.type]?.label ?? "rozmowa"} ${shortDay(lastTalk.startAt)}` : null,
+      body: (
+        <div className="space-y-1.5">
+          {phone ? (
+            <Button asChild size="sm" variant="outline" className="h-10 md:h-8">
+              <a href={`tel:${phone.replace(/\s+/g, "")}`} data-testid="lead-guide-call">
+                <Phone className="mr-1.5 h-3.5 w-3.5" /> Zadzwoń: {phone}
+              </a>
+            </Button>
+          ) : (
+            canEdit && (
+              <Button size="sm" variant="outline" className="h-10 md:h-8" onClick={() => dlg.plan({ type: "telefon" })} data-testid="lead-guide-plan-call">
+                <CalendarPlus className="mr-1.5 h-3.5 w-3.5" /> Zaplanuj telefon
+              </Button>
+            )
+          )}
+          <p className="text-xs text-muted-foreground">Po rozmowie zapisz, co ustaliłeś — pole „Zapisz ustalenie” po lewej.</p>
+        </div>
+      ),
+    });
+  }
+  if (lead.stage === "kontakt") {
+    activitySteps.push({
+      key: "visit",
+      label: "Umów wizję lokalną na obiekcie",
+      done: !!visit,
+      value: visit ? `${visit.status === "done" ? "była" : "umówiona na"} ${shortDay(visit.startAt)}` : null,
+      body: canEdit ? (
+        <Button size="sm" variant="outline" className="h-10 md:h-8" onClick={() => dlg.plan({ type: "wizja" })} data-testid="lead-guide-plan-visit">
+          <MapPin className="mr-1.5 h-3.5 w-3.5" /> Umów wizję
+        </Button>
+      ) : null,
+    });
+  }
+  if (lead.stage === "wizja") {
+    activitySteps.push({
+      key: "visit-done",
+      label: "Wizja lokalna",
+      optional: true,
+      done: visit?.status === "done",
+      value: visit ? `${visit.status === "done" ? "była" : "umówiona na"} ${shortDay(visit.startAt)}` : null,
+      quick:
+        !visit && canEdit ? (
+          <button type="button" className={QUICK} onClick={() => dlg.plan({ type: "wizja" })} data-testid="lead-guide-plan-visit">
+            Umów wizję
+          </button>
+        ) : visit && visit.status !== "done" ? (
+          <span className="text-xs text-muted-foreground">umówiona na {shortDay(visit.startAt)} — po wizji kliknij „Zrobione”</span>
+        ) : undefined,
+    });
+    activitySteps.push({
+      key: "project",
+      label: "Projekt kamer na planie obiektu",
+      optional: true,
+      done: projectCount > 0 || request?.status === "pending",
+      value: projectCount > 0 ? pluralPl(projectCount, "projekt", "projekty", "projektów") : request?.status === "pending" ? "prośba wysłana do technika" : null,
+      quick: canEdit ? (
+        <button type="button" className={QUICK} onClick={() => scrollTo("lead-project", "lead-project-request")} data-testid="lead-guide-project">
+          Poproś technika o projekt
+        </button>
+      ) : undefined,
+    });
+  }
+  if (lead.stage === "oferta" && (lead.offers.length > 0 || (lead.externalOffers ?? []).length > 0)) {
+    afterSteps.push({
+      key: "send",
+      label: "Wyślij ofertę klientowi",
+      done: hasSent,
+      value: hasSent ? "wysłana" : null,
+      body: draftOffer ? (
+        <div className="space-y-1.5">
+          <Button size="sm" variant="outline" className="h-10 md:h-8" onClick={() => navigate(`/handlowy/leady/${lead.id}/oferta/${draftOffer.id}`)} data-testid="lead-guide-finish-offer">
+            Dokończ ofertę {draftOffer.number}
+          </Button>
+          <p className="text-xs text-muted-foreground">Gdy klient ją dostanie, w edytorze oferty oznacz ją jako wysłaną.</p>
+        </div>
+      ) : null,
+    });
+  }
+
   return (
     <Card className="overflow-hidden" data-testid="lead-now-panel" data-state="open">
-      <div className="grid md:grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)]">
-        {/* --- LEWA: następny krok --- */}
+      {flashBar}
+      <div className="grid md:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)]">
+        {/* --- LEWA: następny krok + kolejne zaplanowane + szybka notatka --- */}
         <section className="min-w-0 space-y-2 p-4" aria-label="Następny krok" data-testid="lead-now-next">
           <p className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-            <Clock className="h-3.5 w-3.5" aria-hidden /> Następny krok
+            <Clock className="h-3.5 w-3.5" aria-hidden /> Następny krok w kalendarzu
           </p>
           {loading ? (
             <p className="flex items-center gap-2 text-sm text-muted-foreground">
@@ -352,28 +529,75 @@ export function LeadNowPanel({
             <div className="space-y-2" data-testid="lead-no-next">
               <p className="flex items-center gap-2 text-base font-semibold">
                 <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-destructive" aria-hidden />
-                Brak następnego kroku
+                Nic nie jest zaplanowane
               </p>
-              <p className="text-xs text-muted-foreground">Każda otwarta szansa ma mieć zaplanowany krok.</p>
+              <p className="text-xs text-muted-foreground">Zaplanuj telefon, spotkanie albo wizję — wtedy szansa nie utknie, a termin trafi do kalendarza.</p>
               {canEdit && (
                 <Button size="sm" variant="outline" className="h-10 md:h-8" onClick={() => dlg.plan()} data-testid="lead-plan-next">
-                  <CalendarPlus className="mr-1.5 h-4 w-4" /> Zaplanuj
+                  <CalendarPlus className="mr-1.5 h-4 w-4" /> Zaplanuj następny krok
                 </Button>
               )}
             </div>
           )}
+
+          {others.length > 0 && (
+            <div>
+              <button
+                type="button"
+                onClick={() => setPlannedOpen((o) => !o)}
+                aria-expanded={plannedOpen}
+                className="flex min-h-[40px] items-center gap-1.5 text-left text-xs text-muted-foreground hover:text-foreground md:min-h-0"
+                data-testid="lead-now-planned-toggle"
+              >
+                {plannedOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                Kolejne zaplanowane: {others.length}
+                {others.some((o) => o.group === "overdue") && <span className="font-medium text-destructive">(w tym zaległe)</span>}
+              </button>
+              {plannedOpen && (
+                <ul className="mt-1 divide-y rounded-md border text-sm" data-testid="lead-now-planned-list">
+                  {others.map(({ ev, group }) => (
+                    <li key={ev.id}>
+                      <button
+                        type="button"
+                        onClick={() => dlg.openEvent(ev)}
+                        className="flex min-h-[40px] w-full items-baseline gap-2 px-2.5 py-1.5 text-left hover:bg-muted/50 md:min-h-0"
+                        data-testid={`lead-now-planned-${ev.id}`}
+                      >
+                        <span className="min-w-0 flex-1 truncate">{typedTitle(EVENT_TYPE_META[ev.type]?.label, ev.title)}</span>
+                        <span className={cn("shrink-0 text-xs tabular-nums", group === "overdue" ? "font-medium text-destructive" : "text-muted-foreground")}>
+                          {group === "overdue" ? "zaległe · " : ""}
+                          {shortDay(ev.startAt)}
+                        </span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {composer && (
+            <div className="space-y-1.5 border-t pt-3" data-testid="lead-now-composer">
+              <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Zapisz ustalenie</p>
+              {composer}
+            </div>
+          )}
         </section>
 
-        {/* --- PRAWA: braki do następnego etapu --- */}
-        <section className="min-w-0 border-t p-4 md:border-l md:border-t-0" aria-label="Wymagania etapu">
-          <Readiness
+        {/* --- PRAWA: co zrobić, żeby przejść dalej (kroki po kolei) --- */}
+        <section className="min-w-0 border-t p-4 md:border-l md:border-t-0" aria-label="Co zrobić, żeby przejść dalej">
+          <Guide
             lead={lead}
             canEdit={canEdit}
-            onChanged={onChanged}
+            onChanged={(msg) => changed(msg)}
             onAction={onAction}
             onAdvance={(s) => void stageMove.move(lead, s)}
             busy={stageMove.busy}
             onAddExternalOffer={onAddExternalOffer}
+            onWin={onWin}
+            before={activitySteps}
+            after={afterSteps}
+            hasSent={hasSent}
           />
           {stageMove.error && (
             <p className="mt-2 text-xs text-destructive" role="alert">
@@ -413,7 +637,8 @@ function NextStep({
   phone: string | null;
   canEdit: boolean;
   onOpen: () => void;
-  onChanged: () => void;
+  /** Po zapisie — z krótkim potwierdzeniem dla panelu „Teraz”. */
+  onChanged: (msg?: string) => void;
 }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -435,13 +660,13 @@ function NextStep({
     };
   }, [menu]);
 
-  const run = async (key: string, fn: () => Promise<unknown>) => {
+  const run = async (key: string, fn: () => Promise<unknown>, msg?: string) => {
     setBusy(key);
     setError(null);
     setMenu(false);
     try {
       await fn();
-      onChanged();
+      onChanged(msg);
     } catch (e) {
       setError(e instanceof Error && e.message ? e.message : "Nie udało się zapisać zmiany.");
     } finally {
@@ -495,7 +720,7 @@ function NextStep({
             variant="outline"
             className="h-10 md:h-8"
             disabled={!!busy}
-            onClick={() => void run("done", () => markActivityDone(ev))}
+            onClick={() => void run("done", () => markActivityDone(ev), `Oznaczono jako zrobione: „${ev.title}”. Jeśli trzeba, zaplanuj kolejny krok.`)}
             data-testid={`lead-next-done-${ev.id}`}
           >
             {busy === "done" ? <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" /> : <Check className="mr-1.5 h-3.5 w-3.5" />}
@@ -523,7 +748,7 @@ function NextStep({
                     type="button"
                     role="menuitem"
                     className="flex min-h-[44px] w-full items-center justify-between gap-2 rounded px-2 text-left hover:bg-muted md:min-h-[32px]"
-                    onClick={() => void run("move", () => moveActivityToDay(ev, o.day))}
+                    onClick={() => void run("move", () => moveActivityToDay(ev, o.day), `Przełożono „${ev.title}” na ${short(o.day)}.`)}
                     data-testid={`lead-next-postpone-${o.key}`}
                   >
                     {o.label}
@@ -558,7 +783,50 @@ function NextStep({
 
 // ---------------------------------------------------------------------------
 
-function Readiness({
+/** Mały link-przycisk przy kroku, który nie jest bieżący. */
+const QUICK =
+  "inline-flex min-h-[40px] shrink-0 items-center gap-1 text-xs font-medium text-primary hover:underline disabled:opacity-50 md:min-h-0";
+
+/** „1 gru” — krótki dzień do wartości kroku i listy zaplanowanych. */
+function shortDay(v: string): string {
+  const d = parseLocal(v);
+  return `${d.getDate()} ${MONTHS_GEN[d.getMonth()].slice(0, 3)}`;
+}
+
+/** Krok listy „Co zrobić, żeby przejść dalej”. */
+interface GuideStep {
+  key: string;
+  label: string;
+  /** Zrobione: co jest wpisane / kiedy. */
+  value?: string | null;
+  done: boolean;
+  /** Nie blokuje przejścia — nigdy nie jest „bieżący”, pokazany przygaszony z cichą akcją. */
+  optional?: boolean;
+  hint?: string | null;
+  /** Treść kroku bieżącego (pole do uzupełnienia, przycisk). */
+  body?: ReactNode;
+  /** Cicha akcja przy kroku niebieżącym (gdy nie ma — „Uzupełnij” rozwija `body`). */
+  quick?: ReactNode;
+  /** `data-testid` wiersza (braki z backendu: `lead-next-item-*`, spełnione: `lead-next-ok-*`). */
+  testId?: string;
+}
+
+/** Skutek przejścia do etapu — jedno zdanie przy „Gotowe — możesz przejść do…”. */
+function advanceEffect(target: LeadStage): string {
+  return `Po przejściu: ${STAGE_GUIDE[target].what.charAt(0).toLowerCase()}${STAGE_GUIDE[target].what.slice(1)}`;
+}
+
+/**
+ * „CO ZROBIĆ, ŻEBY PRZEJŚĆ DALEJ” (układ v2 — prowadzenie przez proces).
+ *
+ * Jedna ponumerowana lista w kolejności wykonywania: zrobione (✓, przygaszone, z wartością),
+ * bieżący krok (wyróżniony, z polem albo przyciskiem), kolejne (przygaszone, z cichym
+ * „Uzupełnij”). Kroki to: czynności etapu liczone z aktywności (rozmowa, wizja, projekt,
+ * wysłanie oferty — nie blokują, tylko prowadzą) + wymagania etapu z backendu
+ * (`lead.readiness` — czy brak jest spełniony, mówi WYŁĄCZNIE backend). Na końcu wyraźne
+ * „Gotowe — możesz przejść do: …” z akcją i jednym zdaniem o skutku.
+ */
+function Guide({
   lead,
   canEdit,
   onChanged,
@@ -566,30 +834,47 @@ function Readiness({
   onAdvance,
   busy,
   onAddExternalOffer,
+  onWin,
+  before,
+  after,
+  hasSent,
 }: {
   lead: LeadDetail;
   canEdit: boolean;
-  onChanged: () => void;
+  onChanged: (msg?: string) => void;
   onAction: (kind: "createOffer" | "edit") => void;
   onAdvance: (s: LeadStage) => void;
   busy: boolean;
   onAddExternalOffer?: () => void;
+  onWin?: () => void;
+  before: GuideStep[];
+  after: GuideStep[];
+  hasSent: boolean;
 }) {
   const r = lead.readiness ?? null;
   const [savedKeys, setSavedKeys] = useState<Set<string>>(new Set());
   const [fillOpen, setFillOpen] = useState(false);
+  const [activeKey, setActiveKey] = useState<string | null>(null);
   const [laterOpen, setLaterOpen] = useState(false);
   const [hintsOpen, setHintsOpen] = useState(false);
+  /*
+   * Braki uzupełnione w tej sesji, których backend już nie zwraca, a lustro „spełnionych”
+   * (`ownRequirements`) ich nie zna (np. rodzaj obiektu na etapie Negocjacje) — zostają na liście
+   * jako ✓, żeby krok nie znikał, a licznik „n z m” nie zmieniał mianownika. Reset przy zmianie etapu.
+   */
+  const [resolved, setResolved] = useState<{ stage: LeadStage; rows: Map<string, string> }>({ stage: lead.stage, rows: new Map() });
+  if (resolved.stage !== lead.stage) setResolved({ stage: lead.stage, rows: new Map() });
   // Nowe `readiness` z backendu zastępuje lokalne lustro zapisanych pól (jak w LeadNextPanel).
   const stamp = `${lead.updatedAt}|${r?.missing.map((m) => m.key).join(",") ?? ""}`;
   const [prevStamp, setPrevStamp] = useState(stamp);
   if (prevStamp !== stamp) {
     setPrevStamp(stamp);
     setSavedKeys(new Set());
+    setActiveKey(null);
   }
 
   if (!r || !r.nextStage) {
-    return <p className="text-sm text-muted-foreground">Brak danych o gotowości etapu.</p>;
+    return <p className="text-sm text-muted-foreground">Nie udało się sprawdzić, czego brakuje do następnego etapu — odśwież stronę.</p>;
   }
 
   const next = r.nextStage;
@@ -600,23 +885,13 @@ function Readiness({
   const complete = open.length === 0;
   const missingKeys = new Set(missing.map((m) => m.key));
   const contactMissing = missing.some((m) => m.where === "kontakt");
-  // Ciche wiersze: wymagania bieżącego i następnego etapu (wcześniejsze są za nami);
-  // przed wygraną — tylko lista „do zlecenia”.
+  // Spełnione: wymagania bieżącego i następnego etapu (wcześniejsze są za nami); przed wygraną — „do zlecenia”.
   const shownStages: LeadStage[] = toWin ? ["wygrany"] : lead.stage === next ? [next] : [lead.stage, next];
   const satisfied = shownStages.flatMap((s) => ownRequirements(lead, s)).filter(
     (row) => !missingKeys.has(row.key) && !(row.key === "contact" && contactMissing) && row.value != null
   );
   const hints = r.hints ?? [];
-  /*
-   * K10 (test 2026-11-28): licznik „n z m” liczy WIERSZE, które widać (braki + spełnione),
-   * a nie `r.total` z backendu — tamten liczy wymagania inaczej niż lista i mianownik
-   * skakał w trakcie uzupełniania („1 z 4” → „5 z 5” przy czterech wierszach).
-   */
-  const shownDone = satisfied.length + (missing.length - open.length);
-  const shownTotal = shownDone + open.length;
-  const shownPct = shownTotal > 0 ? Math.round((shownDone / shownTotal) * 100) : 100;
 
-  // Wymagania „na później” (do zlecenia), zanim szansa dojdzie do negocjacji.
   const laterCount = toWin ? 0 : Math.max(0, (r.blocked?.wygrany ?? 0) - missing.filter((m) => m.key !== "offer").length);
   const later = toWin ? [] : laterItems(lead);
 
@@ -624,177 +899,270 @@ function Readiness({
     complete && r.maxStage && r.maxStage !== "wygrany" && r.maxStage !== "przegrany" && STAGE_INDEX[r.maxStage] > STAGE_INDEX[next] ? r.maxStage : null;
   const advanceTo = jump ?? next;
 
-  const markSaved = (key: string) => {
+  const markSaved = (key: string, label: string) => {
     setSavedKeys((s) => new Set(s).add(key));
-    onChanged();
+    setResolved((r) => ({ stage: r.stage, rows: new Map(r.rows).set(key, label) }));
+    setActiveKey(null);
+    onChanged(`Zapisano: ${label}.`);
+  };
+
+  // --- kroki ---
+  const reqDone: GuideStep[] = satisfied.map((s) => ({ key: s.key, label: s.label, value: s.value, done: true, testId: `lead-next-ok-${s.key}` }));
+  const knownKeys = new Set([...satisfied.map((x) => x.key), ...missing.map((m) => m.key)]);
+  for (const [key, label] of resolved.rows) {
+    if (resolved.stage === lead.stage && !knownKeys.has(key)) reqDone.push({ key, label, value: "uzupełniono", done: true, testId: `lead-next-ok-${key}` });
+  }
+  const reqTodo: GuideStep[] = missing.map((m) => {
+    const ok = savedKeys.has(m.key);
+    return {
+      key: m.key,
+      label: m.label,
+      hint: m.hint ?? null,
+      done: ok,
+      testId: `lead-next-item-${m.key}`,
+      body: canEdit ? (
+        <div className="space-y-1.5">
+          <div className="max-w-md">
+            <ReadinessField item={m} lead={lead} mode="instant" onSaved={() => markSaved(m.key, m.label)} onAction={onAction} />
+          </div>
+          {/* Paczka D: oferta zrobiona w V-Tools to pełnoprawna alternatywa dla oferty z CRM. */}
+          {m.key === "offer" && onAddExternalOffer && (
+            <button
+              type="button"
+              onClick={onAddExternalOffer}
+              className="inline-flex min-h-[40px] items-center text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground md:min-h-0"
+              data-testid="lead-now-vtools"
+            >
+              Mam już ofertę z V-Tools — wpisz numer i kwoty
+            </button>
+          )}
+        </div>
+      ) : null,
+    };
+  });
+  const doneSteps = [...before.filter((s) => s.done), ...reqDone, ...after.filter((s) => s.done)];
+  const todoSteps = [...before.filter((s) => !s.done), ...reqTodo, ...after.filter((s) => !s.done)];
+  const firstTodo = todoSteps.find((s) => !s.optional && !s.done) ?? null;
+  const currentKey = activeKey && todoSteps.some((s) => s.key === activeKey && !s.done) ? activeKey : firstTodo?.key ?? null;
+  const required = [...doneSteps, ...todoSteps].filter((s) => !s.optional);
+  const doneCount = required.filter((s) => s.done).length;
+  const pct = required.length ? Math.round((doneCount / required.length) * 100) : 100;
+
+  // Na ofercie z wysłaną ofertą lista kończy się decyzją klienta, nie samym „Negocjacje”.
+  const awaitingDecision = lead.stage === "oferta" && hasSent && !toWin;
+
+  const row = (s: GuideStep, n: number) => {
+    const current = s.key === currentKey;
+    const showBody = !s.done && !!s.body && (current || fillOpen);
+    return (
+      <li
+        key={s.key}
+        className={cn("flex gap-2.5 rounded-md", current && "-mx-2 bg-primary/5 px-2 py-2 ring-1 ring-primary/20")}
+        data-testid={s.testId}
+        data-current={current ? "1" : undefined}
+        data-done={s.done ? "1" : undefined}
+      >
+        <span
+          className={cn(
+            "mt-px flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold tabular-nums",
+            s.done
+              ? "bg-emerald-600 text-white dark:bg-emerald-500"
+              : current
+                ? "bg-primary text-primary-foreground"
+                : "border border-muted-foreground/40 text-muted-foreground"
+          )}
+          aria-hidden
+        >
+          {s.done ? <Check className="h-3 w-3" /> : n}
+        </span>
+        <div className="min-w-0 flex-1 space-y-1.5">
+          <p className="flex flex-wrap items-baseline gap-x-2 text-sm">
+            <span className="sr-only">{s.done ? "Zrobione: " : current ? "Teraz: " : "Potem: "}</span>
+            <span className={cn(s.done ? "text-muted-foreground" : current ? "font-semibold" : "text-muted-foreground")}>{s.label}</span>
+            {s.optional && !s.done && <span className="text-[11px] text-muted-foreground">(nieobowiązkowe)</span>}
+            {s.done && s.value && (
+              <span className="ml-auto min-w-0 max-w-full truncate text-right text-foreground/80" title={s.value}>
+                {s.value}
+              </span>
+            )}
+            {!s.done && !current && (s.quick ?? (s.body && !fillOpen && canEdit ? (
+              <button type="button" className={cn(QUICK, "ml-auto")} onClick={() => setActiveKey(s.key)} data-testid={`lead-next-edit-${s.key}`}>
+                Uzupełnij
+              </button>
+            ) : null))}
+          </p>
+          {!s.done && current && s.hint && <p className="text-xs text-muted-foreground">{s.hint}</p>}
+          {!s.done && current && s.quick && <div>{s.quick}</div>}
+          {showBody && <div className={cn(!current && "pl-0")}>{s.body}</div>}
+        </div>
+      </li>
+    );
   };
 
   return (
-    <div className="space-y-2.5" data-testid="lead-next-panel" data-slot="lead-co-dalej">
+    <div className="space-y-3" data-testid="lead-next-panel" data-slot="lead-co-dalej">
       <div className="flex items-center justify-between gap-3">
         <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-          {toWin ? "Do zlecenia" : `Do etapu „${nextLabel}”`}
+          {toWin ? "Co zrobić, żeby utworzyć zlecenie" : `Co zrobić, żeby przejść do etapu „${nextLabel}”`}
         </p>
-        <span className="flex items-center gap-2 text-xs tabular-nums text-muted-foreground" data-testid="lead-next-progress">
-          {shownDone} z {shownTotal}
-          <span className="relative h-1.5 w-20 overflow-hidden rounded-full bg-muted" aria-hidden>
-            <span className={cn("absolute inset-y-0 left-0 rounded-full", complete ? "bg-emerald-500" : "bg-primary")} style={{ width: `${shownPct}%` }} />
+        <span className="flex shrink-0 items-center gap-2 text-xs tabular-nums text-muted-foreground" data-testid="lead-next-progress">
+          {doneCount} z {required.length} zrobione
+          <span className="relative hidden h-1.5 w-16 overflow-hidden rounded-full bg-muted sm:block" aria-hidden>
+            <span className={cn("absolute inset-y-0 left-0 rounded-full", complete ? "bg-emerald-500" : "bg-primary")} style={{ width: `${pct}%` }} />
           </span>
         </span>
       </div>
-
-      {complete && (
-        <p className="flex flex-wrap items-center gap-x-2 text-sm text-emerald-700 dark:text-emerald-400" data-testid="lead-next-complete">
-          <Check className="h-4 w-4" />
-          {toWin ? "Komplet do zlecenia." : `Komplet do „${LEAD_STAGE_META[advanceTo]?.label ?? advanceTo}”.`}
-          {!toWin && canEdit && (
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => onAdvance(advanceTo)}
-              className="inline-flex min-h-[40px] items-center gap-1 font-medium text-primary hover:underline disabled:opacity-50 md:min-h-0"
-              data-testid="lead-next-main"
-            >
-              Przejdź dalej <ArrowRight className="h-3.5 w-3.5" />
-            </button>
-          )}
-        </p>
-      )}
       {!complete && (
         <p className="sr-only" data-testid="lead-next-summary">
           Brakuje {open.length}
         </p>
       )}
 
-      {/* Braki: telefon — lista + „Uzupełnij (n)” rozwija edycję; desktop — edycja od razu. */}
-      {missing.length > 0 && (
-        <ul className="space-y-2.5" data-testid="lead-next-list">
-          {missing.map((m) => {
-            const ok = savedKeys.has(m.key);
-            return (
-              <li key={`${m.key}-${m.contactId ?? ""}`} className="space-y-1.5" data-testid={`lead-next-item-${m.key}`}>
-                <p className="flex items-start gap-2 text-sm">
-                  {ok ? (
-                    <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-600" aria-hidden />
-                  ) : (
-                    <span className="mt-1.5 h-2 w-2 shrink-0 rounded-full bg-destructive" aria-hidden />
-                  )}
-                  <span className="min-w-0">
-                    <span className={cn("font-semibold", ok && "text-muted-foreground line-through")}>{m.label}</span>
-                    {m.hint && <span className="ml-2 text-xs text-muted-foreground">{m.hint}</span>}
-                  </span>
-                </p>
-                {canEdit && !ok && (
-                  <div className={cn("pl-4", !fillOpen && "hidden md:block")}>
-                    <div className="max-w-md">
-                      <ReadinessField item={m} lead={lead} mode="instant" onSaved={() => markSaved(m.key)} onAction={onAction} />
-                    </div>
-                  </div>
-                )}
-                {/* Paczka D: ofertowanie w CRM ma alternatywę — oferta zrobiona w V-Tools (widoczne też na telefonie,
-                    gdzie „Zrób ofertę” jest w dolnym pasku). */}
-                {canEdit && !ok && m.key === "offer" && onAddExternalOffer && (
-                  <p className="pl-4">
-                    <button
-                      type="button"
-                      onClick={onAddExternalOffer}
-                      className="inline-flex min-h-[40px] items-center text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground md:min-h-0"
-                      data-testid="lead-now-vtools"
-                    >
-                      Mam już ofertę z V-Tools — wpisz numer i kwoty
-                    </button>
-                  </p>
-                )}
-              </li>
-            );
-          })}
-        </ul>
+      {doneSteps.length > 0 && (
+        <ol className="space-y-1.5" data-testid="lead-next-done-list">
+          {doneSteps.map((s, i) => row(s, i + 1))}
+        </ol>
       )}
-      {canEdit && open.length > 0 && !fillOpen && !open.every((m) => m.key === "offer" || m.action?.kind === "createOffer") && (
-        <Button size="sm" variant="outline" className="h-11 w-full md:hidden" onClick={() => setFillOpen(true)} data-testid="lead-next-fill">
-          Uzupełnij ({open.length})
+      {todoSteps.length > 0 && (
+        <ol className="space-y-1.5" data-testid={missing.length > 0 ? "lead-next-list" : "lead-guide-todo"}>
+          {todoSteps.map((s, i) => row(s, doneSteps.length + i + 1))}
+        </ol>
+      )}
+      {canEdit && open.length > 1 && !fillOpen && !open.every((m) => m.key === "offer" || m.action?.kind === "createOffer") && (
+        <Button size="sm" variant="ghost" className="h-10 w-full text-muted-foreground md:hidden" onClick={() => setFillOpen(true)} data-testid="lead-next-fill">
+          Pokaż wszystkie pola do uzupełnienia ({open.length})
         </Button>
       )}
 
-      {/* Spełnione — ciche wiersze z wartością. */}
-      {satisfied.length > 0 && (
-        <ul className="space-y-1" data-testid="lead-next-done-list">
-          {satisfied.map((s) => (
-            <li key={s.key} className="flex items-baseline gap-2 text-sm" data-testid={`lead-next-ok-${s.key}`}>
-              <span className="h-2 w-2 shrink-0 self-center rounded-full bg-emerald-500" aria-hidden />
-              <span className="text-muted-foreground">{s.label}</span>
-              <span className="ml-auto min-w-0 truncate text-right" title={s.value ?? undefined}>
-                {s.value}
-              </span>
-            </li>
-          ))}
-        </ul>
-      )}
-
-      {toWin && canEdit && (
-        <p className="text-xs text-muted-foreground" data-testid="lead-next-win-hint">
-          {complete ? "Wszystko gotowe — " : "Te pola uzupełnisz też w arkuszu — "}
-          „{lead.kind === "odnowienie" ? "Wygrana — zmień warunki" : "Wygrana — utwórz zlecenie"}” (główny przycisk karty).
-        </p>
-      )}
-
-      {/* Później, do zlecenia — zwinięte. */}
-      {laterCount > 0 && (
-        <div>
-          <button
-            type="button"
-            onClick={() => setLaterOpen((o) => !o)}
-            className="flex min-h-[40px] items-center gap-1.5 text-left text-xs text-muted-foreground hover:text-foreground md:min-h-0"
-            aria-expanded={laterOpen}
-            data-testid="lead-next-later-toggle"
-          >
-            {laterOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-            Później, do zlecenia: {polaPl(laterCount)} — część uzupełni się z oferty
-          </button>
-          {laterOpen && (
-            <ul className="mt-2 space-y-2.5 pl-5" data-testid="lead-next-later-list">
-              {later.length === 0 && <li className="text-xs text-muted-foreground">Uzupełnisz je po drodze, w kolejnych etapach.</li>}
-              {later.map((it) => (
-                <li key={it.key} className="space-y-1">
-                  <p className="text-sm">{it.label}</p>
-                  {canEdit && (
-                    <div className="max-w-md">
-                      <ReadinessField item={it} lead={lead} mode="instant" onSaved={() => onChanged()} onAction={onAction} />
-                    </div>
+      {/* --- Koniec listy: gotowe → przejście / decyzja klienta / wygrana --- */}
+      {complete && !firstTodo && (
+        <div className="rounded-md border border-emerald-600/30 bg-emerald-50/60 p-3 dark:bg-emerald-950/30" data-testid="lead-next-complete">
+          {toWin ? (
+            <>
+              <p className="flex items-center gap-2 text-sm font-semibold text-emerald-800 dark:text-emerald-300">
+                <Check className="h-4 w-4" /> Gotowe — wszystko do zlecenia jest uzupełnione.
+              </p>
+              {canEdit && (
+                <p className="mt-1 text-xs text-muted-foreground" data-testid="lead-next-win-hint">
+                  Wszystko gotowe — „{lead.kind === "odnowienie" ? "Wygrana — zmień warunki" : "Wygrana — utwórz zlecenie"}” (zielony przycisk na karcie
+                  {onWin ? " albo tutaj" : ""}).
+                </p>
+              )}
+              {canEdit && onWin && (
+                <Button size="sm" variant="outline" className="mt-2 h-10 border-emerald-600/50 md:h-8" onClick={onWin} data-testid="lead-guide-win">
+                  <Trophy className="mr-1.5 h-3.5 w-3.5 text-emerald-600" />
+                  {lead.kind === "odnowienie" ? "Wygrana — zmień warunki" : "Wygrana — utwórz zlecenie"}
+                </Button>
+              )}
+            </>
+          ) : awaitingDecision ? (
+            <>
+              <p className="text-sm font-semibold">Czekasz na decyzję klienta</p>
+              <ul className="mt-1 space-y-1 text-[13px] text-muted-foreground">
+                <li>
+                  Klient się zgodził → <span className="font-medium text-foreground">„Wygrana — utwórz zlecenie”</span> (zielony przycisk na karcie).
+                </li>
+                <li className="flex flex-wrap items-center gap-x-1.5">
+                  Chce rozmawiać o cenie lub zakresie →
+                  {canEdit ? (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onAdvance(advanceTo)}
+                      className="inline-flex min-h-[40px] items-center gap-1 font-medium text-primary hover:underline disabled:opacity-50 md:min-h-0"
+                      data-testid="lead-next-main"
+                    >
+                      przejdź do „{LEAD_STAGE_META[advanceTo]?.label ?? advanceTo}” <ArrowRight className="h-3.5 w-3.5" />
+                    </button>
+                  ) : (
+                    <span>etap „{LEAD_STAGE_META[advanceTo]?.label}”</span>
                   )}
                 </li>
-              ))}
-            </ul>
+                <li>Odmówił → „⋯ → Przegrana” (podasz powód).</li>
+              </ul>
+            </>
+          ) : (
+            <>
+              <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm font-semibold text-emerald-800 dark:text-emerald-300">
+                <Check className="h-4 w-4" /> Gotowe — możesz przejść do etapu „{LEAD_STAGE_META[advanceTo]?.label ?? advanceTo}”.
+              </p>
+              <p className="mt-0.5 text-xs text-muted-foreground">{advanceEffect(advanceTo)}</p>
+              {canEdit && (
+                <Button size="sm" variant="outline" className="mt-2 h-10 md:h-8" disabled={busy} onClick={() => onAdvance(advanceTo)} data-testid="lead-next-main">
+                  {busy && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
+                  Przejdź do „{LEAD_STAGE_META[advanceTo]?.label ?? advanceTo}” <ArrowRight className="ml-1 h-3.5 w-3.5" />
+                </Button>
+              )}
+            </>
           )}
         </div>
       )}
+      {toWin && !complete && canEdit && (
+        <p className="text-xs text-muted-foreground" data-testid="lead-next-win-hint">
+          Te pola uzupełnisz też w okienku wygranej — „{lead.kind === "odnowienie" ? "Wygrana — zmień warunki" : "Wygrana — utwórz zlecenie"}” (zielony przycisk na karcie).
+        </p>
+      )}
 
-      {hints.length > 0 && (
-        <div>
-          <button
-            type="button"
-            className="flex min-h-[40px] items-center gap-1.5 text-left text-xs text-muted-foreground hover:text-foreground md:min-h-0"
-            onClick={() => setHintsOpen((o) => !o)}
-            aria-expanded={hintsOpen}
-            data-testid="lead-next-hints-toggle"
-          >
-            {hintsOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-            <Lightbulb className="h-3.5 w-3.5" /> Warto uzupełnić ({hints.length}) — nie blokuje
-          </button>
-          {hintsOpen && (
-            <ul className="mt-2 space-y-2.5 pl-5">
-              {hints.map((h) => (
-                <li key={h.key} className="space-y-1">
-                  <p className="text-sm">{h.label}</p>
-                  {h.hint && <p className="text-[11px] text-muted-foreground">{h.hint}</p>}
-                  {canEdit && (
-                    <div className="max-w-md">
-                      <ReadinessField item={h} lead={lead} mode="instant" onSaved={() => onChanged()} onAction={onAction} />
-                    </div>
-                  )}
-                </li>
-              ))}
-            </ul>
+      {/* Nie blokuje przejścia — zwinięte, z tytułem mówiącym, co jest w środku. */}
+      {(laterCount > 0 || hints.length > 0) && (
+        <div className="space-y-1 border-t pt-2">
+          {laterCount > 0 && (
+            <div>
+              <button
+                type="button"
+                onClick={() => setLaterOpen((o) => !o)}
+                className="flex min-h-[40px] items-center gap-1.5 text-left text-xs text-muted-foreground hover:text-foreground md:min-h-0"
+                aria-expanded={laterOpen}
+                data-testid="lead-next-later-toggle"
+              >
+                {laterOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                Na później, do zlecenia: {polaPl(laterCount)} (nie blokuje; część przyjdzie z oferty)
+              </button>
+              {laterOpen && (
+                <ul className="mt-2 space-y-2.5 pl-5" data-testid="lead-next-later-list">
+                  {later.length === 0 && <li className="text-xs text-muted-foreground">Uzupełnisz je po drodze, w kolejnych etapach.</li>}
+                  {later.map((it) => (
+                    <li key={it.key} className="space-y-1">
+                      <p className="text-sm">{it.label}</p>
+                      {canEdit && (
+                        <div className="max-w-md">
+                          <ReadinessField item={it} lead={lead} mode="instant" onSaved={() => onChanged(`Zapisano: ${it.label}.`)} onAction={onAction} />
+                        </div>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+          {hints.length > 0 && (
+            <div>
+              <button
+                type="button"
+                className="flex min-h-[40px] items-center gap-1.5 text-left text-xs text-muted-foreground hover:text-foreground md:min-h-0"
+                onClick={() => setHintsOpen((o) => !o)}
+                aria-expanded={hintsOpen}
+                data-testid="lead-next-hints-toggle"
+              >
+                {hintsOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+                <Lightbulb className="h-3.5 w-3.5" /> Dobrze uzupełnić: {hints.map((h) => h.label.toLocaleLowerCase("pl")).join(", ")} (nie blokuje)
+              </button>
+              {hintsOpen && (
+                <ul className="mt-2 space-y-2.5 pl-5">
+                  {hints.map((h) => (
+                    <li key={h.key} className="space-y-1">
+                      <p className="text-sm">{h.label}</p>
+                      {h.hint && <p className="text-[11px] text-muted-foreground">{h.hint}</p>}
+                      {canEdit && (
+                        <div className="max-w-md">
+                          <ReadinessField item={h} lead={lead} mode="instant" onSaved={() => onChanged(`Zapisano: ${h.label}.`)} onAction={onAction} />
+                        </div>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
           )}
         </div>
       )}

@@ -58,7 +58,8 @@ import {
 import { fmtRelative, fmtTimestamp, pillClass } from "@/lib/calendar-labels";
 // Definicja marży mieszka w magazynie (tam się liczy) — oferta ma mówić to samo.
 import { MARGIN_HELP } from "@/components/warehouse/warehouseShared";
-import { cn } from "@/lib/utils";
+import { cn, todayIsoLocal } from "@/lib/utils";
+import { fieldToNum, isNumFieldValid } from "@/components/kadry/shared";
 import { OfferEditor } from "@/components/offers/OfferEditor";
 import { PackageEditor } from "@/components/offers/PackageEditor";
 import { TextEditor } from "@/components/offers/TextEditor";
@@ -69,6 +70,7 @@ import {
   fmtPct,
   fmtPln,
   offerSlug,
+  offerStatusLabel,
   scopeLabel,
 } from "@/components/offers/offersShared";
 
@@ -116,11 +118,16 @@ type ValueMode = "all" | "with" | "without";
 /** Wartość w selekcie oznaczająca „oferty bez przypisania” (handlowiec, spółka). */
 const NONE = "none";
 
-/** Kwota z pola tekstowego — przecinek jak kropka, śmieci traktujemy jak brak filtra. */
+/**
+ * Kwota z pola filtra — ten sam parser co pola edytora (przecinek, spacje
+ * tysięcy). Wcześniej `parseFloat`, które z „1 234” robiło 1. Śmieci to brak
+ * filtra, ale pole świeci na czerwono (`amountInvalid`), żeby było widać, czemu
+ * lista się nie zawęziła.
+ */
 function parseAmount(raw: string): number | undefined {
-  const n = parseFloat(raw.replace(",", "."));
-  return Number.isFinite(n) ? n : undefined;
+  return fieldToNum(raw) ?? undefined;
 }
+const amountInvalid = (raw: string) => !isNumFieldValid(raw);
 
 /** Data z bazy na liczbę do porównań; brak lub śmieć = wartość pusta (NULLS LAST). */
 function parseDate(raw: string | null | undefined): number | null {
@@ -445,7 +452,7 @@ export function Oferty() {
           : sort === "scope"
             ? OFFER_KIND_LABEL[o.kind]
             : sort === "status"
-              ? OFFER_STATUS_META[o.status].label
+              ? offerStatusLabel(o)
               : sort === "lead"
                 ? (o.leadTitle ?? "")
                 : (o.salespersonName ?? "");
@@ -588,7 +595,9 @@ export function Oferty() {
 
   const createOffer = async () => {
     try {
-      const res = await offersApi.create({ date: new Date().toISOString().slice(0, 10) });
+      // Data LOKALNA — `toISOString()` to UTC, więc po północy do 1:00/2:00 oferta
+      // dostawała wczorajszą datę (bughunt O11).
+      const res = await offersApi.create({ date: todayIsoLocal() });
       await loadOffers();
       if (res.data) openOffer(res.data.number);
     } catch (err) {
@@ -846,22 +855,22 @@ export function Oferty() {
             <div className="flex items-center gap-1 text-sm text-muted-foreground">
               <span>Kwota od</span>
               <Input
-                type="number"
-                min="0"
-                step="50"
+                type="text"
                 inputMode="decimal"
-                className="w-28 tabular-nums"
+                className={cn("w-28 tabular-nums", amountInvalid(minInput) && "border-destructive")}
+                aria-invalid={amountInvalid(minInput) || undefined}
+                title={amountInvalid(minInput) ? "Nieprawidłowa liczba — wpisz np. 1 234,56" : undefined}
                 data-testid="oferty-filter-min"
                 value={minInput}
                 onChange={(e) => setMinInput(e.target.value)}
               />
               <span>do</span>
               <Input
-                type="number"
-                min="0"
-                step="50"
+                type="text"
                 inputMode="decimal"
-                className="w-28 tabular-nums"
+                className={cn("w-28 tabular-nums", amountInvalid(maxInput) && "border-destructive")}
+                aria-invalid={amountInvalid(maxInput) || undefined}
+                title={amountInvalid(maxInput) ? "Nieprawidłowa liczba — wpisz np. 1 234,56" : undefined}
                 data-testid="oferty-filter-max"
                 value={maxInput}
                 onChange={(e) => setMaxInput(e.target.value)}
@@ -976,7 +985,13 @@ export function Oferty() {
                               )}
                             </td>
                             <td className="px-3 py-2">
-                              <span className={pillClass(meta.tone)}>{meta.label}</span>
+                              <span
+                                className={pillClass(meta.tone)}
+                                data-testid="oferty-row-status"
+                                title={o.supersededBy ? `Aktualna wersja: ${o.supersededBy.number}` : undefined}
+                              >
+                                {offerStatusLabel(o)}
+                              </span>
                               {o.version > 1 && (
                                 <span className={pillClass("neutral", { className: "ml-1" })}>
                                   w{o.version}
@@ -1039,12 +1054,22 @@ export function Oferty() {
                             </td>
                             <td
                               className={`px-3 py-2 text-right tabular-nums ${
-                                o.totals.belowMinMargin ? "font-semibold text-red-600" : ""
+                                o.totals.belowMinMargin
+                                  ? "font-semibold text-red-600"
+                                  : o.totals.minMarginCheck === "unverified"
+                                    ? "text-amber-600"
+                                    : ""
                               }`}
+                              // R8: marża z pozycji o znanym koszcie — próg niepotwierdzony, nie „OK”.
+                              title={
+                                o.totals.marginIncomplete && o.totals.margin
+                                  ? `Niepełna: ${o.totals.missingCostCount ?? 0} poz. bez kosztu — marża i próg liczone z pozycji o znanym koszcie`
+                                  : undefined
+                              }
                             >
                               {o.totals.margin === undefined
                                 ? "—"
-                                : fmtPct(o.totals.margin?.marginPct)}
+                                : `${o.totals.marginIncomplete && o.totals.margin ? "≈ " : ""}${fmtPct(o.totals.margin?.marginPct)}`}
                             </td>
                             {editable && (
                               <td className="px-3 py-2" onClick={(e) => e.stopPropagation()}>

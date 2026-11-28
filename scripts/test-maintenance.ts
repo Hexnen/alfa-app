@@ -28,13 +28,15 @@
  */
 import { Hono } from "hono";
 import Database from "better-sqlite3";
-import { existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { request as httpRequest } from "node:http";
 import { serve } from "@hono/node-server";
 import { join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import { eq, like } from "drizzle-orm";
+import { drizzle as drizzleSqlite } from "drizzle-orm/better-sqlite3";
+import { migrate as migrateDrizzle } from "drizzle-orm/better-sqlite3/migrator";
 import { db, schema, DB_PATH, DATA_DIR } from "../src/db/index.js";
 import api from "../src/routes/index.js";
 import {
@@ -596,18 +598,124 @@ try {
     ok("BUG #8: maintenance-gate.js reaguje na 503 + X-Alfa-Maintenance i status", parses && gate.includes("X-Alfa-Maintenance") && gate.includes("/api/maintenance/status"));
   }
 
-  // --- upload: poprawna, starsza baza ---
+  // --- upload: poprawna, STARSZA baza (kopia sprzed wdrożenia ostatnich OLD_K migracji) ---
+  // Nie „cofamy” ręcznie konkretnej migracji (test pękał po każdej nowej migracji):
+  // budujemy świeżą bazę migracjami tylko do N−OLD_K (journal przycięty w kopii katalogu
+  // migracji), przelewamy do niej dane z pobranej kopii (wspólne tabele/kolumny) i dopiero
+  // to przywracamy. Po przywróceniu schemat ma być identyczny z bieżącym.
+  const OLD_K = 2;
+  const MIGR_DIR = "./src/db/migrations";
+  const journal = JSON.parse(readFileSync(join(MIGR_DIR, "meta/_journal.json"), "utf8")) as {
+    entries: { tag: string; when: number }[];
+  };
+  /** Sygnatura schematu: tabele (bez wewnętrznych) → kolumny + indeksy, posortowane. */
+  const schemaSig = (conn: Database.Database) => {
+    const tables = (
+      conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> '__drizzle_migrations' ORDER BY name")
+        .all() as { name: string }[]
+    ).map((t) => t.name);
+    return JSON.stringify(
+      tables.map((t) => ({
+        t,
+        cols: (conn.prepare(`PRAGMA table_xinfo("${t}")`).all() as Record<string, unknown>[])
+          .map((c) => `${c.name}|${c.type}|${c.notnull}|${c.dflt_value}|${c.pk}|${c.hidden}`)
+          .sort(),
+        idx: (conn.prepare(`PRAGMA index_list("${t}")`).all() as { name: string; unique: number }[])
+          .map((i) => `${i.name}|${i.unique}`)
+          .sort(),
+      }))
+    );
+  };
+  /** Różnice sygnatur do komunikatu błędu: [tabela, tylko-w-a, tylko-w-b]. */
+  const sigDiff = (a: string, b: string) => {
+    type T = { t: string; cols: string[]; idx: string[] };
+    const ma = new Map((JSON.parse(a) as T[]).map((x) => [x.t, [...x.cols, ...x.idx]]));
+    const mb = new Map((JSON.parse(b) as T[]).map((x) => [x.t, [...x.cols, ...x.idx]]));
+    const out: unknown[] = [];
+    for (const t of new Set([...ma.keys(), ...mb.keys()])) {
+      const xa = ma.get(t) ?? [];
+      const xb = mb.get(t) ?? [];
+      const onlyA = xa.filter((x) => !xb.includes(x));
+      const onlyB = xb.filter((x) => !xa.includes(x));
+      if (onlyA.length || onlyB.length || !ma.has(t) || !mb.has(t)) out.push([t, onlyA, onlyB]);
+    }
+    return out;
+  };
+  const currentSig = (() => {
+    const p = join(DATA_DIR, "test-maint-download.db");
+    const c = new Database(p, { readonly: true });
+    try {
+      return schemaSig(c);
+    } finally {
+      c.close();
+    }
+  })();
+  // Wzorzec „pełny schemat” = świeża baza po WSZYSTKICH migracjach. Nie porównujemy z żywą
+  // bazą: jej historia może odbiegać od migracji (np. dev z 2026-11 nie ma indeksu z 0078,
+  // pominiętej przez `when` mniejszy od 0077 — patrz pułapka kolejności migracji po `when`).
+  const freshFullSig = (() => {
+    const p = join(DATA_DIR, "test-maint-fresh-full.db");
+    rmSync(p, { force: true });
+    const c = new Database(p);
+    try {
+      c.pragma("foreign_keys = OFF");
+      migrateDrizzle(drizzleSqlite(c), { migrationsFolder: MIGR_DIR });
+      return schemaSig(c);
+    } finally {
+      c.close();
+      rmSync(p, { force: true });
+    }
+  })();
   {
+    const oldMigrDir = join(DATA_DIR, "test-maint-migrations-old");
     const oldPath = join(DATA_DIR, "test-maint-old.db");
-    writeFileSync(oldPath, downloaded);
+    rmSync(oldMigrDir, { recursive: true, force: true });
+    rmSync(oldPath, { force: true });
+    cpSync(MIGR_DIR, oldMigrDir, { recursive: true });
+    const kept = journal.entries.slice(0, journal.entries.length - OLD_K);
+    const dropped = journal.entries.slice(journal.entries.length - OLD_K);
+    writeFileSync(join(oldMigrDir, "meta/_journal.json"), JSON.stringify({ ...journal, entries: kept }));
+
     const o = new Database(oldPath);
-    // „Starsza” baza: cofamy ostatnią migrację (0120: kolumna see_all_notes) + znacznik.
-    // `id` w __drizzle_migrations bywa NULL (SERIAL nie jest aliasem rowid w SQLite) — kasujemy po created_at.
-    const last = o.prepare("SELECT created_at FROM __drizzle_migrations ORDER BY created_at DESC LIMIT 1").get() as { created_at: number };
-    o.exec("ALTER TABLE calendar_event_shares DROP COLUMN see_all_notes");
-    o.prepare("DELETE FROM __drizzle_migrations WHERE created_at = ?").run(last.created_at);
+    o.pragma("foreign_keys = OFF");
+    migrateDrizzle(drizzleSqlite(o), { migrationsFolder: oldMigrDir });
+    const oldApplied = (o.prepare("SELECT count(*) AS n FROM __drizzle_migrations").get() as { n: number }).n;
+    ok(`starsza kopia: zastosowane migracje N−${OLD_K}`, oldApplied === journal.entries.length - OLD_K, { oldApplied, code: journal.entries.length });
+    const ddl = dropped.map((e) => readFileSync(join(MIGR_DIR, `${e.tag}.sql`), "utf8")).join("\n");
+    if (/\b(CREATE|ALTER|DROP)\b/i.test(ddl.replace(/--.*$/gm, ""))) {
+      ok(`starsza kopia: schemat faktycznie sprzed ${dropped.map((e) => e.tag).join(", ")}`, schemaSig(o) !== freshFullSig);
+    }
+
+    // Dane z pobranej kopii (z kontem i sesją admina) → wspólne tabele/kolumny starszego schematu.
+    o.exec(`ATTACH DATABASE '${join(DATA_DIR, "test-maint-download.db").replace(/'/g, "''")}' AS src`);
+    const srcTables = new Set(
+      (o.prepare("SELECT name FROM src.sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((r) => r.name)
+    );
+    const oldTables = (
+      o
+        .prepare("SELECT name FROM main.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name <> '__drizzle_migrations'")
+        .all() as { name: string }[]
+    ).map((r) => r.name);
+    o.transaction(() => {
+      for (const t of oldTables) {
+        if (!srcTables.has(t)) continue;
+        o.prepare(`DELETE FROM main."${t}"`).run(); // ewentualne wiersze seedowane przez migracje
+        // table_info pomija kolumny generowane — tych nie da się wstawiać.
+        const srcCols = new Set((o.prepare(`PRAGMA src.table_info("${t}")`).all() as { name: string }[]).map((c) => c.name));
+        const cols = (o.prepare(`PRAGMA main.table_info("${t}")`).all() as { name: string }[])
+          .map((c) => c.name)
+          .filter((c) => srcCols.has(c))
+          .map((c) => `"${c}"`)
+          .join(", ");
+        o.exec(`INSERT INTO main."${t}" (${cols}) SELECT ${cols} FROM src."${t}"`);
+      }
+    })();
+    o.exec("DETACH DATABASE src");
     o.prepare("INSERT INTO app_settings (key, value) VALUES (?, ?)").run(`${PREFIX}.marker`, "z-kopii");
+    ok("starsza kopia: integrity_check + brak naruszeń FK", o.pragma("integrity_check", { simple: true }) === "ok" && (o.pragma("foreign_key_check") as unknown[]).length === 0);
     o.close();
+    rmSync(oldMigrDir, { recursive: true, force: true });
 
     // Ślad w żywej bazie, którego NIE ma w kopii — po przywróceniu ma zniknąć.
     db.insert(schema.appSettings).values({ key: `${PREFIX}.live-only`, value: "1" }).run();
@@ -620,7 +728,7 @@ try {
     });
     const d = r.json.data as { migrationsApplied: number; sessionKept: boolean; maintenanceAutoEnabled: boolean; backupFile: string };
     ok("restore 200", r.res.status === 200, r.json);
-    ok("dociągnięta 1 migracja", d?.migrationsApplied === 1, d);
+    ok(`dociągnięte ${OLD_K} migracje`, d?.migrationsApplied === OLD_K, d);
     ok("sesja admina zachowana", d?.sessionKept === true, d);
     ok("maintenance włączony automatycznie", d?.maintenanceAutoEnabled === true && getMaintenance().enabled, d);
     const backupsAfter = readdirSync(BACKUPS_DIR);
@@ -633,8 +741,11 @@ try {
     ok("żywe połączenie widzi dane z przywróconej kopii", marker?.value === "z-kopii", marker);
     const liveOnly = db.select().from(schema.appSettings).where(eq(schema.appSettings.key, `${PREFIX}.live-only`)).get();
     ok("dane spoza kopii zniknęły", !liveOnly, liveOnly);
-    const cols = (db.$client.prepare("PRAGMA table_info(calendar_event_shares)").all() as { name: string }[]).map((c) => c.name);
-    ok("migracja 0120 zastosowana po przywróceniu (see_all_notes)", cols.includes("see_all_notes"), cols);
+    ok(
+      `schemat po przywróceniu = świeża baza po wszystkich migracjach (dociągnięte ${dropped.map((e) => e.tag).join(", ")})`,
+      schemaSig(db.$client) === freshFullSig,
+      sigDiff(schemaSig(db.$client), freshFullSig)
+    );
     ok("integrity_check po przywróceniu", db.$client.pragma("integrity_check", { simple: true }) === "ok");
     const panel = await req("/admin/maintenance", { headers: asAdmin });
     ok("admin dalej zalogowany po przywróceniu", panel.res.status === 200, panel.json);
@@ -642,6 +753,26 @@ try {
     ok("wpis „restored” w activity_log nowej bazy", log.some((l) => l.action === "restored"), log.slice(-2));
     const st = await req("/stats", { headers: asUser });
     ok("zwykły user nadal zablokowany po przywróceniu", st.res.status === 503, st.json);
+  }
+
+  // --- upload: kopia na AKTUALNYM schemacie (wszystkie migracje) → 0 migracji, dane z kopii ---
+  {
+    const curPath = join(DATA_DIR, "test-maint-current.db");
+    writeFileSync(curPath, downloaded);
+    const c = new Database(curPath);
+    c.prepare("INSERT INTO app_settings (key, value) VALUES (?, ?)").run(`${PREFIX}.marker-cur`, "z-kopii-biezacej");
+    c.close();
+    db.insert(schema.appSettings).values({ key: `${PREFIX}.live-only-cur`, value: "1" }).run();
+    const r = await restorePost(readFileSync(curPath));
+    const d = r.json.data as { migrationsApplied: number } | undefined;
+    ok("bieżąca kopia: restore 200, 0 dociągniętych migracji", r.res.status === 200 && d?.migrationsApplied === 0, r.json);
+    const m = db.select().from(schema.appSettings).where(eq(schema.appSettings.key, `${PREFIX}.marker-cur`)).get();
+    const lo = db.select().from(schema.appSettings).where(eq(schema.appSettings.key, `${PREFIX}.live-only-cur`)).get();
+    ok("bieżąca kopia: dane jak w kopii", m?.value === "z-kopii-biezacej" && !lo, { m, lo });
+    ok("bieżąca kopia: schemat bez zmian", schemaSig(db.$client) === currentSig);
+    const panel = await req("/admin/maintenance", { headers: asAdmin });
+    ok("bieżąca kopia: admin pracuje dalej", panel.res.status === 200, panel.json);
+    rmSync(curPath, { force: true });
   }
 } finally {
   resetMaintenanceForTests(true);

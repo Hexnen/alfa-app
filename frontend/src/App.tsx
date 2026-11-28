@@ -178,6 +178,9 @@ const AdminMail = lazy(() =>
 const AdminMaintenance = lazy(() =>
   import("./pages/AdminMaintenance").then((m) => ({ default: m.AdminMaintenance })),
 );
+const AdminCatalogSeed = lazy(() =>
+  import("./pages/AdminCatalogSeed").then((m) => ({ default: m.AdminCatalogSeed })),
+);
 const AdminTechnik = lazy(() =>
   import("./pages/AdminTechnik").then((m) => ({ default: m.AdminTechnik })),
 );
@@ -349,6 +352,7 @@ function AuthedApp() {
           <Route path="/admin/poczta" element={<AdminMail />} />
           <Route path="/admin/technik" element={<AdminTechnik />} />
           <Route path="/admin/konserwacja" element={<AdminMaintenance />} />
+          <Route path="/admin/katalog-startowy" element={<AdminCatalogSeed />} />
         </Routes>
       </Suspense>
       </AccessGuard>

@@ -30,7 +30,7 @@ import { CALENDAR_ENTITY, createEvent, parseInput } from "../lib/calendar-mutati
 import { publishCalendarChange } from "../lib/calendar-live.js";
 import { SERVICE_LABELS, type ServiceKey } from "../lib/service-registry.js";
 import { isRealDate } from "../lib/term-limits.js";
-import { attachDefaultTextsSync, nextOfferNumberSync, priceSourceSync, syncLeadEstimateFromOffers } from "./offers.js";
+import { attachDefaultTextsSync, nextOfferNumberSync, priceSourceSync, roundUpProjectDraftQtys, syncLeadEstimateFromOffers } from "./offers.js";
 import {
   assertLeadReadyForProject,
   createProjectForLead,
@@ -481,7 +481,8 @@ app.post("/:id{[0-9]+}/offer-from-project", async (c) => {
           })
           .returning()
           .get();
-        for (const d of expanded.drafts) {
+        // R7 (retest Ofert 2026-11-28): ułamek w jednostce niepodzielnej → w górę do całości + ostrzeżenie.
+        for (const d of roundUpProjectDraftQtys(expanded.drafts, warnings)) {
           tx.insert(schema.offerItems).values({ ...d, offerId: offer.id, sectionId: section.id }).run();
         }
       } else {

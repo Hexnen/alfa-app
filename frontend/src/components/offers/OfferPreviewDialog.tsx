@@ -23,7 +23,7 @@ import { Eye, Printer } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
-import type { Company } from "@/lib/api";
+import type { PrintCompany } from "@/lib/printCompanyFooter";
 import { buildOfferHtml, PAGE_WIDTH_PX, type OfferDocInput } from "@/lib/offerPrint";
 
 /** Wysokość A4 przy 96 dpi — awaryjna, gdy pomiar ramki się nie uda. */
@@ -32,7 +32,8 @@ const A4_HEIGHT_PX = 1123;
 interface OfferPreviewDialogProps {
   open: boolean;
   detail: OfferDocInput;
-  company: Company | null;
+  /** Spółka z migawki wysłanej oferty (O9) albo bieżąca z kartoteki. */
+  company: PrintCompany | null;
   onClose: () => void;
   /** „Drukuj" ze stopki — otwiera okno wydruku wersji dla klienta. */
   onPrint: () => void;

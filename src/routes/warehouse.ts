@@ -54,7 +54,7 @@ const INTEGER_UNITS = new Set([
   "para", "pary",
   "op", "op.", "opak", "opak.", "opakowanie",
 ]);
-function isIntegerUnit(unit: string): boolean {
+export function isIntegerUnit(unit: string): boolean {
   return INTEGER_UNITS.has(unit.trim().toLowerCase());
 }
 const MAX_INVOICE_DATA = 10 * 1024 * 1024; // 10 MB (ZDEKODOWANE bajty załącznika)

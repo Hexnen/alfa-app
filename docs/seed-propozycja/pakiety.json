@@ -1,0 +1,1286 @@
+{
+ "opis": "PROPOZYCJA pakietów ofertowych (offer_packages + offer_package_items) wyprowadzona z 6 ofert V-Tools (1089–1103). Nic nie jest załadowane do bazy. Pozycje wskazują towar/usługę przez „ref\" = klucz_seed z magazyn.csv / uslugi.csv; skrypt seeda rozwiązuje ref na id po SKU / kodzie producenta / nazwie. Pola items odpowiadają body POST /api/offers/packages (src/routes/offers.ts: parsePackageItems), plus pomocnicze ref.",
+ "wygenerowano": "2026-11-28",
+ "pakiety": [
+  {
+   "key": "cctv-kenik",
+   "name": "CCTV Kenik — system kamerowy IP (budowa / obiekt ekonomiczny)",
+   "category": "cctv",
+   "manufacturer": "Kenik",
+   "mode": "parametric",
+   "params": [
+    {
+     "key": "kamery",
+     "label": "Liczba kamer",
+     "default": 8,
+     "min": 1,
+     "max": 32
+    },
+    {
+     "key": "megafony",
+     "label": "Liczba megafonów",
+     "default": 1,
+     "min": 0,
+     "max": 8
+    }
+   ],
+   "items": [
+    {
+     "ref": "nvr-kenik-16",
+     "source": "warehouse",
+     "name": "Rejestrator IP Kenik KG-NVR40116-V2 16 kanałów",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": "kamery",
+     "qtyRound": "none",
+     "slot": "Rejestrator",
+     "paramMin": 1,
+     "paramMax": 16,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "nvr-kenik-32",
+     "source": "warehouse",
+     "name": "Rejestrator IP Kenik KG-NVR60232-V2 32 kanały, 2×HDD",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": "kamery",
+     "qtyRound": "none",
+     "slot": "Rejestrator",
+     "paramMin": 17,
+     "paramMax": 32,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "hdd-sg-6tb",
+     "source": "warehouse",
+     "name": "Dysk HDD 6 TB Seagate SkyHawk ST6000VX001",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": "kamery",
+     "qtyRound": "none",
+     "slot": "Dysk",
+     "paramMin": 1,
+     "paramMax": 16,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "hdd-sg-6tb",
+     "source": "warehouse",
+     "name": "Dysk HDD 6 TB Seagate SkyHawk ST6000VX001",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 2,
+     "qtyPerParam": 0,
+     "paramKey": "kamery",
+     "qtyRound": "none",
+     "slot": "Dysk",
+     "paramMin": 17,
+     "paramMax": 32,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "kam-kenik-4430",
+     "source": "warehouse",
+     "name": "Kamera IP Kenik KG-4430TAS-IL 4 Mpx 2,8 mm",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "kamery",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "adp-kenik",
+     "source": "warehouse",
+     "name": "Adapter montażowy Kenik do kamer tubowych",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "kamery",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "sw-pulsar-sg64h",
+     "source": "warehouse",
+     "name": "Switch PoE Pulsar SG64H 6-portowy z zasilaczem, obudowa hermetyczna (do 4 kamer)",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 0.25,
+     "paramKey": "kamery",
+     "qtyRound": "up",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "sw-netgear-105",
+     "source": "warehouse",
+     "name": "Switch Netgear GS105GE 5×1 GbE",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "rack-cmr-4u",
+     "source": "warehouse",
+     "name": "Szafa rack wisząca 4U CMR-P-CAB-04-450",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "ups-volt-1500",
+     "source": "warehouse",
+     "name": "UPS Volt Polska Micro 1500 VA / 900 W",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "meg-generic",
+     "source": "warehouse",
+     "name": "Megafon IP SIP/VoIP zewnętrzny (model do ustalenia)",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "megafony",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "u-montaz-kamery",
+     "source": "service",
+     "name": "Montaż, uruchomienie i konfiguracja urządzenia CCTV (kamera, megafon)",
+     "unit": "szt",
+     "kind": "labour",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "kamery",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "u-montaz-kamery",
+     "source": "service",
+     "name": "Montaż, uruchomienie i konfiguracja urządzenia CCTV (kamera, megafon)",
+     "unit": "szt",
+     "kind": "labour",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "megafony",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "u-materialy",
+     "source": "service",
+     "name": "Materiały instalacyjne (ryczałt)",
+     "unit": "kpl",
+     "kind": "labour",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    }
+   ],
+   "basis": [
+    "1091",
+    "1093"
+   ],
+   "confidence": "wysoka (skład), średnia (proporcje switchy)",
+   "note": "Rdzeń 1091 i 1093 jest identyczny co do modeli. Switch Pulsar: 2 szt./8 kamer w 1093 (=1/4), ale 6 szt./19 kamer w 1091 (więcej niż 1/4). Megafon jako osobny parametr, bo występuje w każdej ofercie CCTV, w ilości 1–3.",
+   "cena_przy_domyslnych": 12417.0,
+   "koszt_przy_domyslnych": 7181.47,
+   "marza_pct_przy_domyslnych": 42.2,
+   "porownanie_z_ofertami": [
+    {
+     "oferta": "1093",
+     "parametry": {
+      "kamery": 8,
+      "megafony": 1
+     },
+     "cena_z_pakietu": 12417.0,
+     "suma_tych_pozycji_w_ofercie": 12417.0,
+     "roznica_pct": 0.0
+    },
+    {
+     "oferta": "1091",
+     "parametry": {
+      "kamery": 19,
+      "megafony": 2
+     },
+     "cena_z_pakietu": 26425.0,
+     "suma_tych_pozycji_w_ofercie": 31985.0,
+     "roznica_pct": -17.4
+    }
+   ]
+  },
+  {
+   "key": "cctv-hikvision",
+   "name": "CCTV Hikvision — system kamerowy IP z analityką AI",
+   "category": "cctv",
+   "manufacturer": "Hikvision",
+   "mode": "parametric",
+   "params": [
+    {
+     "key": "kamery",
+     "label": "Liczba kamer",
+     "default": 6,
+     "min": 1,
+     "max": 16
+    },
+    {
+     "key": "megafony",
+     "label": "Liczba megafonów",
+     "default": 1,
+     "min": 0,
+     "max": 8
+    }
+   ],
+   "items": [
+    {
+     "ref": "nvr-hik-7616",
+     "source": "warehouse",
+     "name": "Rejestrator IP Hikvision DS-7616NXI-K2 16 kanałów, 2×HDD do 10 TB",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "hdd-sg-6tb",
+     "source": "warehouse",
+     "name": "Dysk HDD 6 TB Seagate SkyHawk ST6000VX001",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "kam-hik-ids5t47",
+     "source": "warehouse",
+     "name": "Kamera IP Hikvision iDS-2CD5T47G2/V-XS 4 Mpx 2,8 mm (tubowa, światło białe 80 m, AI Guanlan)",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "kamery",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "sw-pulsar-sg64h",
+     "source": "warehouse",
+     "name": "Switch PoE Pulsar SG64H 6-portowy z zasilaczem, obudowa hermetyczna (do 4 kamer)",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 0.25,
+     "paramKey": "kamery",
+     "qtyRound": "up",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "sw-netgear-108",
+     "source": "warehouse",
+     "name": "Switch Netgear GS108GE 8×1 GbE",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "rack-cmr-4u",
+     "source": "warehouse",
+     "name": "Szafa rack wisząca 4U CMR-P-CAB-04-450",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "ups-volt-1500",
+     "source": "warehouse",
+     "name": "UPS Volt Polska Micro 1500 VA / 900 W",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "meg-hik-qaz1307",
+     "source": "warehouse",
+     "name": "Megafon IP Hikvision DS-QAZ1307G1T-E (tubowy 7 W, SIP, PoE)",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "megafony",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "u-montaz-kamery",
+     "source": "service",
+     "name": "Montaż, uruchomienie i konfiguracja urządzenia CCTV (kamera, megafon)",
+     "unit": "szt",
+     "kind": "labour",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "kamery",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "u-montaz-kamery",
+     "source": "service",
+     "name": "Montaż, uruchomienie i konfiguracja urządzenia CCTV (kamera, megafon)",
+     "unit": "szt",
+     "kind": "labour",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "megafony",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "u-materialy",
+     "source": "service",
+     "name": "Materiały instalacyjne (ryczałt)",
+     "unit": "kpl",
+     "kind": "labour",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    }
+   ],
+   "basis": [
+    "1099",
+    "1103",
+    "1089"
+   ],
+   "confidence": "średnia",
+   "note": "NVR DS-7616NXI-K2 + kamera iDS-2CD5T47G2 w 1099 i 1103 (kamera także w 1089). Infrastruktura różni się: 1103 = Pulsar na każdą kamerę + GS108 + szafa 4U + dysk 6 TB; 1099 = switch Dahua 8×PoE + szafa 6U + dysk 8 TB. W pakiecie wariant 1103 z Pulsarem co 4 kamery — do potwierdzenia. Megafon w 1103 to „MEGAFON SIP VOIP\", w 1099 Hikvision.",
+   "cena_przy_domyslnych": 16650.0,
+   "koszt_przy_domyslnych": 10796.37,
+   "marza_pct_przy_domyslnych": 35.2,
+   "porownanie_z_ofertami": [
+    {
+     "oferta": "1103",
+     "parametry": {
+      "kamery": 7,
+      "megafony": 1
+     },
+     "cena_z_pakietu": 18450.0,
+     "suma_tych_pozycji_w_ofercie": 19440.0,
+     "roznica_pct": -5.1
+    },
+    {
+     "oferta": "1099-I",
+     "parametry": {
+      "kamery": 5,
+      "megafony": 4
+     },
+     "cena_z_pakietu": 19950.0,
+     "suma_tych_pozycji_w_ofercie": 20575.0,
+     "roznica_pct": -3.0
+    },
+    {
+     "oferta": "1099-II",
+     "parametry": {
+      "kamery": 5,
+      "megafony": 4
+     },
+     "cena_z_pakietu": 19950.0,
+     "suma_tych_pozycji_w_ofercie": 26530.0,
+     "roznica_pct": -24.8
+    }
+   ]
+  },
+  {
+   "key": "okablowanie",
+   "name": "Okablowanie zewnętrzne CCTV (UTP + ułożenie, opcjonalnie rura i zasilanie)",
+   "category": "cctv",
+   "manufacturer": null,
+   "mode": "parametric",
+   "params": [
+    {
+     "key": "metry",
+     "label": "Metry kabla UTP",
+     "default": 250,
+     "min": 0,
+     "max": 5000
+    },
+    {
+     "key": "metry_rura",
+     "label": "Metry w rurze osłonowej z przewodem zasilającym",
+     "default": 0,
+     "min": 0,
+     "max": 5000
+    }
+   ],
+   "items": [
+    {
+     "ref": "kab-utp-zew",
+     "source": "warehouse",
+     "name": "Kabel UTP kat. 5e zewnętrzny (suchy, odporny na UV)",
+     "unit": "m",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "metry",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "u-okablowanie",
+     "source": "service",
+     "name": "Ułożenie okablowania",
+     "unit": "mb",
+     "kind": "labour",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "metry",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "rura-qrk",
+     "source": "warehouse",
+     "name": "Rura osłonowa karbowana QRK 32/50 Flex, niebieska",
+     "unit": "m",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "metry_rura",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "kab-bit500",
+     "source": "warehouse",
+     "name": "Przewód zasilający giętki BIT 500 2×1 mm² 300/500 V",
+     "unit": "m",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "metry_rura",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    }
+   ],
+   "basis": [
+    "1090",
+    "1091",
+    "1093",
+    "1099",
+    "1103"
+   ],
+   "confidence": "wysoka (UTP = ułożenie 1:1 w 4 z 5 ofert z kablem), średnia (rura + przewód)",
+   "note": "Kabel UTP i usługa ułożenia mają tę samą ilość w 1090, 1091, 1099 i 1103; w 1093 nie ma usługi ułożenia (robocizna w droższym montażu kamer), w 1103 ułożenie po 2 zł/mb zamiast 5. Rura QRK + przewód zasilający 2×1 w tej samej ilości co UTP w 1091 i 1093; w 1099 rura 500 m + YKY 4×2,5 przy 700 m UTP (inna instalacja — zasilanie ziemne).",
+   "cena_przy_domyslnych": 1875.0,
+   "koszt_przy_domyslnych": null,
+   "marza_pct_przy_domyslnych": null,
+   "porownanie_z_ofertami": [
+    {
+     "oferta": "1091",
+     "parametry": {
+      "metry": 900,
+      "metry_rura": 900
+     },
+     "cena_z_pakietu": 11700.0,
+     "suma_tych_pozycji_w_ofercie": 11700.0,
+     "roznica_pct": 0.0
+    },
+    {
+     "oferta": "1093",
+     "parametry": {
+      "metry": 250,
+      "metry_rura": 250
+     },
+     "cena_z_pakietu": 3250.0,
+     "suma_tych_pozycji_w_ofercie": 2000.0,
+     "roznica_pct": 62.5
+    },
+    {
+     "oferta": "1103",
+     "parametry": {
+      "metry": 350,
+      "metry_rura": 0
+     },
+     "cena_z_pakietu": 2625.0,
+     "suma_tych_pozycji_w_ofercie": 1575.0,
+     "roznica_pct": 66.7
+    },
+    {
+     "oferta": "1090",
+     "parametry": {
+      "metry": 100,
+      "metry_rura": 0
+     },
+     "cena_z_pakietu": 750.0,
+     "suma_tych_pozycji_w_ofercie": 800.0,
+     "roznica_pct": -6.2
+    }
+   ]
+  },
+  {
+   "key": "slupy-ogrodzenie",
+   "name": "Słupy kamerowe stalowe 4 m mocowane do ogrodzenia",
+   "category": "cctv",
+   "manufacturer": null,
+   "mode": "parametric",
+   "params": [
+    {
+     "key": "slupy",
+     "label": "Liczba słupów",
+     "default": 4,
+     "min": 1,
+     "max": 50
+    },
+    {
+     "key": "kamery_na_slupach",
+     "label": "Kamery na słupach",
+     "default": 4,
+     "min": 0,
+     "max": 100
+    }
+   ],
+   "items": [
+    {
+     "ref": "slup-metal-4m",
+     "source": "warehouse",
+     "name": "Słup stalowy ocynkowany 50×50 mm, 4 m, mocowany do ogrodzenia",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "slupy",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "adp-asup",
+     "source": "warehouse",
+     "name": "Uchwyt słupowy (adapter na słup) ASUP",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "kamery_na_slupach",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    }
+   ],
+   "basis": [
+    "1089",
+    "1093"
+   ],
+   "confidence": "średnia",
+   "note": "1093: 4 słupy, 8 uchwytów ASUP (2 kamery na słup). 1099 ma słupy z fundamentem + ASUP 1:1; 1091 słupy z kantówki bez uchwytów — oba warianty to zamiana pozycji słupa w sekcji, nie osobny pakiet (za mało danych).",
+   "cena_przy_domyslnych": 1880.0,
+   "koszt_przy_domyslnych": 1020.0,
+   "marza_pct_przy_domyslnych": 45.7,
+   "porownanie_z_ofertami": [
+    {
+     "oferta": "1093",
+     "parametry": {
+      "slupy": 4,
+      "kamery_na_slupach": 8
+     },
+     "cena_z_pakietu": 2160.0,
+     "suma_tych_pozycji_w_ofercie": 2160.0,
+     "roznica_pct": 0.0
+    }
+   ]
+  },
+  {
+   "key": "zdw-abonament",
+   "name": "Abonament: Zdalny Dozór Wideo (obchody + wideoweryfikacja + LTE + grupa interwencyjna)",
+   "category": "abonament",
+   "manufacturer": null,
+   "mode": "parametric",
+   "params": [
+    {
+     "key": "kamery",
+     "label": "Liczba kamer",
+     "default": 8,
+     "min": 1,
+     "max": 64
+    }
+   ],
+   "items": [
+    {
+     "ref": "a-obchody",
+     "source": "service",
+     "name": "Abonament: wideo obchody (3 obchody w nocy)",
+     "unit": "kam./mies.",
+     "kind": "subscription",
+     "billing": "monthly",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "kamery",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "a-weryfikacja",
+     "source": "service",
+     "name": "Abonament: wideoweryfikacja alarmów",
+     "unit": "kam./mies.",
+     "kind": "subscription",
+     "billing": "monthly",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "kamery",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "a-lte",
+     "source": "service",
+     "name": "Abonament: internet LTE",
+     "unit": "mies.",
+     "kind": "subscription",
+     "billing": "monthly",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "a-gi",
+     "source": "service",
+     "name": "Abonament: grupa interwencyjna",
+     "unit": "mies.",
+     "kind": "subscription",
+     "billing": "monthly",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    }
+   ],
+   "basis": [
+    "1091",
+    "1093",
+    "1103"
+   ],
+   "confidence": "wysoka (skład), średnia (cena za kamerę)",
+   "note": "We wszystkich 3 ofertach z abonamentem CCTV ta sama czwórka pozycji pod nagłówkiem „Abonament miesięczny: Zdalny Dozór Wideo\". LTE i GI zawsze po 100 zł; obchody + weryfikacja ≈ 100 zł za kamerę w 1091 i 1093, 71 zł w 1103.",
+   "cena_przy_domyslnych": 1000.0,
+   "koszt_przy_domyslnych": null,
+   "marza_pct_przy_domyslnych": null,
+   "porownanie_z_ofertami": [
+    {
+     "oferta": "1091",
+     "parametry": {
+      "kamery": 19
+     },
+     "cena_z_pakietu": 2100.0,
+     "suma_tych_pozycji_w_ofercie": 2118.0,
+     "roznica_pct": -0.8
+    },
+    {
+     "oferta": "1093",
+     "parametry": {
+      "kamery": 8
+     },
+     "cena_z_pakietu": 1000.0,
+     "suma_tych_pozycji_w_ofercie": 1000.0,
+     "roznica_pct": 0.0
+    },
+    {
+     "oferta": "1103",
+     "parametry": {
+      "kamery": 7
+     },
+     "cena_z_pakietu": 900.0,
+     "suma_tych_pozycji_w_ofercie": 700.0,
+     "roznica_pct": 28.6
+    }
+   ]
+  },
+  {
+   "key": "pir-nadajnik",
+   "name": "Ochrona obwodowa: czujki PIR z nadajnikiem GSM",
+   "category": "cctv",
+   "manufacturer": "EBS",
+   "mode": "parametric",
+   "params": [
+    {
+     "key": "czujki",
+     "label": "Liczba czujek PIR",
+     "default": 2,
+     "min": 1,
+     "max": 16
+    }
+   ],
+   "items": [
+    {
+     "ref": "nad-ebs-px200",
+     "source": "warehouse",
+     "name": "Nadajnik GSM EBS PX200NB-50 w obudowie z transformatorem",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "alm-pir-wired",
+     "source": "warehouse",
+     "name": "Czujka ruchu PIR przewodowa",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "czujki",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "aku-12v7",
+     "source": "warehouse",
+     "name": "Akumulator 12 V 7 Ah Alarmtec",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    }
+   ],
+   "basis": [
+    "1093",
+    "1103",
+    "1091"
+   ],
+   "confidence": "niska",
+   "note": "1093: nadajnik ×2, PIR ×2, akumulator ×2; 1103: nadajnik EPX400 ×1, PIR ×2, akumulator ×1; 1091: nadajnik + akumulator bez czujek. Brak usługi montażu tych elementów w ofertach — liczona w montażu kamer albo pomijana.",
+   "cena_przy_domyslnych": 688.0,
+   "koszt_przy_domyslnych": 457.01,
+   "marza_pct_przy_domyslnych": 33.6,
+   "porownanie_z_ofertami": [
+    {
+     "oferta": "1093",
+     "parametry": {
+      "czujki": 2
+     },
+     "cena_z_pakietu": 688.0,
+     "suma_tych_pozycji_w_ofercie": 1238.0,
+     "roznica_pct": -44.4
+    },
+    {
+     "oferta": "1103",
+     "parametry": {
+      "czujki": 2
+     },
+     "cena_z_pakietu": 688.0,
+     "suma_tych_pozycji_w_ofercie": 858.0,
+     "roznica_pct": -19.8
+    }
+   ]
+  },
+  {
+   "key": "brama-gsm",
+   "name": "Sterowanie bramą / szlabanem przez GSM",
+   "category": "kd",
+   "manufacturer": "EBS",
+   "mode": "fixed",
+   "params": [],
+   "items": [
+    {
+     "ref": "nad-ebs-px200",
+     "source": "warehouse",
+     "name": "Nadajnik GSM EBS PX200NB-50 w obudowie z transformatorem",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 2,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "u-nadajnik-brama",
+     "source": "service",
+     "name": "Uruchomienie nadajnika GSM sterującego bramą / szlabanem",
+     "unit": "szt",
+     "kind": "labour",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    }
+   ],
+   "basis": [
+    "1089",
+    "1090"
+   ],
+   "confidence": "niska",
+   "note": "1089: 2 nadajniki + usługa uruchomienia; 1090: 2 nadajniki w każdej sekcji obok automatyki bramowej (bez osobnej usługi). Koszt usługi uruchomienia w V-Tools błędny.",
+   "cena_przy_domyslnych": 1100.0,
+   "koszt_przy_domyslnych": null,
+   "marza_pct_przy_domyslnych": null,
+   "porownanie_z_ofertami": [
+    {
+     "oferta": "1089",
+     "parametry": {},
+     "cena_z_pakietu": 1100.0,
+     "suma_tych_pozycji_w_ofercie": 1100.0,
+     "roznica_pct": 0.0
+    }
+   ]
+  },
+  {
+   "key": "sswin-ebs",
+   "name": "SSWiN EBS Callisto — system alarmowy bezprzewodowy",
+   "category": "sswin",
+   "manufacturer": "EBS",
+   "mode": "parametric",
+   "params": [
+    {
+     "key": "czujki",
+     "label": "Liczba czujek ruchu",
+     "default": 2,
+     "min": 1,
+     "max": 32
+    }
+   ],
+   "items": [
+    {
+     "ref": "alm-ebs-cpx230",
+     "source": "warehouse",
+     "name": "Centrala alarmowa EBS Callisto CPX230NWB",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "alm-ebs-obdna",
+     "source": "warehouse",
+     "name": "Obudowa z transformatorem EBS OBDNA-TS20",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "aku-12v7",
+     "source": "warehouse",
+     "name": "Akumulator 12 V 7 Ah Alarmtec",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "alm-ebs-kp32",
+     "source": "warehouse",
+     "name": "Klawiatura EBS KP32-9 do Callisto CPX230NWB, biała",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "alm-ebs-pir11",
+     "source": "warehouse",
+     "name": "Czujka ruchu bezprzewodowa EBS PIR-11 (dualna)",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "czujki",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "alm-actii-syg",
+     "source": "warehouse",
+     "name": "Sygnalizator przewodowy Actii 110 dB",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "u-montaz-sswin",
+     "source": "service",
+     "name": "Montaż i uruchomienie systemu SSWiN",
+     "unit": "kpl",
+     "kind": "labour",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    }
+   ],
+   "basis": [
+    "1092"
+   ],
+   "confidence": "niska (jedna oferta)",
+   "note": "Odtworzenie jedynej oferty SSWiN. Przycisk napadowy PNK-1 był z ilością 0 — w pakiecie pominięty.",
+   "cena_przy_domyslnych": 2279.0,
+   "koszt_przy_domyslnych": null,
+   "marza_pct_przy_domyslnych": null,
+   "porownanie_z_ofertami": [
+    {
+     "oferta": "1092",
+     "parametry": {
+      "czujki": 2
+     },
+     "cena_z_pakietu": 2279.0,
+     "suma_tych_pozycji_w_ofercie": 2189.0,
+     "roznica_pct": 4.1
+    }
+   ]
+  },
+  {
+   "key": "sswin-abonament",
+   "name": "Abonament: monitorowanie SSWiN z grupą interwencyjną",
+   "category": "abonament",
+   "manufacturer": null,
+   "mode": "fixed",
+   "params": [],
+   "items": [
+    {
+     "ref": "a-sswin",
+     "source": "service",
+     "name": "Abonament: monitorowanie sygnałów alarmowych SSWiN",
+     "unit": "mies.",
+     "kind": "subscription",
+     "billing": "monthly",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "a-gi",
+     "source": "service",
+     "name": "Abonament: grupa interwencyjna",
+     "unit": "mies.",
+     "kind": "subscription",
+     "billing": "monthly",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    }
+   ],
+   "basis": [
+    "1092"
+   ],
+   "confidence": "niska (jedna oferta)",
+   "note": "W 1092 grupa interwencyjna 90 zł zamiast katalogowych 100 — w pakiecie cena z katalogu.",
+   "cena_przy_domyslnych": 200.0,
+   "koszt_przy_domyslnych": null,
+   "marza_pct_przy_domyslnych": null,
+   "porownanie_z_ofertami": [
+    {
+     "oferta": "1092",
+     "parametry": {},
+     "cena_z_pakietu": 200.0,
+     "suma_tych_pozycji_w_ofercie": 190.0,
+     "roznica_pct": 5.3
+    }
+   ]
+  },
+  {
+   "key": "most-radiowy",
+   "name": "Łącze radiowe — para mostów Wi-Fi Ruijie",
+   "category": "cctv",
+   "manufacturer": "Ruijie",
+   "mode": "fixed",
+   "params": [],
+   "items": [
+    {
+     "ref": "most-ruijie",
+     "source": "warehouse",
+     "name": "Most radiowy Wi-Fi Ruijie RG-EST100-E 2,4 GHz",
+     "unit": "szt",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 2,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    }
+   ],
+   "basis": [
+    "1099",
+    "1090"
+   ],
+   "confidence": "niska",
+   "note": "1099: 2 szt. w każdym wariancie; 1090: 1 szt. (prawdopodobnie druga strona łącza już była).",
+   "cena_przy_domyslnych": 620,
+   "koszt_przy_domyslnych": 439.06,
+   "marza_pct_przy_domyslnych": 29.2,
+   "porownanie_z_ofertami": [
+    {
+     "oferta": "1099-I",
+     "parametry": {},
+     "cena_z_pakietu": 620,
+     "suma_tych_pozycji_w_ofercie": 620.0,
+     "roznica_pct": 0.0
+    },
+    {
+     "oferta": "1099-II",
+     "parametry": {},
+     "cena_z_pakietu": 620,
+     "suma_tych_pozycji_w_ofercie": 840.0,
+     "roznica_pct": -26.2
+    }
+   ]
+  }
+ ]
+}

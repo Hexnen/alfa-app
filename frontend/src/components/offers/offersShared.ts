@@ -3,6 +3,7 @@
  */
 import type { PillTone } from "@/lib/calendar-labels";
 import { SERVICE_REGISTRY } from "@/lib/serviceRegistry";
+import { fieldToNum, isNumFieldValid } from "@/components/kadry/shared";
 import type {
   OfferItemBilling,
   OfferItemKind,
@@ -17,7 +18,28 @@ export const OFFER_STATUS_META: Record<OfferStatus, { label: string; tone: PillT
   accepted: { label: "Zaakceptowana", tone: "emerald" },
   rejected: { label: "Odrzucona", tone: "rose" },
   expired: { label: "Wygasła", tone: "amber" },
+  // O1: wysłana wersja, którą zastąpiła nowsza — bez akcji akceptacji.
+  superseded: { label: "Zastąpiona", tone: "neutral" },
 };
+
+/** Numer wersji z numeru oferty: „OF/2026/11/008-w3” → 3, bez sufiksu → 1. */
+export const versionOfNumber = (number: string): number => {
+  const m = /-w(\d+)$/.exec(number);
+  return m ? Number(m[1]) : 1;
+};
+
+/**
+ * Etykieta statusu z dopiskiem dla zastąpionej wersji (O1): „Zastąpiona wersją 3”.
+ * Sam „Zastąpiona” nie mówi, gdzie szukać aktualnego dokumentu.
+ */
+export function offerStatusLabel(o: {
+  status: OfferStatus;
+  supersededBy?: { id: number; number: string } | null;
+}): string {
+  if (o.status === "superseded" && o.supersededBy)
+    return `Zastąpiona wersją ${versionOfNumber(o.supersededBy.number)}`;
+  return OFFER_STATUS_META[o.status].label;
+}
 
 export const OFFER_KIND_LABEL: Record<OfferKind, string> = {
   rozbudowa: "Rozbudowa",
@@ -163,3 +185,50 @@ const MONTHLY_CATEGORIES = new Set<OfferSectionCategory>(["abonament", "ofi", "g
 export function defaultMonthly(category: OfferSectionCategory, name: string): boolean {
   return MONTHLY_CATEGORIES.has(category) || /abonament/i.test(name);
 }
+
+// --- pola liczbowe (bughunt O7) ---
+
+export interface DecimalRules {
+  min?: number;
+  max?: number;
+  /** true = tylko liczby całkowite; napis = własny komunikat (np. o jednostce „szt”). */
+  integer?: boolean | string;
+  /** Puste pole: `null` (dozwolone „brak”), liczba (np. 0 dla rabatu) albo błąd (domyślnie). */
+  empty?: "error" | "null" | number;
+}
+
+const fmtRule = (n: number) => n.toLocaleString("pl-PL", { maximumFractionDigits: 4 });
+
+/** Tekst pola → liczba / null albo komunikat błędu. Czysta funkcja — do testów i do filtrów. */
+export function parseDecimalField(
+  raw: string,
+  rules: DecimalRules = {}
+): { ok: true; value: number | null } | { ok: false; error: string } {
+  const t = raw.trim();
+  if (t === "") {
+    const e = rules.empty ?? "error";
+    if (e === "error") return { ok: false, error: "Wpisz liczbę" };
+    return { ok: true, value: e === "null" ? null : e };
+  }
+  if (!isNumFieldValid(t)) {
+    return { ok: false, error: "Nieprawidłowa liczba — wpisz np. 1,5 albo 1 234,56" };
+  }
+  const n = fieldToNum(t) as number;
+  if (rules.integer && !Number.isInteger(n)) {
+    return {
+      ok: false,
+      error: typeof rules.integer === "string" ? rules.integer : "Tylko liczba całkowita",
+    };
+  }
+  if (rules.min !== undefined && n < rules.min) {
+    return {
+      ok: false,
+      error: rules.min === 0 ? "Liczba nie może być ujemna" : `Najmniej ${fmtRule(rules.min)}`,
+    };
+  }
+  if (rules.max !== undefined && n > rules.max) {
+    return { ok: false, error: `Najwięcej ${fmtRule(rules.max)}` };
+  }
+  return { ok: true, value: n };
+}
+

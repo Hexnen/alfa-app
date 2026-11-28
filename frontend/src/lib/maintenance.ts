@@ -213,6 +213,8 @@ export const maintenanceAdminApi = {
   set: (enabled: boolean, message: string) =>
     adminJson<MaintenanceServerState>("", { method: "PUT", body: JSON.stringify({ enabled, message }) }),
   downloadUrl: "/api/admin/maintenance/download",
+  /** Pobranie gotowej kopii z data/backups (nazwa z listy kopii, nie ścieżka). */
+  backupDownloadUrl: (name: string) => `/api/admin/maintenance/backups/download?name=${encodeURIComponent(name)}`,
   /**
    * Upload przez XHR (nie fetch) — tylko on daje postęp wysyłania dużego pliku.
    * Ciało = surowy plik, bez multipartu: backend zapisuje strumień prosto na dysk.

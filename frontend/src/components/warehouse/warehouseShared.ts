@@ -47,6 +47,21 @@ export const WAREHOUSE_TYPE_META: Record<
 /** Standardowe jednostki podpowiadane w formularzach. */
 export const COMMON_UNITS = ["szt", "m", "kpl", "op", "kg"];
 
+/**
+ * Jednostki, w których ilość MUSI być całkowita (pół kamery to literówka, nie
+ * dostawa). Lustro `INTEGER_UNITS` z src/routes/warehouse.ts — porównanie po
+ * lower/trim. Metry i kilogramy zostają ułamkowe.
+ */
+export const INTEGER_UNITS = new Set([
+  "szt", "szt.", "sztuka", "sztuki",
+  "kpl", "kpl.", "komplet",
+  "para", "pary",
+  "op", "op.", "opak", "opak.", "opakowanie",
+]);
+
+export const isIntegerUnit = (unit: string | null | undefined): boolean =>
+  INTEGER_UNITS.has((unit ?? "").trim().toLowerCase());
+
 const qtyFormat = new Intl.NumberFormat("pl-PL", {
   maximumFractionDigits: 3,
 });

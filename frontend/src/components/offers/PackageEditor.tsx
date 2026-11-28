@@ -71,6 +71,7 @@ import {
   type Service,
   type OfferCatalogItem,
 } from "@/lib/api";
+import { DecimalInput } from "./DecimalInput";
 import { OfferItemPicker } from "./OfferItemPicker";
 import { ChoiceButton, ValueChip } from "./offersUi";
 import {
@@ -117,13 +118,6 @@ interface RowGroup {
 
 let rowSeq = 0;
 
-/** Pole liczbowe, które umie być puste — pusty zakres znaczy „strona otwarta". */
-function numOrNull(raw: string): number | null {
-  const t = raw.trim();
-  if (t === "") return null;
-  const n = Number(t);
-  return Number.isFinite(n) ? n : null;
-}
 
 /** Lustro `variantCovers` z backendu — granice włącznie, epsilon na grosze. */
 function covers(r: Row, value: number): boolean {
@@ -562,31 +556,31 @@ export function PackageEditor({
 
         {/* 4. ilość */}
         <div className="flex items-center gap-1 text-xs text-muted-foreground">
-          <Input
-            type="number"
-            min="0"
-            step="any"
-            aria-label="Ilość stała"
-            className="h-8 w-12 text-right text-xs tabular-nums"
-            value={r.qtyBase ?? 0}
-            onChange={(e) => patchRow(r.key, { qtyBase: Number(e.target.value) })}
-            {...tip("Ilość stała, niezależna od parametru")}
-          />
+          <span {...tip("Ilość stała, niezależna od parametru")}>
+            <DecimalInput
+              live
+              min={0}
+              empty={0}
+              aria-label="Ilość stała"
+              className="h-8 w-12 text-right text-xs"
+              value={r.qtyBase ?? 0}
+              onCommit={(v) => patchRow(r.key, { qtyBase: v ?? 0 })}
+            />
+          </span>
           {form.mode === "parametric" && (
             <>
               <span aria-hidden>+</span>
-              <Input
-                type="number"
-                min="0"
-                step="any"
-                aria-label={`Na jednostkę: ${paramName}`}
-                className="h-8 w-20 text-right text-xs tabular-nums"
-                value={r.qtyPerParam ?? 0}
-                onChange={(e) =>
-                  patchRow(r.key, { qtyPerParam: Number(e.target.value), paramKey })
-                }
-                {...tip("Na jednostkę parametru: 1 = sztuka na każdą, 0,125 = jedna na osiem")}
-              />
+              <span {...tip("Na jednostkę parametru: 1 = sztuka na każdą, 0,125 = jedna na osiem")}>
+                <DecimalInput
+                  live
+                  min={0}
+                  empty={0}
+                  aria-label={`Na jednostkę: ${paramName}`}
+                  className="h-8 w-20 text-right text-xs"
+                  value={r.qtyPerParam ?? 0}
+                  onCommit={(v) => patchRow(r.key, { qtyPerParam: v ?? 0, paramKey })}
+                />
+              </span>
               <span aria-hidden>×</span>
             </>
           )}
@@ -621,24 +615,24 @@ export function PackageEditor({
         {/* 7. zakres */}
         {form.mode === "parametric" && r.slot ? (
           <div className="flex items-center gap-1 text-xs text-muted-foreground">
-            <Input
-              type="number"
-              step="any"
+            <DecimalInput
+              live
+              empty="null"
               placeholder="od"
               aria-label="Zakres od"
-              className="h-8 w-14 text-right text-xs tabular-nums"
-              value={r.paramMin ?? ""}
-              onChange={(e) => patchRow(r.key, { paramMin: numOrNull(e.target.value) })}
+              className="h-8 w-14 text-right text-xs"
+              value={r.paramMin ?? null}
+              onCommit={(v) => patchRow(r.key, { paramMin: v })}
             />
             <span aria-hidden>–</span>
-            <Input
-              type="number"
-              step="any"
+            <DecimalInput
+              live
+              empty="null"
               placeholder="do"
               aria-label="Zakres do"
-              className="h-8 w-14 text-right text-xs tabular-nums"
-              value={r.paramMax ?? ""}
-              onChange={(e) => patchRow(r.key, { paramMax: numOrNull(e.target.value) })}
+              className="h-8 w-14 text-right text-xs"
+              value={r.paramMax ?? null}
+              onCommit={(v) => patchRow(r.key, { paramMax: v })}
             />
           </div>
         ) : (
@@ -859,13 +853,13 @@ export function PackageEditor({
               </div>
               <div className="space-y-2">
                 <Label htmlFor="pk-param-default">Wartość domyślna</Label>
-                <Input
+                <DecimalInput
+                  live
                   id="pk-param-default"
-                  type="number"
-                  min="1"
-                  className="tabular-nums"
+                  min={1}
+                  wrapperClassName="w-full"
                   value={paramDefault}
-                  onChange={(e) => setParamDefault(Number(e.target.value))}
+                  onCommit={(v) => { if (v !== null) setParamDefault(v); }}
                 />
               </div>
             </div>
@@ -891,13 +885,13 @@ export function PackageEditor({
                 >
                   {paramName} =
                 </Label>
-                <Input
+                <DecimalInput
+                  live
                   id="pk-preview-at"
-                  type="number"
-                  min="0"
-                  className="h-7 w-20 text-right text-xs tabular-nums"
+                  min={0}
+                  className="h-7 w-20 text-right text-xs"
                   value={previewAt}
-                  onChange={(e) => setPreviewAt(Number(e.target.value))}
+                  onCommit={(v) => { if (v !== null) setPreviewAt(v); }}
                 />
                 <div className="flex flex-wrap items-center gap-1">
                   {previewChips.map((v) => (

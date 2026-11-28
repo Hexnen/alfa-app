@@ -17,7 +17,7 @@
  */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams } from "react-router-dom";
-import { fetchPublicOffer, type PublicOfferDetail } from "@/lib/api";
+import { apiErrorBody, apiErrorCode, fetchPublicOffer, type PublicOfferDetail } from "@/lib/api";
 import { buildOfferHtml, printOffer } from "@/lib/offerPrint";
 import "./PublicOffer.css";
 
@@ -68,10 +68,27 @@ export function PublicOffer() {
         const status = (e as { status?: number })?.status;
         const serverDown = status === undefined || status >= 500;
         const rateLimited = status === 429;
+        /*
+         * 410 OFFER_SUPERSEDED (bughunt O1): klient ma link do wersji, którą zastąpiła
+         * nowsza. Starych kwot nie pokazujemy (backend ich nie przysyła), ale też nie
+         * udajemy „złego linku" — mówimy wprost, że jest nowsza oferta. Numer bierzemy
+         * z `data.number` (jawny, był na dokumencie u klienta), nie z komunikatu.
+         */
+        const superseded = status === 410 && apiErrorCode(e) === "OFFER_SUPERSEDED";
+        const supData = apiErrorBody(e)?.data as { number?: unknown } | undefined;
+        const supNumber = typeof supData?.number === "string" ? supData.number : null;
         setState({
           token,
           detail: null,
-          error: serverDown
+          error: superseded
+            ? {
+                title: "Ta oferta została zastąpiona nowszą wersją",
+                text:
+                  `${supNumber ? `Oferta ${supNumber} jest nieaktualna` : "Ta wersja oferty jest nieaktualna"} — ` +
+                  "przygotowaliśmy dla Państwa nowszą wersję. Prosimy o kontakt z osobą, która przesłała ofertę, " +
+                  "albo skorzystanie z linku do aktualnej wersji.",
+              }
+            : serverDown
             ? {
                 title: "Nie udało się wczytać oferty",
                 text: "Spróbuj odświeżyć stronę za chwilę.",

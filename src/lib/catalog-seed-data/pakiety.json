@@ -1,0 +1,1003 @@
+{
+ "opis": "Pakiety ofertowe (offer_packages + offer_package_items) z ofert V-Tools (XI 2026). Źródło prawdy dla scripts/seed-katalog-vtools.ts. ref = klucz towaru (towary.json) albo usługi (uslugi.json). Pakiety 1–5 aktywne, 6–10 to nieaktywne szkice. kontrola.cenaPrzyDomyslnych = oczekiwana cena sekcji przy parametrach domyślnych (skrypt sprawdza ją na sucho). Ceny liczone ze składników (unitPriceOverride = null), wyjątek: stawki za kamerę w abonamencie ZDW (P2/P3).",
+ "pakiety": [
+  {
+   "key": "cctv-kenik",
+   "name": "CCTV Kenik — system kamerowy IP (budowa / obiekt ekonomiczny)",
+   "category": "cctv",
+   "manufacturer": "Kenik",
+   "mode": "parametric",
+   "params": [
+    {
+     "key": "kamery",
+     "label": "Liczba kamer",
+     "default": 8,
+     "min": 1,
+     "max": 32
+    },
+    {
+     "key": "megafony",
+     "label": "Liczba megafonów",
+     "default": 1,
+     "min": 0,
+     "max": 8
+    }
+   ],
+   "active": true,
+   "position": 10,
+   "description": "System kamerowy IP na kamerach Kenik: rejestrator 16 lub 32 kanały (zależnie od liczby kamer), dysk, switche PoE co 4 kamery, szafa, UPS, megafony, montaż i materiały. Wzorzec ofert „CCTV na budowie”.",
+   "kontrola": {
+    "cenaPrzyDomyslnych": 12417.0,
+    "pewnosc": "wysoka (skład), średnia (proporcje switchy)",
+    "oferty": [
+     "1091",
+     "1093"
+    ]
+   },
+   "items": [
+    {
+     "ref": "nvr-kenik-16",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": "kamery",
+     "qtyRound": "none",
+     "slot": "Rejestrator",
+     "paramMin": 1,
+     "paramMax": 16,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "nvr-kenik-32",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": "kamery",
+     "qtyRound": "none",
+     "slot": "Rejestrator",
+     "paramMin": 17,
+     "paramMax": 32,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "hdd-sg-6tb",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": "kamery",
+     "qtyRound": "none",
+     "slot": "Dysk",
+     "paramMin": 1,
+     "paramMax": 16,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "hdd-sg-6tb",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 2,
+     "qtyPerParam": 0,
+     "paramKey": "kamery",
+     "qtyRound": "none",
+     "slot": "Dysk",
+     "paramMin": 17,
+     "paramMax": 32,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "kam-kenik-4430",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "kamery",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "adp-kenik",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "kamery",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "sw-pulsar-sg64h",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 0.25,
+     "paramKey": "kamery",
+     "qtyRound": "up",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "sw-netgear-105",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "rack-cmr-4u",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "ups-volt-1500",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "meg-generic",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "megafony",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "u-montaz-kamery",
+     "source": "service",
+     "kind": "labour",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "kamery",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "u-montaz-kamery",
+     "source": "service",
+     "kind": "labour",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "megafony",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "u-materialy",
+     "source": "service",
+     "kind": "labour",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    }
+   ]
+  },
+  {
+   "key": "cctv-hikvision",
+   "name": "CCTV Hikvision — system kamerowy IP z analityką AI",
+   "category": "cctv",
+   "manufacturer": "Hikvision",
+   "mode": "parametric",
+   "params": [
+    {
+     "key": "kamery",
+     "label": "Liczba kamer",
+     "default": 6,
+     "min": 1,
+     "max": 16
+    },
+    {
+     "key": "megafony",
+     "label": "Liczba megafonów",
+     "default": 1,
+     "min": 0,
+     "max": 8
+    }
+   ],
+   "active": true,
+   "position": 20,
+   "description": "System kamerowy IP Hikvision z analityką AI: rejestrator 16 kanałów, dysk, switche PoE co 4 kamery, szafa, UPS, megafony, montaż i materiały.",
+   "kontrola": {
+    "cenaPrzyDomyslnych": 16650.0,
+    "pewnosc": "średnia",
+    "oferty": [
+     "1099",
+     "1103",
+     "1089"
+    ]
+   },
+   "items": [
+    {
+     "ref": "nvr-hik-7616",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "hdd-sg-6tb",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "kam-hik-ids5t47",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "kamery",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "sw-pulsar-sg64h",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 0.25,
+     "paramKey": "kamery",
+     "qtyRound": "up",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "sw-netgear-108",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "rack-cmr-4u",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "ups-volt-1500",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "meg-hik-qaz1307",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "megafony",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "u-montaz-kamery",
+     "source": "service",
+     "kind": "labour",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "kamery",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "u-montaz-kamery",
+     "source": "service",
+     "kind": "labour",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "megafony",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "u-materialy",
+     "source": "service",
+     "kind": "labour",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    }
+   ]
+  },
+  {
+   "key": "okablowanie",
+   "name": "Okablowanie zewnętrzne CCTV (UTP + ułożenie, opcjonalnie rura i zasilanie)",
+   "category": "cctv",
+   "manufacturer": null,
+   "mode": "parametric",
+   "params": [
+    {
+     "key": "metry",
+     "label": "Metry kabla UTP",
+     "default": 250,
+     "min": 0,
+     "max": 5000
+    },
+    {
+     "key": "metry_rura",
+     "label": "Metry w rurze osłonowej z przewodem zasilającym",
+     "default": 0,
+     "min": 0,
+     "max": 5000
+    }
+   ],
+   "active": true,
+   "position": 30,
+   "description": "Kabel UTP zewnętrzny z usługą ułożenia (metr za metr); opcjonalnie rura osłonowa z przewodem zasilającym.",
+   "kontrola": {
+    "cenaPrzyDomyslnych": 1875.0,
+    "pewnosc": "wysoka (UTP = ułożenie 1:1 w 4 z 5 ofert z kablem), średnia (rura + przewód)",
+    "oferty": [
+     "1090",
+     "1091",
+     "1093",
+     "1099",
+     "1103"
+    ]
+   },
+   "items": [
+    {
+     "ref": "kab-utp-zew",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "metry",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "u-okablowanie",
+     "source": "service",
+     "kind": "labour",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "metry",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "rura-qrk",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "metry_rura",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "kab-bit500",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "metry_rura",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    }
+   ]
+  },
+  {
+   "key": "slupy-ogrodzenie",
+   "name": "Słupy kamerowe stalowe 4 m mocowane do ogrodzenia",
+   "category": "cctv",
+   "manufacturer": null,
+   "mode": "parametric",
+   "params": [
+    {
+     "key": "slupy",
+     "label": "Liczba słupów",
+     "default": 4,
+     "min": 1,
+     "max": 50
+    },
+    {
+     "key": "kamery_na_slupach",
+     "label": "Kamery na słupach",
+     "default": 4,
+     "min": 0,
+     "max": 100
+    }
+   ],
+   "active": true,
+   "position": 40,
+   "description": "Słupy stalowe 4 m mocowane do ogrodzenia i uchwyty słupowe pod kamery.",
+   "kontrola": {
+    "cenaPrzyDomyslnych": 1880.0,
+    "pewnosc": "średnia",
+    "oferty": [
+     "1089",
+     "1093"
+    ]
+   },
+   "items": [
+    {
+     "ref": "slup-metal-4m",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "slupy",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "adp-asup",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "kamery_na_slupach",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    }
+   ]
+  },
+  {
+   "key": "zdw-abonament",
+   "name": "Abonament: Zdalny Dozór Wideo (obchody + wideoweryfikacja + LTE + grupa interwencyjna)",
+   "category": "abonament",
+   "manufacturer": null,
+   "mode": "parametric",
+   "params": [
+    {
+     "key": "kamery",
+     "label": "Liczba kamer",
+     "default": 8,
+     "min": 1,
+     "max": 64
+    }
+   ],
+   "active": true,
+   "position": 50,
+   "description": "Abonament miesięczny Zdalnego Dozoru Wideo: wideo obchody i wideoweryfikacja za kamerę (stawki narzucone w pakiecie: 30 + 70 zł), internet LTE i grupa interwencyjna za obiekt.",
+   "kontrola": {
+    "cenaPrzyDomyslnych": 1000.0,
+    "pewnosc": "wysoka (skład), średnia (cena za kamerę)",
+    "oferty": [
+     "1091",
+     "1093",
+     "1103"
+    ]
+   },
+   "items": [
+    {
+     "ref": "a-obchody",
+     "source": "service",
+     "kind": "subscription",
+     "billing": "monthly",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "kamery",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": 30
+    },
+    {
+     "ref": "a-weryfikacja",
+     "source": "service",
+     "kind": "subscription",
+     "billing": "monthly",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "kamery",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": 70
+    },
+    {
+     "ref": "a-lte",
+     "source": "service",
+     "kind": "subscription",
+     "billing": "monthly",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "a-gi",
+     "source": "service",
+     "kind": "subscription",
+     "billing": "monthly",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    }
+   ]
+  },
+  {
+   "key": "pir-nadajnik",
+   "name": "Ochrona obwodowa: czujki PIR z nadajnikiem GSM",
+   "category": "cctv",
+   "manufacturer": "EBS",
+   "mode": "parametric",
+   "params": [
+    {
+     "key": "czujki",
+     "label": "Liczba czujek PIR",
+     "default": 2,
+     "min": 1,
+     "max": 16
+    }
+   ],
+   "active": false,
+   "position": 60,
+   "description": "SZKIC (domysł z 1–2 ofert) — nadajnik GSM z czujkami PIR i akumulatorem. Przejrzyj skład i włącz pakiet.",
+   "kontrola": {
+    "cenaPrzyDomyslnych": 688.0,
+    "pewnosc": "niska",
+    "oferty": [
+     "1093",
+     "1103",
+     "1091"
+    ]
+   },
+   "items": [
+    {
+     "ref": "nad-ebs-px200",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "alm-pir-wired",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "czujki",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "aku-12v7",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    }
+   ]
+  },
+  {
+   "key": "brama-gsm",
+   "name": "Sterowanie bramą / szlabanem przez GSM",
+   "category": "kd",
+   "manufacturer": "EBS",
+   "mode": "fixed",
+   "params": [],
+   "active": false,
+   "position": 70,
+   "description": "SZKIC (domysł z 1–2 ofert) — dwa nadajniki GSM do sterowania bramą lub szlabanem z uruchomieniem. Przejrzyj skład i włącz pakiet.",
+   "kontrola": {
+    "cenaPrzyDomyslnych": 1100.0,
+    "pewnosc": "niska",
+    "oferty": [
+     "1089",
+     "1090"
+    ]
+   },
+   "items": [
+    {
+     "ref": "nad-ebs-px200",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 2,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "u-nadajnik-brama",
+     "source": "service",
+     "kind": "labour",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    }
+   ]
+  },
+  {
+   "key": "sswin-ebs",
+   "name": "SSWiN EBS Callisto — system alarmowy bezprzewodowy",
+   "category": "sswin",
+   "manufacturer": "EBS",
+   "mode": "parametric",
+   "params": [
+    {
+     "key": "czujki",
+     "label": "Liczba czujek ruchu",
+     "default": 2,
+     "min": 1,
+     "max": 32
+    }
+   ],
+   "active": false,
+   "position": 80,
+   "description": "SZKIC (jedna oferta) — system alarmowy EBS Callisto z czujkami ruchu, klawiaturą, sygnalizatorem i montażem. Przejrzyj skład i włącz pakiet.",
+   "kontrola": {
+    "cenaPrzyDomyslnych": 2279.0,
+    "pewnosc": "niska (jedna oferta)",
+    "oferty": [
+     "1092"
+    ]
+   },
+   "items": [
+    {
+     "ref": "alm-ebs-cpx230",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "alm-ebs-obdna",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "aku-12v7",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "alm-ebs-kp32",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "alm-ebs-pir11",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 0,
+     "qtyPerParam": 1,
+     "paramKey": "czujki",
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "alm-actii-syg",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "u-montaz-sswin",
+     "source": "service",
+     "kind": "labour",
+     "billing": "one_time",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    }
+   ]
+  },
+  {
+   "key": "sswin-abonament",
+   "name": "Abonament: monitorowanie SSWiN z grupą interwencyjną",
+   "category": "abonament",
+   "manufacturer": null,
+   "mode": "fixed",
+   "params": [],
+   "active": false,
+   "position": 90,
+   "description": "SZKIC (jedna oferta) — abonament miesięczny: monitorowanie sygnałów SSWiN i grupa interwencyjna. Przejrzyj skład i włącz pakiet.",
+   "kontrola": {
+    "cenaPrzyDomyslnych": 200.0,
+    "pewnosc": "niska (jedna oferta)",
+    "oferty": [
+     "1092"
+    ]
+   },
+   "items": [
+    {
+     "ref": "a-sswin",
+     "source": "service",
+     "kind": "subscription",
+     "billing": "monthly",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    },
+    {
+     "ref": "a-gi",
+     "source": "service",
+     "kind": "subscription",
+     "billing": "monthly",
+     "qtyBase": 1,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    }
+   ]
+  },
+  {
+   "key": "most-radiowy",
+   "name": "Łącze radiowe — para mostów Wi-Fi Ruijie",
+   "category": "cctv",
+   "manufacturer": "Ruijie",
+   "mode": "fixed",
+   "params": [],
+   "active": false,
+   "position": 100,
+   "description": "SZKIC (domysł z 1–2 ofert) — para mostów radiowych Wi-Fi Ruijie na jedno łącze. Przejrzyj skład i włącz pakiet.",
+   "kontrola": {
+    "cenaPrzyDomyslnych": 620,
+    "pewnosc": "niska",
+    "oferty": [
+     "1099",
+     "1090"
+    ]
+   },
+   "items": [
+    {
+     "ref": "most-ruijie",
+     "source": "warehouse",
+     "kind": "material",
+     "billing": "one_time",
+     "qtyBase": 2,
+     "qtyPerParam": 0,
+     "paramKey": null,
+     "qtyRound": "none",
+     "slot": null,
+     "paramMin": null,
+     "paramMax": null,
+     "unitPriceOverride": null
+    }
+   ]
+  }
+ ]
+}
