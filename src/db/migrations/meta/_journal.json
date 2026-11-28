@@ -883,6 +883,20 @@
       "when": 1789300032000,
       "tag": "0125_pipeline_faza3_projects",
       "breakpoints": true
+    },
+    {
+      "idx": 126,
+      "version": "6",
+      "when": 1789300033000,
+      "tag": "0126_lead_external_offers",
+      "breakpoints": true
+    },
+    {
+      "idx": 127,
+      "version": "6",
+      "when": 1789300034000,
+      "tag": "0127_monitoring_projects_updated_by",
+      "breakpoints": true
     }
   ]
 }

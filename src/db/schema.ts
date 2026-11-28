@@ -1463,6 +1463,11 @@ export const monitoringProjects = sqliteTable(
     leadId: integer("lead_id").references((): AnySQLiteColumn => leads.id, { onDelete: "set null" }),
     /** Kto założył projekt (NULL = projekty sprzed migracji 0125). */
     createdBy: integer("created_by").references((): AnySQLiteColumn => users.id, { onDelete: "set null" }),
+    /**
+     * Kto ostatnio zmienił projekt (stan z designera, metadane, powiązania, zdjęcia, plany) — razem z `updated_at`,
+     * patrz `touchedBy` w src/routes/monitoring.ts. NULL = nieznany (sprzed migracji 0127 bez autora) albo usunięty.
+     */
+    updatedBy: integer("updated_by").references((): AnySQLiteColumn => users.id, { onDelete: "set null" }),
     notes: text("notes").default("").notNull(), // kontekst obiektu / research
     data: text("data").default("").notNull(), // JSON stanu designera ("" = nowy projekt)
     offer: text("offer").default("").notNull(), // JSON pól oferty ("" = jeszcze nie wypełniana)
@@ -4542,3 +4547,50 @@ export const leadProjectRequests = sqliteTable(
 );
 
 export type LeadProjectRequest = typeof leadProjectRequests.$inferSelect;
+
+// ============================================================================
+// OFERTA Z V-TOOLS PRZY SZANSIE (Paczka D karty szansy, docs/KARTA-SZANSY-KONTRAKT.md)
+// Oferta zrobiona w starym systemie V-Tools, przepisana ręcznie na szansę: numer + kluczowe
+// kwoty. W lejku działa jak oferta CRM (bramka „Oferta”, wybór oferty, kwoty szansy, prefill
+// wygranej). Ścieżka przejściowa — wyłącznik `company.vtools_offers_enabled`.
+// ============================================================================
+
+/** Statusy jak w ofertach CRM (podzbiór): wysłana / wybrana (= zaakceptowana) / odrzucona. */
+export const LEAD_EXTERNAL_OFFER_STATUSES = ["sent", "accepted", "rejected"] as const;
+export type LeadExternalOfferStatus = (typeof LEAD_EXTERNAL_OFFER_STATUSES)[number];
+
+export const leadExternalOffers = sqliteTable(
+  "lead_external_offers",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    leadId: integer("lead_id")
+      .notNull()
+      .references((): AnySQLiteColumn => leads.id, { onDelete: "cascade" }),
+    /** Numer oferty w V-Tools (tekst — format systemu legacy). */
+    number: text("number").notNull(),
+    offerDate: text("offer_date").notNull(), // YYYY-MM-DD
+    /** Abonament miesięczny netto (0 = bez abonamentu). */
+    monthlyNet: real("monthly_net"),
+    /** Wdrożenie / kwota jednorazowa netto. */
+    setupNet: real("setup_net"),
+    /** Długość umowy (mies.) — bramka wygranej przy abonamencie, prefill zlecenia. */
+    contractMonths: integer("contract_months"),
+    /** Liczba kamer z oferty — bramka wygranej przy usłudze „kamery”, prefill zlecenia. */
+    cameraCount: integer("camera_count"),
+    description: text("description"),
+    status: text("status", { enum: LEAD_EXTERNAL_OFFER_STATUSES }).default("sent").notNull(),
+    createdBy: integer("created_by").references((): AnySQLiteColumn => users.id, { onDelete: "set null" }),
+    createdAt: text("created_at")
+      .default(sql`(datetime('now'))`)
+      .notNull(),
+    updatedBy: integer("updated_by").references((): AnySQLiteColumn => users.id, { onDelete: "set null" }),
+    updatedAt: text("updated_at")
+      .default(sql`(datetime('now'))`)
+      .notNull(),
+  },
+  (t) => ({
+    leadIdx: index("lead_external_offers_lead_idx").on(t.leadId),
+  })
+);
+
+export type LeadExternalOffer = typeof leadExternalOffers.$inferSelect;

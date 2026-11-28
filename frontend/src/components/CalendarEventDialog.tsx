@@ -1458,6 +1458,23 @@ function NotePicker({
   );
 }
 
+/**
+ * Notatka szansy (K5 testu karty szansy, 2026-11-28): wydarzenie typu `notatka` bez
+ * `noteId`, zapisane z kompozytora karty szansy. Niczego nie wskazuje — treść to
+ * tytuł (pierwsza linia) i opis.
+ */
+function LeadNoteBody({ event }: { event: CalendarEvent }) {
+  // Kompozytor: tytuł = pierwsza linia, opis = reszta; tytuł ucięty „…” → opis ma całość.
+  const desc = event.description?.trim();
+  const text = !desc ? event.title : event.title.endsWith("…") ? desc : `${event.title}\n${desc}`;
+  return (
+    <div className="space-y-1 text-sm" data-testid="lead-note-body">
+      <p className="whitespace-pre-line break-words">{text}</p>
+      <p className="text-[11px] text-muted-foreground">Notatka szansy — zapisana na karcie szansy.</p>
+    </div>
+  );
+}
+
 /** Podgląd notatki źródłowej kafelka `notatka` (readonly) z załącznikami i linkiem do wydarzenia. */
 function SourceNoteCard({
   note,
@@ -2637,7 +2654,8 @@ export function CalendarEventDialog({
   const validate = (): FieldErrors => {
     const e: FieldErrors = {};
     if (isNote) {
-      if (!form.noteId) e.note = "Wskaż notatkę, do której ma prowadzić kafelek.";
+      // Notatka szansy (zapis z karty szansy, bez `noteId`) niczego nie wskazuje — edycja zmienia tylko dzień i status.
+      if (!form.noteId && !(isEdit && event && event.noteId == null)) e.note = "Wskaż notatkę, do której ma prowadzić kafelek.";
       if (!form.start) e.start = "Podaj dzień.";
       return e;
     }
@@ -3287,6 +3305,8 @@ export function CalendarEventDialog({
             <dd>
               {sourceNote ? (
                 <SourceNoteCard note={sourceNote} onOpenSource={openSourceEvent} />
+              ) : event.noteId == null ? (
+                <LeadNoteBody event={event} />
               ) : (
                 <span className="text-muted-foreground">
                   Notatka źródłowa niedostępna (mogła zostać usunięta).
@@ -3621,6 +3641,8 @@ export function CalendarEventDialog({
             </>
           ) : sourceNote ? (
             <SourceNoteCard note={sourceNote} onOpenSource={openSourceEvent} />
+          ) : event && event.noteId == null ? (
+            <LeadNoteBody event={event} />
           ) : (
             <p className="text-xs text-muted-foreground" data-testid="source-note-missing">
               Notatka źródłowa niedostępna (mogła zostać usunięta).

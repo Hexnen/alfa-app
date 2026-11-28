@@ -85,6 +85,7 @@ import { createDocumentSync } from "./warehouse.js";
 import { generateOrderNumber } from "../services/orders.js";
 import { joinAddress } from "../lib/maps-url.js";
 import { pickLeadOffer } from "../lib/lead-offer-choice.js";
+import { externalOfferLabel, externalOffersOf, mergeOfferCandidates } from "../lib/lead-external-offers.js";
 import { zonedNow } from "../lib/tz.js";
 
 const app = new Hono();
@@ -197,25 +198,69 @@ app.use("*", async (c, next) => {
  * Wybrana oferta szansy — L8 (bughunt 2026-11-L): ta sama reguła co domyślna oferta arkusza wygranej
  * (`pickLeadOffer`: zaakceptowana > najnowsza wysłana > najnowszy szkic, gdy nie ma wysłanych). Roboczy
  * wariant obok wysłanej oferty nie zmienia już kwoty szansy w lejku.
+ * Paczka D: kandydatami są też oferty przepisane z V-Tools (`lead_external_offers`) — jedna lista
+ * z ofertami CRM (`mergeOfferCandidates`), więc „wybrana” jest zawsze jedna, niezależnie od źródła.
+ * `exclude` dotyczy wyłącznie id ofert CRM (middleware zapisu ofert).
  */
 function chosenLeadOffer(dbx: DbOrTx, leadId: number, exclude?: Set<number>) {
   const offers = dbx
-    .select({ id: schema.offers.id, status: schema.offers.status, validUntil: schema.offers.validUntil, updatedAt: schema.offers.updatedAt })
+    .select({
+      id: schema.offers.id,
+      status: schema.offers.status,
+      validUntil: schema.offers.validUntil,
+      updatedAt: schema.offers.updatedAt,
+      date: schema.offers.date,
+      createdAt: schema.offers.createdAt,
+    })
     .from(schema.offers)
     .where(eq(schema.offers.leadId, leadId))
     .orderBy(desc(schema.offers.date), desc(schema.offers.id))
     .all()
     .filter((o) => !exclude?.has(o.id));
   // ADV-L7: status efektywny (wysłana po `validUntil` = po terminie) — jak arkusz wygranej i readiness.
-  return pickLeadOffer(offers, zonedNow().slice(0, 10));
+  return pickLeadOffer(mergeOfferCandidates(offers, externalOffersOf(dbx, leadId)), zonedNow().slice(0, 10));
+}
+
+/** Kwoty wybranej oferty (CRM: sumy dokumentu; V-Tools: przepisane kwoty). */
+function chosenOfferAmounts(dbx: DbOrTx, chosen: NonNullable<ReturnType<typeof chosenLeadOffer>>) {
+  if (chosen.source === "vtools") {
+    const r = chosen.row;
+    return {
+      monthly: round2(r.monthlyNet ?? 0),
+      setup: round2(r.setupNet ?? 0),
+      // Oferta V-Tools jest zawsze „wypełniona” — 0 zł abonamentu znaczy „bez abonamentu”, nie „pusta”.
+      hasItems: true,
+      label: externalOfferLabel(r),
+      updatedAt: r.updatedAt,
+      id: r.id,
+    };
+  }
+  const d = loadOfferSync(dbx, chosen.row.id);
+  return {
+    monthly: round2(d.totals.monthlyPriceNet),
+    setup: round2(d.totals.oneTimePayable),
+    hasItems: d.items.length > 0,
+    label: d.offer.number,
+    updatedAt: chosen.row.updatedAt,
+    id: chosen.row.id,
+  };
 }
 
 /** R7: podpis kwot wybranej oferty szansy (`brak` = szansa nie ma oferty do wyboru). */
-function chosenOfferSignature(dbx: DbOrTx, leadId: number, exclude?: Set<number>): string {
+export function chosenOfferSignature(dbx: DbOrTx, leadId: number, exclude?: Set<number>): string {
   const chosen = chosenLeadOffer(dbx, leadId, exclude);
   if (!chosen) return "brak";
-  const d = loadOfferSync(dbx, chosen.id);
-  return `${round2(d.totals.monthlyPriceNet)}|${round2(d.totals.oneTimePayable)}|${d.items.length > 0 ? 1 : 0}`;
+  const a = chosenOfferAmounts(dbx, chosen);
+  return `${a.monthly}|${a.setup}|${a.hasItems ? 1 : 0}`;
+}
+
+/** Wybrana oferta szansy do nagłówka karty (`chosenOffer` w GET /leads/:id). */
+export function chosenLeadOfferInfo(dbx: DbOrTx, leadId: number): { source: "crm" | "vtools"; id: number; label: string; status: string } | null {
+  const chosen = chosenLeadOffer(dbx, leadId);
+  if (!chosen) return null;
+  if (chosen.source === "vtools") return { source: "vtools", id: chosen.row.id, label: externalOfferLabel(chosen.row), status: chosen.status };
+  const n = dbx.select({ number: schema.offers.number }).from(schema.offers).where(eq(schema.offers.id, chosen.row.id)).get();
+  return { source: "crm", id: chosen.row.id, label: n?.number ?? `#${chosen.row.id}`, status: chosen.status };
 }
 
 /** Prefiks `summary` wpisów dziennika szansy pisanych przez synchronizację z oferty. */
@@ -314,16 +359,17 @@ export function syncLeadEstimateFromOffers(
       setup: patch.estimatedSetup !== undefined ? patch.estimatedSetup : lead.estimatedSetup,
     };
   }
-  const detail = loadOfferSync(dbx, chosen.id);
-  const monthly = round2(detail.totals.monthlyPriceNet);
-  const setup = round2(detail.totals.oneTimePayable);
-  const hasItems = detail.items.length > 0;
-  const changedNow = !!opts.force || (opts.changedOfferIds?.has(chosen.id) ?? false);
+  // Paczka D: wybrana może być oferta CRM albo przepisana z V-Tools (`changedOfferIds` = id ofert CRM).
+  const amounts = chosenOfferAmounts(dbx, chosen);
+  const monthly = amounts.monthly;
+  const setup = amounts.setup;
+  const hasItems = amounts.hasItems;
+  const changedNow = !!opts.force || (chosen.source === "crm" && (opts.changedOfferIds?.has(chosen.row.id) ?? false));
   const manualNewer = (field: string): boolean => {
     if (changedNow) return false;
     // Ostatni wpis pola (kolejność zapisu = id). Wpis synchronizacji = ręczna kwota już
     // nadpisana ofertą; ręczny wpis liczy się, gdy jest nowszy niż zmiana wybranej oferty.
-    const row = lastEntry(field, chosen.updatedAt);
+    const row = lastEntry(field, amounts.updatedAt);
     return !!row?.manual && !!row?.newer;
   };
   const pick = (v: number, cur: number | null, field: string): number | null | undefined => {
@@ -340,7 +386,7 @@ export function syncLeadEstimateFromOffers(
   if (ps !== undefined) patch.estimatedSetup = ps;
   if (patch.estimatedMonthly === undefined && patch.estimatedSetup === undefined) return null;
   dbx.update(schema.leads).set(patch).where(eq(schema.leads.id, leadId)).run();
-  const number = detail.offer.number;
+  const number = amounts.label;
   const pl = (v: number | null) => (v == null ? "—" : `${v.toLocaleString("pl-PL")} zł`);
   if (patch.estimatedMonthly !== undefined) {
     logActivity(dbx, {

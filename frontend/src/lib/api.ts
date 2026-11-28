@@ -4385,6 +4385,28 @@ export interface MonitoringProject {
   /** Faza 3: projekt szansy (`null` = projekt działu technicznego). */
   leadId?: number | null;
   createdBy?: number | null;
+  /** Kto ostatnio zmienił projekt (migracja 0127); `null` = nieznany albo konto usunięte. */
+  updatedBy?: number | null;
+  /** Lista / karta obiektu: autor i ostatnio edytujący z nazwą (`null` = „—”). */
+  createdByUser?: MonitoringProjectUser | null;
+  updatedByUser?: MonitoringProjectUser | null;
+  /** Szansa projektu (tytuł + klient) — tylko gdy `leadId` jest ustawione. */
+  lead?: MonitoringProjectLead | null;
+  /** Ile ofert powstało z projektu (wycena z listy / z karty szansy). */
+  offersCount?: number;
+}
+
+export interface MonitoringProjectUser {
+  id: number;
+  name: string;
+}
+
+export interface MonitoringProjectLead {
+  id: number;
+  title: string;
+  clientName: string | null;
+  /** Szansa w koszu — powiązanie zostaje, ale link prowadziłby do 404. */
+  deleted: boolean;
 }
 
 export interface MonitoringProjectInput {
@@ -8815,6 +8837,8 @@ export interface CompanySettingsValues {
   autofillFields: string[];
   /** Czy realizacja podlicza się wstępnie już po oznaczeniu wydarzenia jako „wykonane”. */
   autofillOnEventDone: boolean;
+  /** Paczka D: czy wolno dodawać na szansie ofertę przepisaną z V-Tools (istniejące działają zawsze). */
+  vtoolsOffersEnabled: boolean;
 }
 
 export type CompanySettingsField = keyof CompanySettingsValues;
@@ -8898,6 +8922,7 @@ export const COMPANY_FALLBACK_VALUES: CompanySettingsValues = {
   autofillEnabled: true,
   autofillFields: [...AUTOFILL_FIELDS],
   autofillOnEventDone: true,
+  vtoolsOffersEnabled: true,
 };
 
 /**
@@ -8963,6 +8988,7 @@ function coerceCompanyValues(raw: unknown): CompanySettingsValues {
     autofillEnabled: asBool(v.autofillEnabled, fb.autofillEnabled),
     autofillFields: Array.isArray(v.autofillFields) ? v.autofillFields.map(String) : fb.autofillFields,
     autofillOnEventDone: asBool(v.autofillOnEventDone, fb.autofillOnEventDone),
+    vtoolsOffersEnabled: asBool(v.vtoolsOffersEnabled, fb.vtoolsOffersEnabled),
   };
 }
 
@@ -10764,7 +10790,99 @@ export interface LeadDetail extends Lead {
   history: ActivityEntry[];
   /** Skrót obiektu z kartoteki (Faza 1) — karta nie potrzebuje klucza `objects`. */
   object?: LeadObjectSummary | null;
+  /** Paczka D: oferty przepisane z V-Tools (osobno od `offers` z CRM). */
+  externalOffers?: LeadExternalOffer[];
+  /** Paczka D: czy wolno DODAĆ nową ofertę z V-Tools (wyłącznik w Administracja → Firma). */
+  externalOffersEnabled?: boolean;
+  /**
+   * Paczka D: wybrana oferta szansy (wspólna reguła dla CRM i V-Tools) — z niej pochodzą kwoty szansy.
+   * `label` = numer oferty CRM albo „V-Tools nr …”. `null` = szansa bez oferty (kwoty to szacunek).
+   */
+  chosenOffer?: LeadChosenOffer | null;
 }
+
+/** Paczka D: status oferty V-Tools — wysłana / wybrana / odrzucona (podzbiór statusów ofert CRM). */
+export type LeadExternalOfferStatus = "sent" | "accepted" | "rejected";
+
+/** Paczka D: oferta zrobiona w V-Tools (system legacy), przepisana ręcznie na szansę. */
+export interface LeadExternalOffer {
+  id: number;
+  leadId: number;
+  /** Numer w V-Tools. */
+  number: string;
+  /** „V-Tools nr …”. */
+  label: string;
+  /** RRRR-MM-DD. */
+  offerDate: string;
+  monthlyNet: number | null;
+  setupNet: number | null;
+  contractMonths: number | null;
+  cameraCount: number | null;
+  description: string | null;
+  status: LeadExternalOfferStatus;
+  createdBy: number | null;
+  createdByName: string | null;
+  createdAt: string;
+  updatedBy: number | null;
+  updatedByName: string | null;
+  updatedAt: string;
+}
+
+export interface LeadChosenOffer {
+  source: "crm" | "vtools";
+  /** Id oferty CRM albo oferty V-Tools (osobne przestrzenie id). */
+  id: number;
+  label: string;
+  status: string;
+}
+
+/** Zapis oferty V-Tools. Kwoty jako liczby (front parsuje „1 234,50”); puste = null. */
+export interface LeadExternalOfferInput {
+  number: string;
+  offerDate: string;
+  monthlyNet: number;
+  setupNet?: number | null;
+  contractMonths?: number | null;
+  cameraCount?: number | null;
+  description?: string | null;
+}
+
+export interface LeadExternalOffersPayload {
+  item: LeadExternalOffer | null;
+  items: LeadExternalOffer[];
+  enabled: boolean;
+  chosenOffer: LeadChosenOffer | null;
+}
+
+/** Paczka D: CRUD ofert z V-Tools przy szansie (`/leads/:id/external-offers`). */
+export const leadExternalOffersApi = {
+  async list(leadId: number) {
+    return request<ApiResponse<LeadExternalOffersPayload>>(`/leads/${leadId}/external-offers`);
+  },
+  async create(leadId: number, data: LeadExternalOfferInput) {
+    return request<ApiResponse<LeadExternalOffersPayload>>(`/leads/${leadId}/external-offers`, {
+      method: "POST",
+      body: JSON.stringify(data),
+    });
+  },
+  /** Także zmiana statusu wysłana ↔ odrzucona (`status`). Wybór — `choose`. */
+  async update(leadId: number, offerId: number, data: Partial<LeadExternalOfferInput> & { status?: "sent" | "rejected" }) {
+    return request<ApiResponse<LeadExternalOffersPayload>>(`/leads/${leadId}/external-offers/${offerId}`, {
+      method: "PUT",
+      body: JSON.stringify(data),
+    });
+  },
+  async choose(leadId: number, offerId: number) {
+    return request<ApiResponse<LeadExternalOffersPayload>>(`/leads/${leadId}/external-offers/${offerId}/choose`, {
+      method: "POST",
+    });
+  },
+  async remove(leadId: number, offerId: number) {
+    return request<ApiResponse<LeadExternalOffersPayload>>(`/leads/${leadId}/external-offers/${offerId}`, {
+      method: "DELETE",
+    });
+  },
+};
 
 /** `GET /leads/:id` → `object`: obiekt z kartoteki, na który idzie szansa. */
 export interface LeadObjectSummary {
@@ -10847,6 +10965,9 @@ export interface LeadWinOfferOption {
   selectable: boolean;
   /** Czemu nie da się wybrać (np. „odrzucona”). */
   reason: string | null;
+  /** Paczka D: `vtools` = oferta przepisana z V-Tools — wtedy `id` jest UJEMNE (`-externalOfferId`), a `number` = „V-Tools nr …”. */
+  source?: "crm" | "vtools";
+  externalOfferId?: number | null;
 }
 
 export type WinObjectService = ServiceKey;
@@ -10942,6 +11063,7 @@ export interface LeadWinPrefill {
 export type LeadWinInput = Partial<LeadWinValues> & {
   /** Poprawki stanu DOCELOWEGO z tabelki „było → będzie” (przyrost liczy serwer). */
   changes?: Partial<ServiceState>;
+  // Paczka D: `offerId` ujemne = oferta V-Tools (`-externalOfferId`, jak w `LeadWinPrefill.offers`).
 } & ({ offerId: number; noOffer?: never } | { noOffer: true; offerId?: never });
 
 export interface LeadWinResult {
@@ -11128,7 +11250,12 @@ export interface LeadNipCheck {
     postalCode: string | null;
     city: string | null;
     statusVat: string | null;
+    /** Paczka C: tylko do odczytu (nie zapisywane). */
+    regon?: string | null;
+    krs?: string | null;
   } | null;
+  /** Paczka C: stan zapytania do wykazu (`?registry=1`); `error` = MF niedostępne. */
+  registryStatus?: "found" | "not_found" | "error" | null;
 }
 
 /**

@@ -601,6 +601,21 @@ export function AdminCompany() {
             />
           </Field>
         </div>
+        <Field
+          id="company-vtools-offers"
+          label="Oferty z V-Tools na szansach"
+          source={source("vtoolsOffersEnabled")}
+          dirty={isDirty("vtoolsOffersEnabled")}
+          description="Włączone: handlowiec może dopisać do szansy ofertę zrobioną w V-Tools (numer i przepisane kwoty) — liczy się w lejku jak oferta z CRM. Wyłączone: nowej nie da się dodać, ale dopisane wcześniej zostają widoczne, można je poprawić i dalej liczą się w lejku."
+          inline
+        >
+          <Switch
+            id="company-vtools-offers"
+            checked={val("vtoolsOffersEnabled")}
+            onChange={(v) => setField("vtoolsOffersEnabled", v)}
+            label="Dodawanie ofert z V-Tools"
+          />
+        </Field>
       </SectionCard>
 
       <SectionCard

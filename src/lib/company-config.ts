@@ -173,6 +173,12 @@ export interface CompanySettingsValues {
    * (bez czekania na podpis protokołu). Podrzędne wobec `autofillEnabled`.
    */
   autofillOnEventDone: boolean;
+  /**
+   * Paczka D (karta szansy): czy wolno DODAWAĆ na szansie ofertę przepisaną z V-Tools (system legacy).
+   * Wyłączone: nowej nie da się dodać (400 `VTOOLS_DISABLED`), istniejące zostają widoczne, edytowalne
+   * i dalej liczą się w lejku. Ścieżka przejściowa — docelowo wyłączona, gdy ofertowanie w CRM ruszy w całości.
+   */
+  vtoolsOffersEnabled: boolean;
 }
 
 export type CompanySettingField = keyof CompanySettingsValues;
@@ -202,6 +208,7 @@ export const COMPANY_DEFAULTS: CompanySettingsValues = {
   autofillEnabled: true,
   autofillFields: DEFAULT_AUTOFILL_FIELDS,
   autofillOnEventDone: true,
+  vtoolsOffersEnabled: true,
 };
 
 export type CompanyFieldType =
@@ -448,6 +455,7 @@ export const COMPANY_FIELDS: { [K in CompanySettingField]: CompanyFieldDef<Compa
     "company.autofill_on_event_done",
     "Podliczanie po oznaczeniu wydarzenia jako wykonane"
   ),
+  vtoolsOffersEnabled: booleanField("company.vtools_offers_enabled", "Oferty z V-Tools na szansach"),
 };
 
 export const COMPANY_FIELD_NAMES = Object.keys(COMPANY_FIELDS) as CompanySettingField[];

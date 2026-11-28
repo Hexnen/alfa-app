@@ -5428,7 +5428,7 @@ async function srvApplyRemote(p){
   const theirsKey=srvKey(serialize());
   if(clean||theirsKey===mineKey){
     srvFinishApply(ui,theirsVer,theirsKey);
-    if(theirsKey!==mineKey)syncToast('Wczytano zmiany innej osoby'+(syncWhen(p.updatedAt)?' (zapis z '+syncWhen(p.updatedAt)+')':'')+'.',5000); else syncLostNote='';
+    if(theirsKey!==mineKey)syncToast('Wczytano zmiany innej osoby'+(syncWhen(p.dataSavedAt)?' (zapis z '+syncWhen(p.dataSavedAt)+(p.dataSavedByName?', '+p.dataSavedByName:'')+')':'')+'.',5000); else syncLostNote='';
     return;
   }
   const base=SRV.noBase||!lastSrv?null:JSON.parse(lastSrv);
@@ -5438,7 +5438,7 @@ async function srvApplyRemote(p){
     syncLoadMerged(first.state,mineFull);
     srvFinishApply(ui,theirsVer,theirsKey);
     try{ perimTwinsWarn(perimTwins(base,mine,theirs,first.state)); }catch(_){}   // D4 (T4-3)
-    syncToast('Połączono Twoje zmiany ze zmianami innej osoby'+(syncWhen(p.updatedAt)?' (zapis z '+syncWhen(p.updatedAt)+')':'')+'.',5000);
+    syncToast('Połączono Twoje zmiany ze zmianami innej osoby'+(syncWhen(p.dataSavedAt)?' (zapis z '+syncWhen(p.dataSavedAt)+(p.dataSavedByName?', '+p.dataSavedByName:'')+')':'')+'.',5000);
     // ADV2-D11: druga osoba ruszyła elementy, a ja wcześniej przesunąłem/przeskalowałem plan — zapytaj o skalę planu
     if(planOps.length&&MERGE_COLL.some(([k])=>JSON.stringify(first.state[k]||[])!==JSON.stringify(mine[k]||[])))planOpsAfterReload(planOps);
     return;
@@ -5447,7 +5447,7 @@ async function srvApplyRemote(p){
   loadState(mineFull); syncRestoreUi(ui);
   SRV.conflict=true; syncLock(true); refreshSaveStatus();
   const list=first.collisions.slice(0,6).map(c=>c.label+(c.what?' ('+c.what+')':'')).join('; ')+(first.collisions.length>6?' i '+(first.collisions.length-6)+' więcej':'');
-  const when=syncWhen(p.updatedAt);
+  const when=syncWhen(p.dataSavedAt);   // P3: godzina zapisu STANU (null, gdy ostatnio dotknięto zdjęcia/planu)
   let prefer=null, forced=null;
   for(;;){
     const choice=forced?(forced==='theirs'):await uiModal({title:'Projekt zmienił ktoś inny',

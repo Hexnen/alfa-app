@@ -49,7 +49,8 @@ const EMPTY_TEXT: Record<ActivityGroup, string> = {
  * backend przyjąłby domyślne `technical` i odrzucił zapis („nie można zmienić
  * działu"), a bez `leadId`/`contactId` cicho zerwałby powiązania aktywności.
  */
-function toSalesEventInput(ev: CalendarEvent): CalendarEventInput {
+// eslint-disable-next-line react-refresh/only-export-components
+export function toSalesEventInput(ev: CalendarEvent): CalendarEventInput {
   return {
     type: ev.type,
     title: ev.title,
@@ -70,7 +71,8 @@ function toSalesEventInput(ev: CalendarEvent): CalendarEventInput {
 }
 
 /** Przesunięcie terminu o pełne dni z zachowaniem godziny (i formatu all-day). */
-function shiftDays(v: string, days: number, allDay: boolean): string {
+// eslint-disable-next-line react-refresh/only-export-components
+export function shiftDays(v: string, days: number, allDay: boolean): string {
   const d = parseLocal(v);
   d.setDate(d.getDate() + days);
   return allDay ? toDateStr(d) : toDateTimeStr(d);
@@ -346,4 +348,173 @@ export function splitActivities(
   out.upcoming.sort(byStart);
   out.done.sort((a, b) => b.startAt.localeCompare(a.startAt));
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// Mikroakcje i wiersz „strumienia” (karta szansy — LeadNowPanel / LeadHistory)
+// ---------------------------------------------------------------------------
+
+/** „Zrobione” — ten sam zapis co przycisk w `ActivityList` (PUT z pełnym payloadem). */
+// eslint-disable-next-line react-refresh/only-export-components
+export function markActivityDone(ev: CalendarEvent) {
+  return calendarApi.update(ev.id, { ...toSalesEventInput(ev), status: "done" }, ev.seriesId ? "this" : undefined);
+}
+
+/**
+ * Przełożenie na wskazany dzień z zachowaniem godziny i długości (PATCH `/move`,
+ * ta sama ścieżka co „+1 dzień” i drag&drop w kalendarzu).
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function moveActivityToDay(ev: CalendarEvent, day: string) {
+  const from = toDateStr(parseLocal(ev.startAt));
+  const days = Math.round((parseLocal(day).getTime() - parseLocal(from).getTime()) / 86_400_000);
+  return calendarApi.move(ev.id, {
+    startAt: shiftDays(ev.startAt, days, ev.allDay),
+    endAt: shiftDays(ev.endAt, days, ev.allDay),
+    allDay: ev.allDay,
+  });
+}
+
+/**
+ * Jeden wiersz aktywności w strumieniu karty szansy (makieta: ikona w kółku,
+ * pogrubiony tytuł · typ, opis, kto; termin po prawej). Bez kolumny szansy —
+ * na karcie szansy to zawsze ta sama szansa (audyt U6). `data-testid` jak
+ * w `ActivityList`: `${prefix}-row|open|done|postpone-${id}`.
+ */
+export function ActivityStreamRow({
+  ev,
+  group,
+  testIdPrefix,
+  onOpen,
+  onDone,
+  onPostpone,
+}: {
+  ev: CalendarEvent;
+  group: ActivityGroup;
+  testIdPrefix: string;
+  onOpen: (ev: CalendarEvent) => void;
+  onDone?: (ev: CalendarEvent) => void;
+  onPostpone?: (ev: CalendarEvent) => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const meta = EVENT_TYPE_META[ev.type];
+  const Icon = meta?.icon ?? Clock;
+  const people = (ev.salespeople ?? []).map((s) => `${s.firstName} ${s.lastName}`.trim()).filter(Boolean);
+  const run = async (fn: () => Promise<unknown>, after?: (ev: CalendarEvent) => void) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await fn();
+      after?.(ev);
+    } catch (e) {
+      setError(e instanceof Error && e.message ? e.message : "Nie udało się zapisać zmiany.");
+    } finally {
+      setBusy(false);
+    }
+  };
+  const planned = ev.status !== "done";
+  // Notatka szansy (K5) jest całodniowa — „kiedy” to chwila zapisu, nie północ (fmtRelative bierze UTC jak w dzienniku).
+  const doneAt = ev.allDay && ev.type === "notatka" && ev.createdAt ? ev.createdAt : ev.startAt;
+  const term = group === "done" ? fmtRelative(doneAt) : group === "overdue" ? `zaległe · ${fmtRelative(ev.startAt)}` : fmtRange(ev.startAt, ev.endAt, ev.allDay);
+  return (
+    <li data-testid={`${testIdPrefix}-row-${ev.id}`} className="flex gap-3 py-2.5">
+      <span
+        className={cn("mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full", EVENT_TYPE_UI[ev.type]?.soft ?? "bg-muted")}
+        aria-hidden
+      >
+        <Icon className="h-3.5 w-3.5" />
+      </span>
+      <div className="min-w-0 flex-1 space-y-0.5">
+        <div className="flex items-start justify-between gap-3">
+          <button
+            type="button"
+            onClick={() => onOpen(ev)}
+            data-testid={`${testIdPrefix}-open-${ev.id}`}
+            className="min-w-0 rounded text-left text-sm hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          >
+            <span className={cn("font-semibold", ev.status === "cancelled" && "line-through")}>{ev.title}</span>
+            <span className="text-muted-foreground"> · {(meta?.label ?? ev.type).toLowerCase()}</span>
+          </button>
+          <span
+            className={cn(
+              "shrink-0 whitespace-nowrap pt-0.5 text-xs tabular-nums",
+              group === "overdue" ? "font-medium text-destructive" : "text-muted-foreground"
+            )}
+            {...tip(fmtRange(ev.startAt, ev.endAt, ev.allDay))}
+          >
+            {group === "overdue" && <AlertTriangle className="mr-1 inline h-3 w-3 align-[-1px]" aria-hidden />}
+            {term}
+          </span>
+        </div>
+        {ev.description && <p className="line-clamp-3 whitespace-pre-line text-sm text-muted-foreground">{ev.description}</p>}
+        {(people.length > 0 || ev.contactName || ev.location) && (
+          <p className="flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
+            {people.length > 0 && <span>{people.join(", ")}</span>}
+            {ev.contactName && (
+              <>
+                {people.length > 0 && <span aria-hidden>·</span>}
+                {ev.contactPhone ? (
+                  <a href={`tel:${ev.contactPhone.replace(/\s+/g, "")}`} className="inline-flex items-center gap-1 hover:text-foreground hover:underline">
+                    <Phone className="h-3 w-3" aria-hidden /> {ev.contactName}
+                  </a>
+                ) : (
+                  <span>{ev.contactName}</span>
+                )}
+              </>
+            )}
+            {ev.location && (
+              <>
+                {(people.length > 0 || ev.contactName) && <span aria-hidden>·</span>}
+                <span className="truncate">{ev.location}</span>
+              </>
+            )}
+          </p>
+        )}
+        {planned && (onDone || onPostpone) && (
+          <div className="flex items-center gap-1.5 pt-1">
+            {onDone && (
+              <button
+                type="button"
+                disabled={busy}
+                data-testid={`${testIdPrefix}-done-${ev.id}`}
+                onClick={() => void run(() => markActivityDone(ev), onDone)}
+                className="inline-flex h-9 items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-muted disabled:opacity-50 md:h-7"
+              >
+                <Check className="h-3.5 w-3.5" aria-hidden /> Zrobione
+              </button>
+            )}
+            {onPostpone && (
+              <button
+                type="button"
+                disabled={busy}
+                data-testid={`${testIdPrefix}-postpone-${ev.id}`}
+                {...tip("Przełóż termin o jeden dzień")}
+                onClick={() =>
+                  void run(
+                    () =>
+                      calendarApi.move(ev.id, {
+                        startAt: shiftDays(ev.startAt, 1, ev.allDay),
+                        endAt: shiftDays(ev.endAt, 1, ev.allDay),
+                        allDay: ev.allDay,
+                      }),
+                    onPostpone
+                  )
+                }
+                className="inline-flex h-9 items-center gap-1 rounded-md px-2 text-xs text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50 md:h-7"
+              >
+                <Timer className="h-3.5 w-3.5" aria-hidden /> +1 dzień
+              </button>
+            )}
+            {busy && <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" aria-hidden />}
+          </div>
+        )}
+        {error && (
+          <p className="text-xs text-destructive" role="alert">
+            {error}
+          </p>
+        )}
+      </div>
+    </li>
+  );
 }

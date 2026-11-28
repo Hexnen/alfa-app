@@ -63,6 +63,33 @@ export interface VersionUpdate {
  */
 export const UPDATES_CURRENT: VersionUpdate[] = [
   {
+    version: "1.26.1",
+    date: "2026-11-28",
+    title: "Karta szansy w nowym układzie",
+    entries: [
+      {
+        text: "Karta szansy pokazuje od razu kwoty, etap, następny krok i jedną główną akcję, zamiast kazać przewijać po to, co najważniejsze",
+        type: "feat",
+        module: "handlowy",
+      },
+      {
+        text: "Ofertę z V-Tools można dopisać do szansy po numerze i kwotach; w lejku liczy się jak oferta z CRM",
+        type: "feat",
+        module: "handlowy",
+      },
+      {
+        text: "Dane klienta na szansie uzupełnia się z NIP-u jednym przyciskiem, a przy kliencie widać status w wykazie VAT",
+        type: "feat",
+        module: "handlowy",
+      },
+      {
+        text: "Lista projektów monitoringu pokazuje, kto projekt utworzył i kto ostatnio edytował, z filtrem po osobie",
+        type: "feat",
+        module: "techniczny",
+      },
+    ],
+  },
+  {
     version: "1.26.0",
     date: "2026-11-27",
     title: "Zlecenia na istniejącym obiekcie i wspólna praca w designerze",

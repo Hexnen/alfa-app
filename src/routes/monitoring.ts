@@ -40,7 +40,7 @@ import {
 } from "../lib/lead-projects.js";
 import { publishCalendarChange } from "../lib/calendar-live.js";
 import { projectContent, projectContentKey, sanitizeProjectState, sanitizeProjectStateJson, TEXT_LIMITS } from "../lib/monitoring-state.js";
-import { DEFAULT_OFFER } from "../lib/monitoring-offer.js";
+import { DEFAULT_OFFER, parseOffer } from "../lib/monitoring-offer.js";
 
 const app = new Hono();
 
@@ -195,6 +195,91 @@ function joinedObject(row: { [K in keyof ProjectObject]: ProjectObject[K] | null
   return { id: row.id, name: row.name, address: row.address, city: row.city };
 }
 
+/**
+ * AUTORSTWO (docs/PROJEKTY-LISTA-PORZADKI.md): `updated_by` + `updated_at` ustawiamy przy KAŻDYM zapisie, który
+ * zmienia projekt — stan z designera (w tym przywrócenie wersji i scalenie zmian, bo obie idą przez PUT /:id/data),
+ * metadane/oferta/obiekt (PUT /:id), podpięcie do szansy, zdjęcia i plany. NIE ruszają ich: odczyty, zapis
+ * identycznego stanu (`unchanged`), wersje i kopie automatyczne (POST/PUT/DELETE /snapshots), import DWG (sam job).
+ */
+function touchedBy(c: Context): { updatedAt: string; updatedBy: number | null } {
+  return { updatedAt: new Date().toISOString(), updatedBy: getUser(c)?.id ?? null };
+}
+function touchProject(c: Context, projectId: number | null | undefined): void {
+  if (projectId == null) return;
+  db.update(schema.monitoringProjects).set(touchedBy(c)).where(eq(schema.monitoringProjects.id, projectId)).run();
+}
+
+type UserRef = { id: number; name: string } | null;
+type ProjectLead = { id: number; title: string; clientName: string | null; deleted: boolean };
+
+/**
+ * Dane do listy, których nie ma w samym wierszu: nazwy autora i ostatnio edytującego, szansa (tytuł + klient)
+ * i liczba ofert z projektu. Jedno zapytanie na rodzaj (16–kilkaset projektów — bez stronicowania).
+ * Usunięty użytkownik: FK `ON DELETE SET NULL` → `null` (front pokazuje „—”).
+ */
+function listExtras(projects: MonitoringProject[]) {
+  const uniq = (xs: (number | null | undefined)[]) => [...new Set(xs.filter((n): n is number => typeof n === "number"))];
+  const userIds = uniq(projects.flatMap((p) => [p.createdBy, p.updatedBy]));
+  const users = new Map<number, string>(
+    userIds.length
+      ? db
+          .select({ id: schema.users.id, name: schema.users.displayName, email: schema.users.email })
+          .from(schema.users)
+          .where(inArray(schema.users.id, userIds))
+          .all()
+          .map((u) => [u.id, u.name?.trim() || u.email] as const)
+      : []
+  );
+  const leadIds = uniq(projects.map((p) => p.leadId));
+  const leads = new Map<number, ProjectLead>(
+    leadIds.length
+      ? db
+          .select({
+            id: schema.leads.id,
+            title: schema.leads.title,
+            prospectName: schema.leads.prospectName,
+            contractorName: schema.contractors.name,
+            deletedAt: schema.leads.deletedAt,
+          })
+          .from(schema.leads)
+          .leftJoin(schema.contractors, eq(schema.leads.contractorId, schema.contractors.id))
+          .where(inArray(schema.leads.id, leadIds))
+          .all()
+          // P4 (test 2026-11-28): szansa w KOSZU — bez tytułu i klienta (front dopisuje „(w koszu)”). Żywa szansa:
+          // tytuł i klient widoczne także dla kont bez kluczy handlowych — świadoma decyzja, patrz PROJEKTY-LISTA-PORZADKI.md.
+          .map((l) =>
+            l.deletedAt != null
+              ? ([l.id, { id: l.id, title: "Szansa usunięta", clientName: null, deleted: true }] as const)
+              : ([l.id, { id: l.id, title: l.title, clientName: l.contractorName ?? l.prospectName ?? null, deleted: false }] as const)
+          )
+      : []
+  );
+  const ids = projects.map((p) => p.id);
+  const offers = new Map<number, number>(
+    ids.length
+      ? db
+          .select({ pid: schema.offers.monitoringProjectId, n: sql<number>`count(*)` })
+          .from(schema.offers)
+          .where(inArray(schema.offers.monitoringProjectId, ids))
+          .groupBy(schema.offers.monitoringProjectId)
+          .all()
+          .filter((r): r is { pid: number; n: number } => r.pid != null)
+          .map((r) => [r.pid, Number(r.n)] as const)
+      : []
+  );
+  const ref = (id: number | null | undefined): UserRef => (id != null && users.has(id) ? { id, name: users.get(id)! } : null);
+  return (p: MonitoringProject) => {
+    // Projekt nigdy nie edytowany (np. założony z karty szansy, gdzie `updated_by` zostaje puste) — ostatnio „edytował” autor.
+    const editorId = p.updatedBy ?? (p.updatedAt === p.createdAt ? p.createdBy : null);
+    return {
+      createdByUser: ref(p.createdBy),
+      updatedByUser: ref(editorId),
+      lead: p.leadId != null ? leads.get(p.leadId) ?? null : null,
+      offersCount: offers.get(p.id) ?? 0,
+    };
+  };
+}
+
 // Podsumowanie stanu projektu do listy (bez odsyłania pełnego JSON-a)
 function withCounts(p: MonitoringProject, object: ProjectObject | null = null) {
   let cameras = 0,
@@ -268,9 +353,10 @@ app.get("/", async (c) => {
       .leftJoin(schema.objects, eq(schema.monitoringProjects.objectId, schema.objects.id))
       .where(listWhere(c))
       .orderBy(desc(schema.monitoringProjects.updatedAt));
+    const extras = listExtras(rows.map((r) => r.project));
     return c.json({
       success: true,
-      data: rows.map((r) => withCounts(r.project, joinedObject(r.object))),
+      data: rows.map((r) => ({ ...withCounts(r.project, joinedObject(r.object)), ...extras(r.project) })),
     });
   } catch (error) {
     return fail(c, error);
@@ -295,9 +381,10 @@ app.get("/by-object/:objectId{[0-9]+}", async (c) => {
       .leftJoin(schema.objects, eq(schema.monitoringProjects.objectId, schema.objects.id))
       .where(listWhere(c, eq(schema.monitoringProjects.objectId, objectId)))
       .orderBy(desc(schema.monitoringProjects.updatedAt));
+    const extras = listExtras(rows.map((r) => r.project));
     return c.json({
       success: true,
-      data: { items: rows.map((r) => withCounts(r.project, joinedObject(r.object))) },
+      data: { items: rows.map((r) => ({ ...withCounts(r.project, joinedObject(r.object)), ...extras(r.project) })) },
     });
   } catch (error) {
     return fail(c, error);
@@ -540,7 +627,7 @@ app.post("/lead-requests/:rid{[0-9]+}/project", async (c) => {
           .set({
             leadId: lead.id,
             objectId: p.objectId ?? lead.objectId ?? null,
-            updatedAt: new Date().toISOString(),
+            ...touchedBy(c),
           })
           .where(eq(schema.monitoringProjects.id, p.id))
           .run();
@@ -656,6 +743,7 @@ app.post("/", async (c) => {
         notes: typeof body.notes === "string" ? body.notes : "",
         objectId: objectId.value ?? null,
         createdBy: user.id,
+        updatedBy: user.id,
         // K11: ISO od założenia (domyślne `datetime('now')` dawało inny format niż każdy zapis)
         createdAt: nowIso,
         updatedAt: nowIso,
@@ -696,6 +784,9 @@ app.get("/:id{[0-9]+}", async (c) => {
         updatedAt: isoStamp(row.project.updatedAt),
         object: joinedObject(row.object),
         dataVersion: ver,
+        // Cichy podpis w designerze („zapis z 12:30 — Jan Kowalski”); usunięty użytkownik / brak = null.
+        updatedByName: listExtras([row.project])(row.project).updatedByUser?.name ?? null,
+        ...dataSaveSignature(row.project),
       },
     });
   } catch (error) {
@@ -711,6 +802,24 @@ app.get("/:id{[0-9]+}", async (c) => {
  * z tym samym `updated_at` jest aktualny. Ta sama kontrola dostępu co GET /:id.
  */
 const versionCache = new Map<number, { updatedAt: string; dataVersion: string }>();
+
+/**
+ * P3 (test 2026-11-28): kto i kiedy ostatnio zapisał STAN (PUT /:id/data) — do komunikatu designera „Wczytano
+ * zmiany innej osoby”. `updated_by` przestawia też zdjęcie/plan/metadane, więc podpis z niego potrafił wskazać
+ * osobę, która tylko dodała zdjęcie. Bez migracji: znacznik w pamięci, ważny wyłącznie gdy jego `updatedAt` = bieżące
+ * `updated_at` projektu (ostatnie dotknięcie BYŁO zapisem stanu). Inaczej (późniejsze zdjęcie, restart serwera)
+ * → null i designer pokazuje komunikat bez nazwiska i godziny — lepiej brak podpisu niż błędny.
+ */
+const lastDataSave = new Map<number, { updatedAt: string; updatedBy: number | null }>();
+function dataSaveSignature(p: MonitoringProject): { dataSavedAt: string | null; dataSavedByName: string | null } {
+  const hit = lastDataSave.get(p.id);
+  if (!hit || hit.updatedAt !== p.updatedAt) return { dataSavedAt: null, dataSavedByName: null };
+  const u =
+    hit.updatedBy != null
+      ? db.select({ name: schema.users.displayName, email: schema.users.email }).from(schema.users).where(eq(schema.users.id, hit.updatedBy)).get()
+      : undefined;
+  return { dataSavedAt: isoStamp(p.updatedAt), dataSavedByName: u ? u.name?.trim() || u.email : null };
+}
 app.get("/:id{[0-9]+}/version", async (c) => {
   try {
     const { id } = projectFrom(c);
@@ -789,12 +898,18 @@ app.put("/:id{[0-9]+}", async (c) => {
       }
       updates.offer = tooLong(JSON.stringify(offer), TEXT_LIMITS.offer, "Oferta");
     }
+    const cur = db
+      .select({
+        name: schema.monitoringProjects.name,
+        address: schema.monitoringProjects.address,
+        notes: schema.monitoringProjects.notes,
+        offer: schema.monitoringProjects.offer,
+        objectId: schema.monitoringProjects.objectId,
+      })
+      .from(schema.monitoringProjects)
+      .where(eq(schema.monitoringProjects.id, id))
+      .get();
     if (updates.name !== undefined || updates.address !== undefined || updates.notes !== undefined || updates.offer !== undefined) {
-      const cur = db
-        .select({ name: schema.monitoringProjects.name, address: schema.monitoringProjects.address, notes: schema.monitoringProjects.notes, offer: schema.monitoringProjects.offer })
-        .from(schema.monitoringProjects)
-        .where(eq(schema.monitoringProjects.id, id))
-        .get();
       const len = (v: string | null | undefined) => (v ?? "").length;
       const metaLen =
         len(updates.name ?? cur?.name) + len(updates.address ?? cur?.address) + len(updates.notes ?? cur?.notes) + len(updates.offer ?? cur?.offer);
@@ -813,11 +928,22 @@ app.put("/:id{[0-9]+}", async (c) => {
       updates.objectId = objectId.value;
     }
     // `leadId` z ciała jest IGNOROWANY (patrz POST /).
-    const [project] = await db
-      .update(schema.monitoringProjects)
-      .set({ ...updates, updatedAt: new Date().toISOString() })
-      .where(eq(schema.monitoringProjects.id, id))
-      .returning();
+    // Autorstwo: zapis bez faktycznej zmiany (np. formularz zapisany bez edycji) nie przestawia „ostatnio edytował”
+    // ani daty zmiany — inaczej samo otwarcie i zamknięcie okna oferty robiłoby z czytelnika edytującego.
+    // P1 (test 2026-11-28): ofertę porównujemy PO normalizacji (`parseOffer`: '' / null / brak pola = domyślne) —
+    // „Generuj ofertę” na projekcie bez zapisanej oferty wysyła domyślne pola i to nie jest edycja.
+    if (cur && updates.offer !== undefined && JSON.stringify(parseOffer(updates.offer)) === JSON.stringify(parseOffer(cur.offer))) {
+      delete updates.offer;
+    }
+    const changed =
+      !cur || (Object.keys(updates) as (keyof typeof updates)[]).some((k) => (updates[k] ?? null) !== ((cur as Record<string, unknown>)[k] ?? null));
+    const [project] = changed
+      ? await db
+          .update(schema.monitoringProjects)
+          .set({ ...updates, ...touchedBy(c) })
+          .where(eq(schema.monitoringProjects.id, id))
+          .returning()
+      : await db.select().from(schema.monitoringProjects).where(eq(schema.monitoringProjects.id, id));
     if (!project) {
       return c.json({ success: false, error: "Projekt nie istnieje" }, 404);
     }
@@ -895,10 +1021,10 @@ app.put("/:id{[0-9]+}/data", stateBodyLimit, async (c) => {
       );
     }
     assertProjectVolume(id, dataJson.length, { replacingData: true });
-    const updatedAt = new Date().toISOString();
+    const { updatedAt, updatedBy } = touchedBy(c);
     const project = db
       .update(schema.monitoringProjects)
-      .set({ data: dataJson, updatedAt })
+      .set({ data: dataJson, updatedAt, updatedBy })
       .where(eq(schema.monitoringProjects.id, id))
       .returning({ id: schema.monitoringProjects.id })
       .get();
@@ -906,6 +1032,8 @@ app.put("/:id{[0-9]+}/data", stateBodyLimit, async (c) => {
       return c.json({ success: false, error: "Projekt nie istnieje" }, 404);
     }
     versionCache.set(id, { updatedAt, dataVersion: contentVersion(newKey) });
+    if (lastDataSave.size > 2000) lastDataSave.clear();
+    lastDataSave.set(id, { updatedAt, updatedBy });
     return c.json({ success: true, dataVersion: contentVersion(newKey), updatedAt });
   } catch (error) {
     return fail(c, error);
@@ -1021,6 +1149,7 @@ app.post("/:id{[0-9]+}/photos", async (c) => {
         data,
       })
       .returning();
+    touchProject(c, id);
     return c.json({ success: true, data: photo }, 201);
   } catch (error) {
     return fail(c, error);
@@ -1053,6 +1182,14 @@ app.put("/photos/:photoId{[0-9]+}", async (c) => {
     if (Object.keys(updates).length === 0) {
       return c.json({ success: false, error: "Brak zmian" }, 400);
     }
+    // P2 (test 2026-11-28): zapis bez zmiany treści (ten sam podpis / „uwaga” / kolejność) nie rusza wiersza
+    // ani autorstwa projektu.
+    const before = db.select().from(schema.monitoringPhotos).where(eq(schema.monitoringPhotos.id, photoId)).get();
+    if (!before) {
+      return c.json({ success: false, error: "Zdjęcie nie istnieje" }, 404);
+    }
+    const photoChanged = (Object.keys(updates) as (keyof typeof updates)[]).some((k) => updates[k] !== before[k]);
+    if (!photoChanged) return c.json({ success: true, data: before });
     const [photo] = await db
       .update(schema.monitoringPhotos)
       .set(updates)
@@ -1061,6 +1198,7 @@ app.put("/photos/:photoId{[0-9]+}", async (c) => {
     if (!photo) {
       return c.json({ success: false, error: "Zdjęcie nie istnieje" }, 404);
     }
+    touchProject(c, photo.projectId);
     return c.json({ success: true, data: photo });
   } catch (error) {
     return fail(c, error);
@@ -1070,7 +1208,8 @@ app.put("/photos/:photoId{[0-9]+}", async (c) => {
 app.delete("/photos/:photoId{[0-9]+}", async (c) => {
   try {
     const photoId = photoProject(c);
-    assertOwnProjectForDelete(c, childProjectId("photos", photoId));
+    const photoProjectId = childProjectId("photos", photoId);
+    assertOwnProjectForDelete(c, photoProjectId);
     const [photo] = await db
       .delete(schema.monitoringPhotos)
       .where(eq(schema.monitoringPhotos.id, photoId))
@@ -1078,6 +1217,7 @@ app.delete("/photos/:photoId{[0-9]+}", async (c) => {
     if (!photo) {
       return c.json({ success: false, error: "Zdjęcie nie istnieje" }, 404);
     }
+    touchProject(c, photoProjectId);
     return c.json({ success: true, data: null });
   } catch (error) {
     return fail(c, error);
@@ -1171,11 +1311,15 @@ app.post("/:id{[0-9]+}/overlays", async (c) => {
         sortOrder: sql<number>`(SELECT COALESCE(max(sort_order), 0) + 1 FROM monitoring_overlays WHERE project_id = ${id})`,
       })
       .returning();
+    touchProject(c, id);
     return c.json({ success: true, data: overlay }, 201);
   } catch (error) {
     return fail(c, error);
   }
 });
+
+/** P2: pola planu będące stanem widoku — ich zmiana nie robi z nikogo „ostatnio edytującego” projekt. */
+const OVERLAY_VIEW_FIELDS = new Set<string>(["visible", "opacity"]);
 
 function overlayProject(c: Context): number {
   const overlayId = strictId(c.req.param("overlayId"), "Plan nie istnieje");
@@ -1214,6 +1358,18 @@ app.put("/overlays/:overlayId{[0-9]+}", async (c) => {
     if (Object.keys(updates).length === 0) {
       return c.json({ success: false, error: "Brak zmian" }, 400);
     }
+    /*
+     * P2 (test 2026-11-28): autorstwo projektu (`touchProject`) tylko przy zmianie TREŚCI planu — położenie, obrót,
+     * nazwa, kolejność, blokada, metadane kalibracji. `visible` (oczko na liście planów) i `opacity` (suwak
+     * przezroczystości) to stan widoku: designer zapisuje je w wierszu planu (wspólne dla wszystkich), ale ukrycie
+     * planu, żeby lepiej widzieć mapę, nie jest edycją projektu. Zapis identycznych wartości — bez UPDATE.
+     */
+    const before = db.select().from(schema.monitoringOverlays).where(eq(schema.monitoringOverlays.id, overlayId)).get();
+    if (!before) {
+      return c.json({ success: false, error: "Plan nie istnieje" }, 404);
+    }
+    const diff = (Object.keys(updates) as (keyof typeof updates)[]).filter((k) => updates[k] !== before[k]);
+    if (!diff.length) return c.json({ success: true, data: before });
     const [overlay] = await db
       .update(schema.monitoringOverlays)
       .set(updates)
@@ -1222,6 +1378,7 @@ app.put("/overlays/:overlayId{[0-9]+}", async (c) => {
     if (!overlay) {
       return c.json({ success: false, error: "Plan nie istnieje" }, 404);
     }
+    if (diff.some((k) => !OVERLAY_VIEW_FIELDS.has(k))) touchProject(c, overlay.projectId);
     return c.json({ success: true, data: overlay });
   } catch (error) {
     return fail(c, error);
@@ -1322,7 +1479,8 @@ app.delete("/dwg-import/:jobId", (c) => {
 app.delete("/overlays/:overlayId{[0-9]+}", async (c) => {
   try {
     const overlayId = overlayProject(c);
-    assertOwnProjectForDelete(c, childProjectId("overlays", overlayId));
+    const overlayProjectId = childProjectId("overlays", overlayId);
+    assertOwnProjectForDelete(c, overlayProjectId);
     const [overlay] = await db
       .delete(schema.monitoringOverlays)
       .where(eq(schema.monitoringOverlays.id, overlayId))
@@ -1330,6 +1488,7 @@ app.delete("/overlays/:overlayId{[0-9]+}", async (c) => {
     if (!overlay) {
       return c.json({ success: false, error: "Plan nie istnieje" }, 404);
     }
+    touchProject(c, overlayProjectId);
     return c.json({ success: true, data: null });
   } catch (error) {
     return fail(c, error);

@@ -35,7 +35,7 @@ import { canEdit, canView, isAdmin } from "../lib/auth/permissions.js";
 import { createOrderInTransactionSync, parseOrderInput } from "../services/orders.js";
 import { isValidEmail, ValidationError } from "../lib/validate.js";
 import { WON_ORDER_CHANGES_SQL, WON_ORDER_MONTHLY_SQL, wonLeadMonthly } from "../lib/abonament-split.js";
-import { acceptOfferWithOrderSync, offerToOrderFields } from "./offers.js";
+import { acceptOfferWithOrderSync, chosenLeadOfferInfo, offerToOrderFields } from "./offers.js";
 import { getUser } from "../middleware/auth.js";
 import { canSeeOfferCosts, redactOfferCosts } from "../lib/offer-costs.js";
 import { ApiError } from "../lib/calendar-labels.js";
@@ -111,6 +111,15 @@ import { isMfError, lookupCompanyByNip } from "../lib/mf-whitelist.js";
 import { closeLeadProjectRequests, leadProjectCameraCount, syncLeadProjectRequestEvents } from "../lib/lead-projects.js";
 import { publishCalendarChange } from "../lib/calendar-live.js";
 import { pickLeadOffer } from "../lib/lead-offer-choice.js";
+import {
+  externalOfferById,
+  externalOfferLabel,
+  externalOffersJson,
+  externalOffersOf,
+  mergeOfferCandidates,
+  vtoolsOffersEnabled,
+  type ExternalOfferRow,
+} from "../lib/lead-external-offers.js";
 import { amountError, firstError, monthsError, strictNumber, termDateError, MAX_CONTRACT_MONTHS } from "../lib/term-limits.js";
 
 const app = new Hono();
@@ -953,9 +962,12 @@ app.get("/nip-check/:nip", async (c) => {
 
     // Faza 2, pkt 4: `?registry=1` — dane firmy z wykazu VAT MF (publiczny rejestr;
     // nazwa i adres siedziby do nowego prospekta). Awaria MF = `null`, bez błędu.
-    let registry: { name: string; address: string; postalCode: string; city: string; statusVat: string | null } | null = null;
+    // Paczka C: `registryStatus` odróżnia „nie figuruje” od awarii MF; REGON/KRS tylko do odczytu.
+    let registry: { name: string; address: string; postalCode: string; city: string; statusVat: string | null; regon: string | null; krs: string | null } | null = null;
+    let registryStatus: "found" | "not_found" | "error" | null = null;
     if (c.req.query("registry") === "1") {
       const res = await lookupCompanyByNip(nip);
+      registryStatus = isMfError(res) ? "error" : res.found && res.company ? "found" : "not_found";
       if (!isMfError(res) && res.found && res.company) {
         const co = res.company;
         registry = {
@@ -964,6 +976,8 @@ app.get("/nip-check/:nip", async (c) => {
           postalCode: co.postalCode,
           city: co.city,
           statusVat: co.statusVat,
+          regon: co.regon || null,
+          krs: co.krs || null,
         };
       }
     }
@@ -973,6 +987,7 @@ app.get("/nip-check/:nip", async (c) => {
       data: {
         nip,
         registry,
+        registryStatus,
         contractor: contractorRow
           ? {
               id: contractorRow.id,
@@ -1090,7 +1105,16 @@ app.get("/:id{[0-9]+}", async (c) => {
     // Skrót obiektu z kartoteki (Faza 1, pkt 5) — karta szansy nie wymaga klucza `objects`.
     const object = lead.objectId != null ? objectSummary(lead.objectId) : null;
 
-    return c.json({ success: true, data: { ...lead, object, contacts, offers, orders, activities, history } });
+    // Paczka D: oferty przepisane z V-Tools (osobne pole — karta pokazuje je obok ofert CRM),
+    // stan wyłącznika (front chowa „+ Oferta z V-Tools”) i wybrana oferta szansy (źródło kwot w nagłówku).
+    const externalOffers = externalOffersJson(db, id);
+    const externalOffersEnabled = vtoolsOffersEnabled();
+    const chosenOffer = chosenLeadOfferInfo(db, id);
+
+    return c.json({
+      success: true,
+      data: { ...lead, object, contacts, offers, orders, activities, history, externalOffers, externalOffersEnabled, chosenOffer },
+    });
   } catch (error) {
     return handleError(c, error, "karty szansy");
   }
@@ -2681,6 +2705,10 @@ interface WinContext {
   contractorMode: "existing" | "new";
   object: typeof schema.objects.$inferSelect | undefined;
   offer: typeof schema.offers.$inferSelect | undefined;
+  /** Paczka D: wybrana oferta przepisana z V-Tools (wtedy `offer` jest puste). */
+  ext: ExternalOfferRow | undefined;
+  /** V3: linia „Wdrożenie wg oferty …: N zł netto” (kwota jednorazowa > 0 wybranej oferty), inaczej null. */
+  setupNoteLine: string | null;
   prefill: {
     leadId: number;
     leadTitle: string;
@@ -2721,8 +2749,29 @@ interface WinContext {
   };
 }
 
-function winOfferOptions(leadId: number, today: string) {
-  return offerRows(leadId).map((r) => {
+/** Pozycja listy ofert arkusza wygranej (oferta CRM albo przepisana z V-Tools). */
+type WinOfferOption = {
+  id: number;
+  number: string;
+  status: OfferStatus;
+  date: string;
+  monthlyNet: number;
+  leaseMonthlyNet: number;
+  leaseMode: (typeof schema.offers.$inferSelect)["leaseMode"];
+  leaseMonths: number | null;
+  oneTimeNet: number;
+  contractMonths: number | null;
+  selectable: boolean;
+  reason: string | null;
+  /** Paczka D: `vtools` = oferta przepisana z V-Tools; jej `id` w tej liście jest UJEMNE (`-externalOfferId`). */
+  source: "crm" | "vtools";
+  externalOfferId: number | null;
+  createdAt: string;
+  validUntil: string | null;
+};
+
+function winOfferOptions(leadId: number, today: string): WinOfferOption[] {
+  const crm: WinOfferOption[] = offerRows(leadId).map((r) => {
     const status = offerEffectiveStatus(r, today);
     return {
       id: r.id,
@@ -2736,8 +2785,42 @@ function winOfferOptions(leadId: number, today: string) {
       oneTimeNet: r.totals.oneTimePayable,
       contractMonths: r.contractMonths ?? null,
       ...offerSelectable(status),
+      source: "crm",
+      externalOfferId: null,
+      createdAt: r.createdAt,
+      validUntil: r.validUntil ?? null,
     };
   });
+  // Paczka D: oferta V-Tools „wysłana” albo „wybrana” jest do wygrania (nie ma szkicu ani terminu ważności).
+  const ext = externalOffersOf(db, leadId);
+  const byId = new Map<number, WinOfferOption>(crm.map((o) => [o.id, o]));
+  const extOpts = new Map<number, WinOfferOption>(
+    ext.map((r) => [
+      r.id,
+      {
+        id: -r.id,
+        number: externalOfferLabel(r),
+        status: r.status,
+        date: r.offerDate,
+        monthlyNet: r.monthlyNet ?? 0,
+        leaseMonthlyNet: 0,
+        leaseMode: "none",
+        leaseMonths: null,
+        oneTimeNet: r.setupNet ?? 0,
+        contractMonths: r.contractMonths ?? null,
+        selectable: r.status !== "rejected",
+        reason: r.status === "rejected" ? "Oferta odrzucona" : null,
+        source: "vtools",
+        externalOfferId: r.id,
+        createdAt: r.createdAt,
+        validUntil: null,
+      },
+    ])
+  );
+  return mergeOfferCandidates(
+    crm.map((o) => ({ ...o, status: o.status as string })),
+    ext
+  ).map((c) => (c.source === "crm" ? byId.get(c.row.id)! : extOpts.get(c.row.id)!));
 }
 
 /**
@@ -2782,6 +2865,25 @@ function resumesOwnObject(lead: typeof schema.leads.$inferSelect, object: unknow
  * prospekta, którego pytający nie ma w portfelu, NIE są używane (tylko nazwa
  * i NIP) — inaczej arkusz ujawniałby telefony cudzego klienta.
  */
+/** V3: „Wdrożenie wg oferty <etykieta>: 12 500,00 zł netto” — tylko kwota > 0 (zwykłe spacje zamiast NBSP z `pl-PL`). */
+function setupLineFor(label: string, amount: number | null | undefined): string | null {
+  if (amount == null || !Number.isFinite(amount) || amount < 0.005) return null;
+  const pln = amount
+    .toLocaleString("pl-PL", { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: true })
+    .replace(/[  ]/g, " ");
+  return `Wdrożenie wg oferty ${label}: ${pln} zł netto`;
+}
+
+/** V3: uwagi zlecenia zawsze niosą linię wdrożenia (raz) — także gdy arkusz przysłał własne uwagi. */
+function withSetupLine(notes: unknown, line: string | null): unknown {
+  if (!line) return notes;
+  if (notes != null && typeof notes !== "string") return notes;   // zły typ — niech odrzuci walidator zlecenia
+  const cur = notes ?? "";
+  const norm = (s: string) => s.replace(/\s+/g, " ").trim();
+  if (cur.split(/\r?\n/).some((l) => norm(l) === norm(line))) return notes;
+  return cur.trim() ? `${cur.replace(/\s+$/, "")}\n${line}` : line;
+}
+
 function buildWinContext(user: User, lead: typeof schema.leads.$inferSelect, offerChoice: number | null | undefined): WinContext {
   const today = zonedNow().slice(0, 10);
   const scope = salesScope(user);
@@ -2814,7 +2916,9 @@ function buildWinContext(user: User, lead: typeof schema.leads.$inferSelect, off
   const offers = winOfferOptions(lead.id, today);
   let selectedOfferId: number | null = null;
   if (offerChoice != null) {
-    if (!offers.some((o) => o.id === offerChoice)) throw new ApiError(400, `Oferta #${offerChoice} nie należy do tej szansy`);
+    if (!offers.some((o) => o.id === offerChoice)) {
+      throw new ApiError(400, offerChoice < 0 ? `Oferta V-Tools #${-offerChoice} nie należy do tej szansy` : `Oferta #${offerChoice} nie należy do tej szansy`);
+    }
     selectedOfferId = offerChoice;
   } else if (offerChoice === undefined) {
     // Domyślnie wyłącznie oferta, którą da się wygrać (wysłana i ważna). L8 (bughunt 2026-11-L): wybór
@@ -2822,8 +2926,14 @@ function buildWinContext(user: User, lead: typeof schema.leads.$inferSelect, off
     const picked = pickLeadOffer(offers);
     selectedOfferId = picked?.selectable ? picked.id : offers.find((o) => o.selectable)?.id ?? null;
   }
+  // Paczka D: ujemne id = oferta przepisana z V-Tools (`ext`), dodatnie = oferta CRM (`offer`).
+  const ext = selectedOfferId != null && selectedOfferId < 0 ? externalOfferById(db, lead.id, -selectedOfferId) : undefined;
   const offer =
-    selectedOfferId != null ? db.select().from(schema.offers).where(eq(schema.offers.id, selectedOfferId)).get() : undefined;
+    selectedOfferId != null && selectedOfferId > 0
+      ? db.select().from(schema.offers).where(eq(schema.offers.id, selectedOfferId)).get()
+      : undefined;
+  /** Wybrano JAKĄKOLWIEK ofertę (CRM albo V-Tools) — reguły „z ofertą” (G1, R4 W3-3) obowiązują tak samo. */
+  const withOffer = !!offer || !!ext;
   const offerTotals = offer ? offerRows(lead.id).find((o) => o.id === offer.id)?.totals : undefined;
   const offerSections = offer
     ? db.select().from(schema.offerSections).where(eq(schema.offerSections.offerId, offer.id)).all()
@@ -2832,7 +2942,7 @@ function buildWinContext(user: User, lead: typeof schema.leads.$inferSelect, off
   const sectionsWithItems = new Set(offerItems.map((i) => i.sectionId));
   const offerCategories = new Set(offerSections.filter((s) => sectionsWithItems.has(s.id)).map((s) => s.category));
   // G9 (bughunt 2026-11): ta sama funkcja co readiness (`lead-readiness.ts`).
-  const offerCameras = offerCameraCount(offerSections, offerItems, offerItemCategories(db, offerItems));
+  const offerCameras = ext ? ext.cameraCount ?? 0 : offerCameraCount(offerSections, offerItems, offerItemCategories(db, offerItems));
 
   const sources: Partial<Record<keyof WinValues, WinSource>> = {};
   const pickVal = <K extends keyof WinValues>(key: K, ...cands: [WinValues[K] | null | undefined, WinSource][]): WinValues[K] => {
@@ -2874,7 +2984,25 @@ function buildWinContext(user: User, lead: typeof schema.leads.$inferSelect, off
   const offerServices = new Set(
     [...offerCategories].map((c) => OFFER_CATEGORY_TO_SERVICE[c] ?? null).filter((k): k is ServiceKey => k != null)
   );
-  const offerMapped = offer && offerTotals ? offerToOrderFields(offer, offerTotals) : null;
+  const offerMapped0 = offer && offerTotals
+    ? offerToOrderFields(offer, offerTotals)
+    : ext
+      ? {
+          // Paczka D: przepisane kwoty V-Tools — abonament 0/puste = bez abonamentu (jak oferta CRM bez pozycji miesięcznych).
+          monthlyAmount: ext.monthlyNet != null && ext.monthlyNet > 0 ? ext.monthlyNet : null,
+          contractLengthMonths: ext.contractMonths ?? null,
+          rentalAmount: null,
+          rentalLengthMonths: null,
+          notes: `Z oferty ${externalOfferLabel(ext)}${ext.description ? ` — ${ext.description}` : ""}`,
+        }
+      : null;
+  // V3 (test 2026-11-28): zlecenie nie ma pola na kwotę jednorazową — wdrożenie z wybranej oferty idzie do uwag.
+  const setupNoteLine = ext
+    ? setupLineFor(externalOfferLabel(ext), ext.setupNet)
+    : offer && offerTotals
+      ? setupLineFor(`nr ${offer.number}`, offerTotals.oneTimePayable)
+      : null;
+  const offerMapped = offerMapped0 && setupNoteLine ? { ...offerMapped0, notes: `${offerMapped0.notes}\n${setupNoteLine}` } : offerMapped0;
   const offerLines = offer ? offerMonthlyLines(offer, offerSections, offerItems) : { monthlyGi: null, monthlyOfi: null };
   const issuer =
     offer?.companyId != null
@@ -2949,7 +3077,7 @@ function buildWinContext(user: User, lead: typeof schema.leads.$inferSelect, off
       : pickVal("contactEmail", [person?.email, personSrc], [tc?.email, "contractor"], [lead.prospectEmail, "lead"]),
     isCameraInstallation: pickVal(
       "isCameraInstallation",
-      [offerCategories.has("cctv") ? true : null, "offer"],
+      [offerCategories.has("cctv") || (ext?.cameraCount ?? 0) > 0 ? true : null, "offer"],
       [services.includes("kamery") ? true : null, "lead"],
       [false, "default"]
     ),
@@ -2969,7 +3097,7 @@ function buildWinContext(user: User, lead: typeof schema.leads.$inferSelect, off
     ),
     // G1 (bughunt 2026-11): szacunek z szansy tylko „bez oferty” — oferta bez pozycji miesięcznych
     // (sprzedaż jednorazowa) to brak abonamentu, a nie abonament z szansy.
-    monthlyAmount: pickVal("monthlyAmount", [offerMapped?.monthlyAmount, "offer"], [offer ? null : lead.estimatedMonthly, "lead"]) || null,
+    monthlyAmount: pickVal("monthlyAmount", [offerMapped?.monthlyAmount, "offer"], [withOffer ? null : lead.estimatedMonthly, "lead"]) || null,
     monthlyGi: pickVal("monthlyGi", [offerLines.monthlyGi, "offer"]) || null,
     monthlyOfi: pickVal("monthlyOfi", [offerLines.monthlyOfi, "offer"]) || null,
     contractLengthMonths:
@@ -3035,6 +3163,8 @@ function buildWinContext(user: User, lead: typeof schema.leads.$inferSelect, off
     contractorMode: contractor ? "existing" : "new",
     object,
     offer,
+    ext,
+    setupNoteLine,
     prefill: {
       leadId: lead.id,
       leadTitle: lead.title,
@@ -3062,7 +3192,7 @@ function buildWinContext(user: User, lead: typeof schema.leads.$inferSelect, off
       writeBlock: winWriteBlock(user, mode, object),
       canEditChanges: canOverrideChanges(user),
       earliestChangeDate: object && !canOverrideChanges(user) ? isoMinusDays(today, EARLIEST_CHANGE_DAYS) : null,
-      termsLocked: !!object && !canOverrideChanges(user) && !!offer,
+      termsLocked: !!object && !canOverrideChanges(user) && withOffer,
     },
   };
 }
@@ -3072,8 +3202,17 @@ app.get("/:id{[0-9]+}/win-prefill", async (c) => {
     const user = getUser(c);
     const lead = leadRow(idParam(c), user);
     const rawOffer = c.req.query("offerId");
+    // Paczka D: `externalOfferId=N` = oferta V-Tools (to samo co `offerId=-N`).
+    const rawExt = c.req.query("externalOfferId");
+    const extChoice = rawExt ? optInt(rawExt, "externalOfferId") : null;
     const choice =
-      c.req.query("noOffer") === "1" ? null : rawOffer ? optInt(rawOffer, "offerId") ?? undefined : undefined;
+      c.req.query("noOffer") === "1"
+        ? null
+        : extChoice != null
+          ? -extChoice
+          : rawOffer
+            ? optInt(rawOffer, "offerId") ?? undefined
+            : undefined;
     return c.json({ success: true, data: buildWinContext(user, lead, choice).prefill });
   } catch (error) {
     return handleError(c, error, "prefillu wygranej");
@@ -3118,6 +3257,55 @@ const WIN_INPUT_KEYS: (keyof WinValues)[] = [
   "contractorPhone",
   "contractorEmail",
 ];
+
+/**
+ * Paczka D: pozostałe oferty V-Tools szansy (wysłane / wybrane) → odrzucone po wygranej, z wpisem
+ * w dzienniku szansy. `keepId` = wygrana oferta V-Tools (ona sama dostaje `accepted` u wołającego).
+ */
+function closeOtherExternalOffers(tx: DbOrTx, leadId: number, keepId: number | null, chosen: string, user: User): number[] {
+  const others = tx
+    .select()
+    .from(schema.leadExternalOffers)
+    .where(and(eq(schema.leadExternalOffers.leadId, leadId), inArray(schema.leadExternalOffers.status, ["sent", "accepted"])))
+    .all()
+    .filter((o) => o.id !== keepId);
+  for (const o of others) {
+    tx.update(schema.leadExternalOffers)
+      .set({ status: "rejected", updatedBy: user?.id ?? null, updatedAt: sql`(datetime('now'))` })
+      .where(eq(schema.leadExternalOffers.id, o.id))
+      .run();
+    logActivity(tx, {
+      entityType: ENTITY,
+      entityId: leadId,
+      user,
+      action: "status_changed",
+      field: "vtools_offer",
+      oldValue: o.status,
+      newValue: "rejected",
+      summary: `Oferta ${externalOfferLabel(o)} zamknięta po wygranej szansy (wybrano ${chosen})`,
+    });
+  }
+  return others.map((o) => o.id);
+}
+
+/** Paczka D: wygrana oferta V-Tools → `accepted` (wpis w dzienniku szansy tylko przy zmianie statusu). */
+function acceptExternalOffer(tx: DbOrTx, leadId: number, ext: ExternalOfferRow, user: User, suffix: string): void {
+  if (ext.status === "accepted") return;
+  tx.update(schema.leadExternalOffers)
+    .set({ status: "accepted", updatedBy: user?.id ?? null, updatedAt: sql`(datetime('now'))` })
+    .where(eq(schema.leadExternalOffers.id, ext.id))
+    .run();
+  logActivity(tx, {
+    entityType: ENTITY,
+    entityId: leadId,
+    user,
+    action: "status_changed",
+    field: "vtools_offer",
+    oldValue: ext.status,
+    newValue: "accepted",
+    summary: `Oferta ${externalOfferLabel(ext)} zaakceptowana${suffix}`,
+  });
+}
 
 /** Pozostałe otwarte (draft/sent) oferty szansy → odrzucone z wpisem w dzienniku. */
 function closeOtherOffers(tx: DbOrTx, leadId: number, keepId: number | null, chosen: string, user: User): number[] {
@@ -3211,7 +3399,11 @@ app.post("/:id{[0-9]+}/win", async (c) => {
       throw new ApiError(400, "Szansa jest przegrana — przenieś ją do otwartego etapu, zanim oznaczysz wygraną");
     }
     const noOffer = b.noOffer === true;
-    const offerId = optInt(b.offerId, "offerId");
+    // Paczka D: oferta V-Tools = `externalOfferId` albo (lista arkusza) `offerId` ujemne = `-externalOfferId`.
+    const extIdIn = optInt(b.externalOfferId, "externalOfferId");
+    if (extIdIn != null && b.offerId != null && b.offerId !== "") throw new ApiError(400, "Podaj offerId ALBO externalOfferId, nie oba naraz");
+    const offerId = extIdIn != null ? -extIdIn : optInt(b.offerId, "offerId");
+    if (offerId === 0) throw new ApiError(400, "Nieprawidłowe offerId");
     if (noOffer && offerId != null) throw new ApiError(400, "Wybierz ofertę ALBO „bez oferty”, nie oba naraz");
     if (!noOffer && offerId == null) throw new ApiError(400, "Wybierz ofertę, z której wygrałeś, albo zaznacz „bez oferty”");
 
@@ -3231,6 +3423,7 @@ app.post("/:id{[0-9]+}/win", async (c) => {
     for (const k of WIN_INPUT_KEYS) {
       if (has(k)) values[k] = b[k];
     }
+    values.notes = withSetupLine(values.notes, ctx.setupNoteLine);
     // Termin startu podany w arkuszu = start okresów usług (prefill liczył je z szansy albo „dziś” szacunkowo).
     if (has("serviceStartDate") && !has("objectServices") && typeof values.serviceStartDate === "string" && values.serviceStartDate) {
       const start = values.serviceStartDate;
@@ -3319,7 +3512,7 @@ app.post("/:id{[0-9]+}/win", async (c) => {
       // (obniżki wymagają tam jawnego potwierdzenia — D3-9). Ręczne `changes` — zawsze tylko biuro.
       // W5-2 (R6): stan z prefillu liczymy TYLKO w trybie ścisłym — bez oferty prefill niesie kwotę z szansy,
       // a ta (np. sam przyrost 1 zł przy GI 100) potrafi dać ujemny ZDW i 400, choć arkusz jest poprawny.
-      const strict = mode === "renewal" || !!ctx.offer;
+      const strict = mode === "renewal" || !!ctx.offer || !!ctx.ext;
       // R9 (ADV3-1): w trybie ZLECENIA (rozbudowa) długość umowy, której oferta ani szansa nie niosą
       // (prefill pusty), podaje handlowiec w arkuszu — to warunek zlecenia (do kartoteki trafia dopiero
       // „Wprowadź do kartoteki” biura), a nie zmiana warunków ponad ofertę. Wartość z oferty/szansy
@@ -3341,7 +3534,7 @@ app.post("/:id{[0-9]+}/win", async (c) => {
       if (!sameServiceState(reference, changes.after)) {
         throw new GateError(
           403,
-          ctx.offer
+          ctx.offer || ctx.ext
             ? "Warunki inne niż w wybranej ofercie (kwoty, kamery, długość umowy, usługi) zatwierdza biuro (prawo edycji obiektów)"
             : "Zmianę warunków bez oferty zatwierdza biuro (prawo edycji obiektów) — podaj wartości z szansy albo wybierz ofertę",
           { code: "CHANGES_NEED_OBJECTS_EDIT", expected: reference }
@@ -3452,7 +3645,7 @@ app.post("/:id{[0-9]+}/win", async (c) => {
           action: "won",
           summary:
             `Szansa wygrana (odnowienie): „${lead.title}” — zmiana warunków od ${changes.effectiveDate}` +
-            (ctx.offer ? ` (oferta ${ctx.offer.number})` : " (bez oferty)") +
+            (ctx.offer ? ` (oferta ${ctx.offer.number})` : ctx.ext ? ` (oferta ${externalOfferLabel(ctx.ext)})` : " (bez oferty)") +
             (changes.labels.length ? `: ${changes.labels.join("; ")}` : ""),
         });
         let acceptedOfferId: number | null = null;
@@ -3474,11 +3667,14 @@ app.post("/:id{[0-9]+}/win", async (c) => {
           });
           acceptedOfferId = ctx.offer.id;
         }
-        const closedOfferIds = closeOtherOffers(tx, lead.id, acceptedOfferId, ctx.offer ? `ofertę ${ctx.offer.number}` : "odnowienie bez oferty", user);
+        const chosenLabel = ctx.offer ? `ofertę ${ctx.offer.number}` : ctx.ext ? `ofertę ${externalOfferLabel(ctx.ext)}` : "odnowienie bez oferty";
+        if (ctx.ext) acceptExternalOffer(tx, lead.id, ctx.ext, user, " — odnowienie z karty szansy (bez zlecenia)");
+        const closedOfferIds = closeOtherOffers(tx, lead.id, acceptedOfferId, chosenLabel, user);
+        const closedExternalOfferIds = closeOtherExternalOffers(tx, lead.id, ctx.ext?.id ?? null, chosenLabel, user);
         // R9 (ADV3-4): wygrana zamyka oczekującą prośbę o projekt i jej zadanie techniczne (jak przegrana/kosz).
         const closedEvents = closeLeadProjectRequests(tx, lead.id, user, "Szansa wygrana — prośba o projekt zamknięta").eventIds;
         touchLead(tx, lead.id);
-        return { acceptedOfferId, closedOfferIds, periodIds, closedEvents };
+        return { acceptedOfferId, closedOfferIds, closedExternalOfferIds, periodIds, closedEvents };
       });
       if (result.closedEvents.length) {
         publishCalendarChange({ department: "technical", kind: "updated", eventIds: result.closedEvents, actorUserId: user?.id ?? null });
@@ -3497,7 +3693,9 @@ app.post("/:id{[0-9]+}/win", async (c) => {
             createdContractor: false,
             createdObject: false,
             acceptedOfferId: result.acceptedOfferId,
+            acceptedExternalOfferId: ctx.ext?.id ?? null,
             closedOfferIds: result.closedOfferIds,
+            closedExternalOfferIds: result.closedExternalOfferIds,
             warehouseDocId: null,
             periodIds: result.periodIds,
           },
@@ -3526,6 +3724,8 @@ app.post("/:id{[0-9]+}/win", async (c) => {
       raw.createObject = true;
     }
     raw.leadId = lead.id;
+    // Paczka D: numer oferty V-Tools trafia do istniejącego pola zlecenia (formularz ZDW ma je od dawna).
+    if (ctx.ext) raw.vtoolsOfferNumber = ctx.ext.number;
     if (lead.salespersonId != null) raw.salespersonId = lead.salespersonId;
     else delete raw.salespersonId;
     delete raw.status;
@@ -3668,7 +3868,7 @@ app.post("/:id{[0-9]+}/win", async (c) => {
           : {}),
         summary:
           `Szansa wygrana: „${lead.title}” → zlecenie ${core.orderNumber}` +
-          (ctx.offer ? ` (oferta ${ctx.offer.number})` : " (bez oferty)") +
+          (ctx.offer ? ` (oferta ${ctx.offer.number})` : ctx.ext ? ` (oferta ${externalOfferLabel(ctx.ext)})` : " (bez oferty)") +
           (core.createdObject ? ", nowy obiekt" : ", istniejący obiekt") +
           (explicitNoSubscription ? ", bez abonamentu" : ""),
       });
@@ -3698,13 +3898,10 @@ app.post("/:id{[0-9]+}/win", async (c) => {
       }
 
       // Pozostałe otwarte oferty szansy — zamknięte (odrzucone): szansa wygrana jednym wariantem.
-      const closedOfferIds = closeOtherOffers(
-        tx,
-        lead.id,
-        acceptedOfferId,
-        ctx.offer ? `ofertę ${ctx.offer.number}` : "wygraną bez oferty",
-        user
-      );
+      const chosenLabel = ctx.offer ? `ofertę ${ctx.offer.number}` : ctx.ext ? `ofertę ${externalOfferLabel(ctx.ext)}` : "wygraną bez oferty";
+      if (ctx.ext) acceptExternalOffer(tx, lead.id, ctx.ext, user, ` — wygrana z karty szansy (zlecenie ${core.orderNumber})`);
+      const closedOfferIds = closeOtherOffers(tx, lead.id, acceptedOfferId, chosenLabel, user);
+      const closedExternalOfferIds = closeOtherExternalOffers(tx, lead.id, ctx.ext?.id ?? null, chosenLabel, user);
       // R9 (ADV3-4): wygrana zamyka oczekującą prośbę o projekt i jej zadanie techniczne (jak przegrana/kosz).
       const closedEvents = closeLeadProjectRequests(tx, lead.id, user, "Szansa wygrana — prośba o projekt zamknięta").eventIds;
       touchLead(tx, lead.id);
@@ -3717,7 +3914,9 @@ app.post("/:id{[0-9]+}/win", async (c) => {
         createdContractor: core.createdContractor,
         createdObject: core.createdObject,
         acceptedOfferId,
+        acceptedExternalOfferId: ctx.ext?.id ?? null,
         closedOfferIds,
+        closedExternalOfferIds,
         warehouseDocId,
         reactivatedContractor,
         // S-1 (test T3-S): ostrzeżenia z zakładania zlecenia (np. GI obok innych usług bez kwoty „w tym GI”) — arkusz je pokazuje.

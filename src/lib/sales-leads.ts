@@ -330,6 +330,15 @@ export function loadLeads(dbx: DbOrTx, ids: number[], now: string = zonedNow()):
     .all()) {
     if (r.leadId != null) offers.set(r.leadId, Number(r.n));
   }
+  // Paczka D: oferty przepisane z V-Tools liczą się jak oferty CRM.
+  for (const r of dbx
+    .select({ leadId: schema.leadExternalOffers.leadId, n: sql<number>`count(*)` })
+    .from(schema.leadExternalOffers)
+    .where(inArray(schema.leadExternalOffers.leadId, ids))
+    .groupBy(schema.leadExternalOffers.leadId)
+    .all()) {
+    offers.set(r.leadId, (offers.get(r.leadId) ?? 0) + Number(r.n));
+  }
   const contactsCount = new Map<number, number>();
   for (const r of dbx
     .select({ leadId: schema.contacts.leadId, n: sql<number>`count(*)` })

@@ -521,6 +521,42 @@ try {
   ok("kafelek dziedziczy szansę ze źródła", tile?.leadId === lead.id, tile?.leadId);
 
   // =========================================================================
+  // 6b. Notatka szansy (K5 testu karty szansy 2026-11-28): typ „notatka” BEZ noteId,
+  //     przypięta do szansy — kompozytor „Co ustaliłeś?” na karcie szansy.
+  // =========================================================================
+  const leadNote = await S("POST", "/calendar/events", {
+    department: "handlowy", type: "notatka", title: `${PREFIX} Notatka szansy`, description: "druga linia\ntrzecia",
+    startAt: DAY, endAt: DAY, allDay: true, status: "done", salespersonIds: [salesperson.id], leadId: lead.id,
+  });
+  ok("notatka szansy bez noteId → 201", leadNote.status === 201, leadNote);
+  const ln = one(leadNote);
+  ok("…typ notatka, noteId null, szansa zachowana", ln.type === "notatka" && ln.noteId == null && ln.leadId === lead.id, ln);
+  ok("…cały dzień (jeden), status wykonana, opis zachowany",
+    ln.allDay === true && ln.startAt === DAY && String(ln.endAt).startsWith(DAY2) && ln.status === "done" && ln.description === "druga linia\ntrzecia", ln);
+  const lnRow = db.select().from(schema.calendarEventSalespeople).where(eq(schema.calendarEventSalespeople.eventId, Number(ln.id))).all();
+  ok("…handlowiec przypisany (widać ją w „Moich” aktywnościach)", lnRow.some((r) => r.salespersonId === salesperson.id), lnRow);
+  const lnDetail = await S("GET", `/leads/${lead.id}`);
+  const lnAct = (lnDetail.data as { activities: { done: { id: number }[]; upcoming: { id: number }[]; overdue: { id: number }[] } }).activities;
+  ok("…nie jest następnym krokiem ani zaległą (wykonana)",
+    lnAct.done.some((e) => e.id === Number(ln.id)) && !lnAct.upcoming.some((e) => e.id === Number(ln.id)) && !lnAct.overdue.some((e) => e.id === Number(ln.id)), lnAct);
+  const lnPut = await S("PUT", `/calendar/events/${ln.id}`, {
+    department: "handlowy", type: "notatka", title: "Notatka", description: null,
+    startAt: DAY2, endAt: DAY2, allDay: true, status: "done", leadId: lead.id, noteId: null,
+  });
+  ok("PUT notatki szansy (jak okno wydarzenia) → 200, dzień zmieniony, treść bez zmian",
+    lnPut.status === 200 && one(lnPut).startAt === DAY2 && one(lnPut).title === `${PREFIX} Notatka szansy` && one(lnPut).description === "druga linia\ntrzecia", lnPut);
+  const noteNoLead = await S("POST", "/calendar/events", {
+    department: "handlowy", type: "notatka", title: `${PREFIX} bez szansy`, startAt: DAY, endAt: DAY, allDay: true,
+  });
+  ok("notatka handlowa bez noteId i bez szansy → 400", noteNoLead.status === 400, noteNoLead);
+  const noteTech = await T("POST", "/calendar/events", {
+    department: "technical", type: "notatka", title: `${PREFIX} techniczna`, startAt: DAY, endAt: DAY, allDay: true, leadId: lead.id,
+  });
+  ok("notatka techniczna bez noteId → 400 (szansa nic nie zmienia)", noteTech.status === 400, noteTech);
+  const lnNotes = await S("POST", `/calendar/events/${ln.id}/notes`, { text: `${PREFIX} dopisek` });
+  ok("notatka szansy nie przyjmuje dziennika notatek → 400", lnNotes.status === 400, lnNotes);
+
+  // =========================================================================
   // 7. Walidacja leadId / contactId
   // =========================================================================
   const badLead = await S("POST", "/calendar/events", {

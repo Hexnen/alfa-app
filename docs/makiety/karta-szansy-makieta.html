@@ -1,0 +1,843 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Karta szansy — makieta</title>
+<style>
+:root{
+  --bg:#f8fafc; --card:#ffffff; --fg:#0b1222; --fg2:#334155; --muted:#64748b; --faint:#94a3b8;
+  --line:#e2e8f0; --line2:#eef2f6; --soft:#f1f5f9; --primary:#0f172a; --primary-fg:#f8fafc;
+  --red:#dc2626; --red-bg:#fef2f2; --red-line:#fecaca;
+  --amber:#b45309; --amber-bg:#fffbeb; --amber-line:#fde68a;
+  --green:#047857; --green-bg:#ecfdf5; --green-line:#a7f3d0;
+  --violet:#6d28d9; --violet-bg:#f5f3ff; --orange:#c2410c; --orange-bg:#fff7ed;
+  --sky:#0369a1; --sky-bg:#f0f9ff;
+  --shadow:0 1px 2px rgba(15,23,42,.05);
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark){
+  :root:not([data-theme="light"]){
+    --bg:#020617; --card:#0b1222; --fg:#f1f5f9; --fg2:#cbd5e1; --muted:#94a3b8; --faint:#64748b;
+    --line:#1e293b; --line2:#162033; --soft:#131c2e; --primary:#f1f5f9; --primary-fg:#0f172a;
+    --red:#f87171; --red-bg:rgba(248,113,113,.10); --red-line:rgba(248,113,113,.35);
+    --amber:#fbbf24; --amber-bg:rgba(251,191,36,.10); --amber-line:rgba(251,191,36,.35);
+    --green:#34d399; --green-bg:rgba(52,211,153,.10); --green-line:rgba(52,211,153,.35);
+    --violet:#a78bfa; --violet-bg:rgba(167,139,250,.12); --orange:#fb923c; --orange-bg:rgba(251,146,60,.12);
+    --sky:#38bdf8; --sky-bg:rgba(56,189,248,.10);
+    --shadow:none; color-scheme: dark;
+  }
+}
+:root[data-theme="dark"]{
+  --bg:#020617; --card:#0b1222; --fg:#f1f5f9; --fg2:#cbd5e1; --muted:#94a3b8; --faint:#64748b;
+  --line:#1e293b; --line2:#162033; --soft:#131c2e; --primary:#f1f5f9; --primary-fg:#0f172a;
+  --red:#f87171; --red-bg:rgba(248,113,113,.10); --red-line:rgba(248,113,113,.35);
+  --amber:#fbbf24; --amber-bg:rgba(251,191,36,.10); --amber-line:rgba(251,191,36,.35);
+  --green:#34d399; --green-bg:rgba(52,211,153,.10); --green-line:rgba(52,211,153,.35);
+  --violet:#a78bfa; --violet-bg:rgba(167,139,250,.12); --orange:#fb923c; --orange-bg:rgba(251,146,60,.12);
+  --sky:#38bdf8; --sky-bg:rgba(56,189,248,.10);
+  --shadow:none; color-scheme: dark;
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--bg);color:var(--fg);font:14px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;-webkit-font-smoothing:antialiased}
+button{font:inherit;color:inherit}
+a{color:inherit;text-decoration:none}
+.ico{width:16px;height:16px;flex:none;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.ico.s{width:14px;height:14px}
+.ico.l{width:18px;height:18px}
+.num{font-variant-numeric:tabular-nums}
+
+/* ---------- pasek makiety (poza kartą) ---------- */
+.mockbar{position:sticky;top:0;z-index:50;display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;padding:10px 16px;background:var(--card);border-bottom:1px solid var(--line)}
+.mockbar b{font-size:13px;margin-right:4px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;padding:2px;background:var(--soft)}
+.seg button{border:0;background:transparent;padding:6px 12px;border-radius:6px;font-size:13px;color:var(--muted);cursor:pointer;white-space:nowrap}
+.seg button[aria-pressed="true"]{background:var(--card);color:var(--fg);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.08)}
+.mockbar .grp{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.mockbar .lbl{font-size:12px;color:var(--muted)}
+@media (max-width:600px){
+  .mockbar{position:static;gap:6px;padding:8px 12px}
+  .mockbar > .grp:first-child,.mockbar .lbl{display:none}
+  .seg button{padding:4px 8px;font-size:12px}
+}
+
+/* ---------- powłoka aplikacji ---------- */
+.shell{display:flex;min-height:calc(100vh - 54px)}
+.side{width:224px;flex:none;border-right:1px solid var(--line);background:var(--card);padding:16px 12px;display:none}
+.side .brand{font-weight:700;font-size:15px;padding:4px 8px 16px}
+.side .sec{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--faint);padding:12px 8px 4px}
+.side a{display:block;padding:6px 8px;border-radius:6px;color:var(--fg2);font-size:13px}
+.side a.on{background:var(--soft);color:var(--fg);font-weight:600}
+@media (min-width:1100px){ .side{display:block} }
+.main{flex:1;min-width:0;padding:20px 16px 40px}
+@media (min-width:768px){ .main{padding:24px 28px 48px} }
+
+/* ramka podglądu (kontener) */
+.frame{container-type:inline-size;container-name:card;max-width:1240px;margin:0 auto}
+.frame.phone{max-width:390px;border:1px solid var(--line);border-radius:28px;overflow:hidden;background:var(--bg);box-shadow:0 10px 40px rgba(15,23,42,.12)}
+.frame.phone .card-root{padding:12px 16px 0}
+
+.state{display:none}
+.state.on{display:block}
+
+/* ---------- karta: nagłówek ---------- */
+.back{display:inline-flex;align-items:center;gap:4px;color:var(--muted);font-size:13px;min-height:32px}
+.head{display:flex;gap:16px;align-items:flex-start;justify-content:space-between;margin-top:4px}
+.title{font-size:24px;line-height:1.2;font-weight:650;letter-spacing:-.015em;margin:0}
+.sub{margin-top:4px;color:var(--muted);font-size:13.5px}
+.sub strong{color:var(--fg2);font-weight:550}
+.actions{display:none;gap:8px;align-items:center;flex:none}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;height:36px;padding:0 14px;border-radius:8px;border:1px solid var(--line);background:var(--card);font-size:13.5px;font-weight:550;cursor:pointer;white-space:nowrap}
+.btn.primary{background:var(--primary);color:var(--primary-fg);border-color:var(--primary)}
+.btn.ghost{border-color:transparent;background:transparent}
+.btn.icon{width:36px;padding:0}
+.btn.sm{height:30px;padding:0 10px;font-size:12.5px}
+.btn.win{background:#047857;border-color:#047857;color:#fff}
+
+/* fakty: kto/ile/etap/do kiedy */
+.facts{display:grid;grid-template-columns:1fr 1fr;gap:14px 16px;margin:16px 0 0}
+.fact .k{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+.fact .v{font-size:18px;font-weight:650;margin-top:2px;letter-spacing:-.01em}
+.fact .v small{font-size:13px;font-weight:500;color:var(--muted)}
+.fact .h{font-size:12px;color:var(--muted);margin-top:1px}
+.fact.stagef{grid-column:1 / -1}
+.stagebar{display:flex;gap:3px;margin-top:8px}
+.stagebar span{flex:1;height:6px;border-radius:3px;background:var(--line)}
+.stagebar span.done{background:var(--fg2);opacity:.45}
+.stagebar span.cur{background:var(--violet);opacity:1}
+.stagebar.neg span.cur{background:var(--orange)}
+.stagelbl{display:flex;gap:3px;margin-top:5px}
+.stagelbl span{flex:1;font-size:11px;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.stagelbl span.cur{color:var(--fg);font-weight:600}
+.stagelbl span.lock::after{content:" ·🔒";font-size:9px}
+.pill{display:inline-flex;align-items:center;gap:4px;border-radius:999px;padding:1px 8px;font-size:12px;font-weight:600;line-height:20px}
+.pill.violet{background:var(--violet-bg);color:var(--violet)}
+.pill.orange{background:var(--orange-bg);color:var(--orange)}
+.pill.amber{background:var(--amber-bg);color:var(--amber)}
+.pill.green{background:var(--green-bg);color:var(--green)}
+.pill.muted{background:var(--soft);color:var(--muted)}
+.pill.sky{background:var(--sky-bg);color:var(--sky)}
+
+/* ---------- panel „Teraz” ---------- */
+.now{margin-top:18px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow);overflow:hidden}
+.now-grid{display:grid;grid-template-columns:1fr}
+.now-cell{padding:14px 16px}
+.now-cell + .now-cell{border-top:1px solid var(--line)}
+.eyebrow .progress{text-transform:none;letter-spacing:0;font-weight:500}
+.eyebrow{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);font-weight:600;display:flex;align-items:center;gap:6px}
+.next-title{font-size:17px;font-weight:650;margin:6px 0 2px;letter-spacing:-.01em}
+.next-meta{color:var(--muted);font-size:13px;display:flex;flex-wrap:wrap;gap:4px 10px;align-items:center}
+.next-meta .when{color:var(--fg);font-weight:600}
+.next-actions{display:flex;gap:6px;margin-top:10px;flex-wrap:wrap}
+.miss{list-style:none;margin:8px 0 0;padding:0;display:grid;gap:8px}
+.miss li{display:grid;gap:6px}
+.miss .lab{display:flex;align-items:center;gap:8px;font-weight:600;font-size:13.5px}
+.dot{width:8px;height:8px;border-radius:50%;flex:none;background:var(--red)}
+.dot.ok{background:var(--green)}
+.miss .lab{flex-wrap:wrap}
+.miss .lab .hint{margin-left:4px;font-weight:400;color:var(--muted);font-size:12px}
+.chips{display:flex;gap:6px;flex-wrap:wrap;padding-left:16px}
+.chip{border:1px solid var(--line);background:var(--card);border-radius:8px;padding:0 12px;height:32px;font-size:13px;cursor:pointer}
+.progress{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--muted)}
+.progress i{display:block;width:90px;height:6px;border-radius:3px;background:var(--line);position:relative;overflow:hidden}
+.progress i b{position:absolute;inset:0 auto 0 0;background:var(--violet);border-radius:3px}
+.progress.ok i b{background:var(--green)}
+.alerts{display:grid;gap:0;border-top:1px solid var(--line)}
+.alert{display:flex;gap:10px;align-items:flex-start;padding:9px 16px;font-size:13px}
+.alert + .alert{border-top:1px solid var(--line2)}
+.alert .ico{margin-top:2px}
+.alert.warn{background:var(--amber-bg);color:var(--fg2)}
+.alert.warn .ico{color:var(--amber)}
+.alert.info{color:var(--fg2)}
+.alert.info .ico{color:var(--sky)}
+.alert.ok .ico{color:var(--green)}
+.alert a{font-weight:600;text-decoration:underline;text-underline-offset:2px}
+details.more{margin-top:10px}
+details.more summary{cursor:pointer;list-style:none;font-size:12.5px;color:var(--muted);display:flex;align-items:center;gap:4px}
+details.more summary::-webkit-details-marker{display:none}
+details.more[open] summary .chev{transform:rotate(90deg)}
+.chev{transition:transform .15s}
+details.more ul{margin:6px 0 0;padding-left:20px;color:var(--fg2);font-size:13px}
+
+/* ---------- zakładki (telefon) ---------- */
+.tabs{display:flex;gap:4px;margin:18px 0 0;border-bottom:1px solid var(--line);overflow-x:auto}
+.tabs button{border:0;background:none;padding:10px 12px;font-size:13.5px;color:var(--muted);cursor:pointer;border-bottom:2px solid transparent;margin-bottom:-1px;white-space:nowrap;min-height:44px}
+.tabs button[aria-selected="true"]{color:var(--fg);font-weight:600;border-color:var(--fg)}
+.tabs .cnt{font-size:11px;color:var(--faint);margin-left:3px}
+
+.body{display:block;margin-top:14px}
+.col-main,.col-side{min-width:0}
+.panel{display:none}
+.panel.on{display:block}
+
+/* ---------- strumień aktywności ---------- */
+.box{background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:var(--shadow)}
+.composer{padding:12px}
+.composer textarea{width:100%;resize:none;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--fg);padding:10px 12px;font:inherit;min-height:44px}
+.composer textarea::placeholder{color:var(--faint)}
+.composer .row{display:flex;gap:6px;align-items:center;margin-top:8px;flex-wrap:wrap}
+.tchip{display:inline-flex;align-items:center;gap:5px;height:30px;padding:0 10px;border-radius:999px;border:1px solid var(--line);background:var(--card);font-size:12.5px;color:var(--fg2);cursor:pointer}
+.tchip.on{background:var(--soft);border-color:var(--faint);color:var(--fg);font-weight:600}
+.composer .spacer{flex:1}
+.composer .plan{font-size:12.5px;color:var(--muted);display:inline-flex;align-items:center;gap:6px}
+.composer .plan input{accent-color:var(--primary)}
+.streamhead{display:flex;justify-content:space-between;align-items:center;padding:12px 14px 4px;gap:8px;flex-wrap:wrap}
+.streamhead h3{margin:0;font-size:14px;font-weight:650}
+.filt{display:flex;gap:4px}
+.filt button{border:0;background:none;font-size:12px;color:var(--muted);padding:4px 8px;border-radius:6px;cursor:pointer}
+.filt button.on{background:var(--soft);color:var(--fg);font-weight:600}
+.stream{list-style:none;margin:0;padding:4px 14px 10px}
+.grp-lbl{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--faint);font-weight:600;padding:12px 0 4px}
+.it{display:grid;grid-template-columns:28px 1fr auto;gap:10px;padding:9px 0;border-top:1px solid var(--line2)}
+.grp-lbl + .it{border-top:0}
+.it .av{width:28px;height:28px;border-radius:50%;display:flex;align-items:center;justify-content:center;background:var(--soft);color:var(--fg2)}
+.it.plan .av{background:var(--sky-bg);color:var(--sky)}
+.it .t{font-weight:600;font-size:13.5px}
+.it .t .ty{font-weight:500;color:var(--muted)}
+.it .d{color:var(--fg2);font-size:13px;margin-top:2px}
+.it .m{color:var(--muted);font-size:12px;margin-top:2px}
+.it .r{font-size:12px;color:var(--muted);white-space:nowrap;text-align:right}
+.it.sys{grid-template-columns:28px 1fr auto;padding:5px 0}
+.it.sys .av{background:transparent;width:28px;height:20px}
+.it.sys .av i{width:6px;height:6px;border-radius:50%;background:var(--faint);display:block}
+.it.sys .t{font-weight:400;color:var(--muted);font-size:12.5px}
+.it.sys .t b{color:var(--fg2);font-weight:550}
+.it .att{display:inline-flex;gap:4px;align-items:center;margin-top:4px;font-size:12px;color:var(--muted)}
+.showmore{display:block;width:100%;border:0;background:none;color:var(--muted);font-size:12.5px;padding:8px;border-top:1px solid var(--line2);cursor:pointer}
+
+/* ---------- prawa kolumna: bloki faktów ---------- */
+.side-blocks{display:flex;flex-direction:column;gap:14px}
+.blk{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;box-shadow:var(--shadow)}
+.blk-h{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px}
+.blk-h h3{margin:0;font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);font-weight:600}
+.lnk{font-size:12.5px;color:var(--muted);background:none;border:0;cursor:pointer;display:inline-flex;align-items:center;gap:4px;padding:4px 0}
+.lnk:hover{color:var(--fg)}
+.person{display:flex;justify-content:space-between;gap:10px;align-items:flex-start}
+.person + .person{margin-top:10px;padding-top:10px;border-top:1px solid var(--line2)}
+.person .n{font-weight:650;font-size:14.5px}
+.person .role{color:var(--muted);font-size:12.5px}
+.person .c{display:flex;flex-direction:column;gap:2px;margin-top:4px;font-size:13px}
+.person .c a{display:inline-flex;gap:6px;align-items:center;color:var(--fg2)}
+.star{color:#f59e0b}
+.callbtn{width:36px;height:36px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;border:1px solid var(--line);background:var(--card);flex:none}
+dl.kv{margin:0;display:grid;grid-template-columns:auto 1fr;gap:6px 12px;font-size:13px}
+dl.kv dt{color:var(--muted)}
+dl.kv dd{margin:0;text-align:right;font-weight:550;color:var(--fg)}
+dl.kv dd.miss{color:var(--red);font-weight:600}
+.big-line{font-size:15px;font-weight:650}
+.quiet{color:var(--muted);font-size:12.5px}
+.svc{display:flex;gap:6px;flex-wrap:wrap;margin:8px 0 10px}
+.notes{font-size:13px;color:var(--fg2);margin:0;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
+.notes p{margin:0 0 4px}
+.offer{border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.offer + .offer{margin-top:8px}
+.offer.pick{border-color:var(--green-line);background:var(--green-bg)}
+.offer .top{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.offer .no{font-weight:650;font-size:13.5px}
+.offer .what{color:var(--muted);font-size:12.5px;margin-top:1px}
+.offer .amt{display:flex;gap:14px;margin-top:8px;align-items:baseline;flex-wrap:wrap}
+.offer .amt b{font-size:17px;letter-spacing:-.01em}
+.offer .amt span{color:var(--muted);font-size:12.5px}
+.offer.dim{padding:8px 12px}
+.offer.dim .amt{margin-top:2px}
+.offer.dim .amt b{font-size:13.5px;font-weight:600}
+.proj{display:flex;gap:12px;align-items:center}
+.thumb{width:64px;height:48px;border-radius:8px;flex:none;background:
+  linear-gradient(135deg,rgba(100,116,139,.18),rgba(100,116,139,.05)),
+  repeating-linear-gradient(0deg,transparent 0 11px,rgba(100,116,139,.18) 11px 12px),
+  repeating-linear-gradient(90deg,transparent 0 11px,rgba(100,116,139,.18) 11px 12px);border:1px solid var(--line);position:relative}
+.thumb::after{content:"";position:absolute;left:18px;top:14px;width:22px;height:16px;border:2px solid var(--violet);border-radius:3px;opacity:.6}
+.req{display:flex;gap:10px;align-items:flex-start;font-size:13px}
+.req .ico{color:var(--amber);margin-top:2px}
+details.blk summary{cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center}
+details.blk summary::-webkit-details-marker{display:none}
+details.blk summary h3{margin:0;font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);font-weight:600}
+details.blk[open] summary{margin-bottom:10px}
+details.blk[open] summary .chev{transform:rotate(90deg)}
+.ready{list-style:none;margin:0;padding:0;display:grid;gap:6px;font-size:13px}
+.ready li{display:flex;gap:8px;align-items:baseline;justify-content:space-between}
+.ready li span:first-child{display:flex;gap:8px;align-items:center;color:var(--muted)}
+.ready li b{font-weight:550;text-align:right}
+.ready .src{font-size:11px;color:var(--faint);font-weight:400;display:block}
+
+/* ---------- dolny pasek (telefon) ---------- */
+.bottombar{position:sticky;bottom:0;z-index:20;display:flex;gap:8px;align-items:center;padding:10px 0 12px;margin-top:16px;background:linear-gradient(to top,var(--bg) 80%,transparent)}
+.bottombar .btn{height:44px}
+.bottombar .btn.icon{width:44px}
+.bottombar .btn.primary,.bottombar .btn.win{flex:1}
+
+/* ---------- szeroki układ (≥ 900 px kontenera) ---------- */
+@container card (min-width: 900px){
+  .actions{display:flex}
+  .title{font-size:26px}
+  .facts{grid-template-columns:repeat(3,minmax(0,auto)) minmax(260px,1fr);gap:16px 40px;margin-top:20px;align-items:start}
+  .fact .v{font-size:22px}
+  .fact.stagef{grid-column:auto}
+  .now-grid{grid-template-columns:minmax(0,1fr) minmax(0,1.1fr)}
+  .now-cell{padding:16px 20px}
+  .now-cell + .now-cell{border-top:0;border-left:1px solid var(--line)}
+  .alert{padding:10px 20px}
+  .tabs{display:none}
+  .bottombar{display:none}
+  .body{display:grid;grid-template-columns:minmax(0,1.75fr) minmax(320px,1fr);gap:20px;margin-top:20px;align-items:start}
+  .panel{display:block}
+  .col-side{display:flex;flex-direction:column;gap:14px}
+  .col-side .panel,.col-side .side-blocks{display:contents}
+  .col-side .o-last{order:9}
+  .col-side .o-first{order:-1}
+}
+@container card (max-width: 899px){
+  .card-root .hide-narrow{display:none}
+  .facts{grid-template-columns:repeat(3,minmax(0,1fr));gap:12px 12px;margin-top:12px}
+  .fact .v{font-size:16px;white-space:nowrap}
+  .fact .v small{font-size:11.5px}
+  .fact .h{font-size:11.5px}
+  .fact .h .hide-narrow{display:none}
+  .stagelbl span{font-size:10.5px}
+  .miss .lab .hint{flex-basis:100%;padding-left:16px}
+}
+@container card (max-width: 420px){
+  .title{font-size:20px}
+  .fact .v{font-size:17px}
+}
+
+/* ---------- uzasadnienie (pod makietą) ---------- */
+.why{max-width:1240px;margin:56px auto 0;border-top:1px solid var(--line);padding-top:24px;color:var(--fg2)}
+.why h2{font-size:18px;margin:0 0 4px;color:var(--fg)}
+.why h3{font-size:14px;margin:20px 0 6px;color:var(--fg)}
+.why p,.why li{font-size:13.5px;max-width:78ch}
+.why ul{padding-left:20px;margin:6px 0}
+.why table{border-collapse:collapse;font-size:12.5px;margin-top:8px;width:100%;max-width:1000px}
+.why th,.why td{border:1px solid var(--line);padding:6px 8px;text-align:left;vertical-align:top}
+.why th{background:var(--soft);font-weight:600}
+.tbl-wrap{overflow-x:auto}
+</style>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-phone" viewBox="0 0 24 24"><path d="M22 16.9v3a2 2 0 0 1-2.2 2 19.8 19.8 0 0 1-8.6-3.1 19.5 19.5 0 0 1-6-6A19.8 19.8 0 0 1 2.1 4.2 2 2 0 0 1 4.1 2h3a2 2 0 0 1 2 1.7c.1.9.4 1.8.7 2.7a2 2 0 0 1-.5 2.1L8 9.8a16 16 0 0 0 6 6l1.3-1.3a2 2 0 0 1 2.1-.4c.9.3 1.8.6 2.7.7a2 2 0 0 1 1.7 2z"/></symbol>
+  <symbol id="i-cal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18M12 14v4M10 16h4"/></symbol>
+  <symbol id="i-mail" viewBox="0 0 24 24"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="m22 7-10 6L2 7"/></symbol>
+  <symbol id="i-pin" viewBox="0 0 24 24"><path d="M20 10c0 6-8 12-8 12S4 16 4 10a8 8 0 0 1 16 0z"/><circle cx="12" cy="10" r="3"/></symbol>
+  <symbol id="i-fileplus" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M12 18v-6M9 15h6"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8"/></symbol>
+  <symbol id="i-trophy" viewBox="0 0 24 24"><path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6M18 9h1.5a2.5 2.5 0 0 0 0-5H18M4 22h16M10 14.7V17c0 .6-.5 1-1 1.2C7.8 18.8 7 20.2 7 22M14 14.7V17c0 .6.5 1 1 1.2 1.2.6 2 2 2 3.8M18 2H6v7a6 6 0 0 0 12 0z"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></symbol>
+  <symbol id="i-alert" viewBox="0 0 24 24"><path d="m21.7 18-8-14a2 2 0 0 0-3.4 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.7-3zM12 9v4M12 17h.01"/></symbol>
+  <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7M19 12H5"/></symbol>
+  <symbol id="i-star" viewBox="0 0 24 24"><path d="m12 2 3.1 6.3 6.9 1-5 4.9 1.2 6.8L12 17.8 5.8 21l1.2-6.8-5-4.9 6.9-1z"/></symbol>
+  <symbol id="i-cam" viewBox="0 0 24 24"><path d="M14.5 4h-5L7 7H4a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-3z"/><circle cx="12" cy="13" r="3"/></symbol>
+  <symbol id="i-ruler" viewBox="0 0 24 24"><path d="m15 5 4 4M13 7 8.7 2.7a2.4 2.4 0 0 0-3.4 0L2.7 5.3a2.4 2.4 0 0 0 0 3.4L7 13M8 6l2-2M2 22l5.5-1.5L21.2 6.8a2 2 0 0 0-2.8-2.8L4.6 17.8z"/></symbol>
+  <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8"/></symbol>
+  <symbol id="i-note" viewBox="0 0 24 24"><path d="M12 20h9M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z"/></symbol>
+  <symbol id="i-handshake" viewBox="0 0 24 24"><path d="m11 17 2 2a1 1 0 1 0 3-3"/><path d="m14 14 2.5 2.5a1 1 0 1 0 3-3l-3.9-3.9a3 3 0 0 0-4.2 0l-.9.9a1 1 0 1 1-3-3l2.8-2.8a5.8 5.8 0 0 1 7.1-.9l.5.3a4 4 0 0 0 2.8.5L21 4M21 3l1 11h-2M3 3 2 14l6.5 6.5a1 1 0 1 0 3-3M3 4h8"/></symbol>
+  <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/></symbol>
+  <symbol id="i-clip" viewBox="0 0 24 24"><path d="m21.4 11-9.2 9.2a6 6 0 0 1-8.5-8.5l9.2-9.2a4 4 0 0 1 5.7 5.7l-9.2 9.2a2 2 0 0 1-2.8-2.8l8.5-8.5"/></symbol>
+  <symbol id="i-wrench" viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.8-3.8a6 6 0 0 1-7.9 7.9l-6.9 6.9a2.1 2.1 0 0 1-3-3l6.9-6.9a6 6 0 0 1 7.9-7.9z"/></symbol>
+  <symbol id="i-ext" viewBox="0 0 24 24"><path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="m22 2-7 20-4-9-9-4zM22 2 11 13"/></symbol>
+</svg>
+
+<div class="mockbar">
+  <div class="grp"><b>Karta szansy — makieta</b></div>
+  <div class="grp"><span class="lbl">Stan</span>
+    <div class="seg" id="seg-state">
+      <button aria-pressed="true" data-state="a">W środku lejka (przed wyceną)</button>
+      <button aria-pressed="false" data-state="b">Tuż przed wygraną</button>
+    </div>
+  </div>
+  <div class="grp"><span class="lbl">Podgląd</span>
+    <div class="seg" id="seg-view">
+      <button aria-pressed="true" data-view="auto">Szerokość okna</button>
+      <button aria-pressed="false" data-view="phone">Telefon 390 px</button>
+    </div>
+  </div>
+  <div class="grp"><span class="lbl">Motyw</span>
+    <div class="seg" id="seg-theme">
+      <button aria-pressed="true" data-theme="">Systemowy</button>
+      <button aria-pressed="false" data-theme="light">Jasny</button>
+      <button aria-pressed="false" data-theme="dark">Ciemny</button>
+    </div>
+  </div>
+</div>
+
+<div class="shell">
+  <nav class="side" aria-label="Menu aplikacji">
+    <div class="brand">Alfa</div>
+    <div class="sec">Kadry</div><a>Pracownicy</a><a>Godziny</a>
+    <div class="sec">CMA</div><a>Obiekty</a><a>Podjazdy</a>
+    <div class="sec">Techniczny</div><a>Kalendarz</a><a>Oferty</a><a>Magazyn</a>
+    <div class="sec">Handlowy</div><a>Pulpit</a><a class="on">Szanse sprzedaży</a><a>Kontakty</a><a>Kalendarz handlowy</a>
+  </nav>
+
+  <main class="main">
+   <div class="frame" id="frame">
+    <div class="card-root">
+
+<!-- =====================================================================
+     STAN A — WIZJA, PRZED WYCENĄ, Z BRAKAMI
+     ===================================================================== -->
+<section class="state on" data-state="a">
+  <a class="back" href="#"><svg class="ico s"><use href="#i-back"/></svg> Szanse sprzedaży</a>
+
+  <div class="head">
+    <div style="min-width:0">
+      <h1 class="title">Auto-Mobil — monitoring placu i salonu</h1>
+      <div class="sub"><strong>Auto-Mobil Sp. z o.o.</strong><span class="hide-narrow"> · Radom, ul. Mobilna 12 · opiekun: Marta Kowalczyk</span></div>
+    </div>
+    <div class="actions">
+      <button class="btn primary"><svg class="ico"><use href="#i-fileplus"/></svg>Zrób ofertę</button>
+      <button class="btn"><svg class="ico"><use href="#i-cal"/></svg>Zaplanuj</button>
+      <button class="btn icon" aria-label="Więcej akcji"><svg class="ico"><use href="#i-more"/></svg></button>
+    </div>
+  </div>
+
+  <div class="facts">
+    <div class="fact">
+      <div class="k">Abonament</div>
+      <div class="v num"><span class="hide-narrow">ok. </span>690 zł <small>/ mies.</small></div>
+      <div class="h">szacunek</div>
+    </div>
+    <div class="fact">
+      <div class="k">Wdrożenie</div>
+      <div class="v num"><span class="hide-narrow">ok. </span>14 800 zł</div>
+      <div class="h">szacunek</div>
+    </div>
+    <div class="fact">
+      <div class="k">Zamknięcie</div>
+      <div class="v">18 grudnia</div>
+      <div class="h">za 20 dni</div>
+    </div>
+    <div class="fact stagef">
+      <div class="k">Etap</div>
+      <div class="stagebar"><span class="done"></span><span class="done"></span><span class="cur"></span><span></span><span></span></div>
+      <div class="stagelbl"><span>Nowy</span><span>Kontakt</span><span class="cur">Wizja</span><span>Oferta</span><span>Negocjacje</span></div>
+    </div>
+  </div>
+
+  <div class="now">
+    <div class="now-grid">
+      <div class="now-cell">
+        <div class="eyebrow"><svg class="ico s"><use href="#i-clock"/></svg>Następny krok</div>
+        <div class="next-title">Telefon: omówić zakres i budżet z p. Wróblem</div>
+        <div class="next-meta"><span class="when">pon. 30 listopada, 10:00</span><span>za 2 dni</span><a href="#" style="display:inline-flex;gap:4px;align-items:center"><svg class="ico s"><use href="#i-phone"/></svg>600 800 900</a></div>
+        <div class="next-actions">
+          <button class="btn sm"><svg class="ico s"><use href="#i-check"/></svg>Zrobione</button>
+          <button class="btn sm ghost">Przełóż</button>
+        </div>
+      </div>
+      <div class="now-cell">
+        <div class="eyebrow" style="justify-content:space-between"><span>Do etapu „Oferta”</span>
+          <span class="progress num">6 z 8<i><b style="width:75%"></b></i></span></div>
+        <ul class="miss">
+          <li>
+            <div class="lab"><span class="dot"></span>Typ instalacji <span class="hint">zapisze się przy obiekcie</span></div>
+            <div class="chips"><button class="chip">Nowa instalacja</button><button class="chip">Przejęcie</button></div>
+          </li>
+          <li>
+            <div class="lab"><span class="dot"></span>Oferta przy szansie <span class="hint">utworzenie oferty samo przesunie etap</span></div>
+          </li>
+        </ul>
+        <details class="more">
+          <summary><svg class="ico s chev"><use href="#i-chev"/></svg>Później, do zlecenia: 4 pola — część uzupełni się z oferty</summary>
+          <ul><li>E-mail do faktur (domyślnie e-mail klienta)</li><li>Kontakt na obiekcie z telefonem (domyślnie p. Wróbel)</li><li>Termin startu usługi</li><li>Liczba kamer i długość umowy (z wybranej oferty)</li></ul>
+        </details>
+      </div>
+    </div>
+    <div class="alerts">
+      <div class="alert info"><svg class="ico"><use href="#i-wrench"/></svg><span>Prośba do technika o projekt CCTV czeka od 2 dni — Tomasz Lis, termin pon. 30 listopada. <a href="#">Pokaż</a></span></div>
+    </div>
+  </div>
+
+  <div class="tabs" role="tablist">
+    <button role="tab" aria-selected="true" data-tab="act">Aktywność<span class="cnt">7</span></button>
+    <button role="tab" aria-selected="false" data-tab="cli">Klient i obiekt</button>
+    <button role="tab" aria-selected="false" data-tab="off">Oferty i projekt</button>
+  </div>
+
+  <div class="body">
+    <div class="col-main">
+      <div class="panel on" data-panel="act">
+        <div class="box">
+          <div class="composer">
+            <textarea rows="1" placeholder="Co ustaliłeś? Dopisz notatkę z rozmowy…"></textarea>
+            <div class="row">
+              <button class="tchip on"><svg class="ico s"><use href="#i-phone"/></svg>Telefon</button>
+              <button class="tchip"><svg class="ico s"><use href="#i-handshake"/></svg>Spotkanie</button>
+              <button class="tchip"><svg class="ico s"><use href="#i-mail"/></svg>Mail</button>
+              <button class="tchip"><svg class="ico s"><use href="#i-note"/></svg>Notatka</button>
+              <span class="spacer"></span>
+              <label class="plan hide-narrow"><input type="checkbox" checked> potem zaplanuj następny krok</label>
+              <button class="btn sm primary">Zapisz</button>
+            </div>
+          </div>
+          <div class="streamhead" style="border-top:1px solid var(--line)">
+            <h3>Historia</h3>
+            <div class="filt"><button class="on">Wszystko</button><button>Rozmowy</button><button>Zmiany</button></div>
+          </div>
+          <ul class="stream">
+            <li class="grp-lbl">Zaplanowane</li>
+            <li class="it plan"><span class="av"><svg class="ico s"><use href="#i-phone"/></svg></span>
+              <div><div class="t">Omówić zakres i budżet z p. Wróblem <span class="ty">· telefon</span></div>
+              <div class="m">Marta Kowalczyk</div></div>
+              <div class="r">pon. 30.11, 10:00</div></li>
+            <li class="grp-lbl">Wykonane</li>
+            <li class="it"><span class="av"><svg class="ico s"><use href="#i-eye"/></svg></span>
+              <div><div class="t">Wizja lokalna — plac, salon i serwis <span class="ty">· wizja</span></div>
+              <div class="d">Plac ok. 2 500 m², 70 aut na ekspozycji. Słabe punkty: brama od ul. Kwiatkowskiego, tył serwisu bez oświetlenia. Prąd do słupów do potwierdzenia z elektrykiem.</div>
+              <div class="att"><svg class="ico s"><use href="#i-clip"/></svg>18 zdjęć</div></div>
+              <div class="r">wczoraj</div></li>
+            <li class="it sys"><span class="av"><i></i></span><div class="t"><b>Marta Kowalczyk</b> przeniosła na etap <b>Wizja</b> i poprosiła technika o projekt</div><div class="r">wczoraj</div></li>
+            <li class="it"><span class="av"><svg class="ico s"><use href="#i-mail"/></svg></span>
+              <div><div class="t">Klient przysłał plan zagospodarowania (PZT) <span class="ty">· mail</span></div>
+              <div class="att"><svg class="ico s"><use href="#i-clip"/></svg>PZT_AutoMobil.pdf</div></div>
+              <div class="r">3 dni temu</div></li>
+            <li class="it"><span class="av"><svg class="ico s"><use href="#i-phone"/></svg></span>
+              <div><div class="t">Pierwsza rozmowa, umówiona wizja <span class="ty">· telefon</span></div>
+              <div class="d">Dwie kradzieże kół w październiku. Mają 4 stare kamery analogowe — do wymiany. Decyduje właściciel, p. Wróbel przygotowuje temat.</div></div>
+              <div class="r">5 dni temu</div></li>
+            <li class="it sys"><span class="av"><i></i></span><div class="t">Szansa utworzona z polecenia · dane firmy pobrane z wykazu VAT</div><div class="r">6 dni temu</div></li>
+          </ul>
+        </div>
+      </div>
+    </div>
+
+    <div class="col-side">
+      <div class="panel" data-panel="cli">
+        <div class="side-blocks">
+          <div class="blk">
+            <div class="blk-h"><h3>Osoba kontaktowa</h3><button class="lnk">+ Dodaj</button></div>
+            <div class="person">
+              <div><div class="n">Paweł Wróbel <svg class="ico s star" style="fill:#f59e0b;vertical-align:-2px"><use href="#i-star"/></svg></div>
+                <div class="role">kierownik salonu</div>
+                <div class="c"><a href="#"><svg class="ico s"><use href="#i-phone"/></svg>600 800 900</a><a href="#"><svg class="ico s"><use href="#i-mail"/></svg>p.wrobel@auto-mobil.pl</a></div></div>
+              <a class="callbtn" href="#" aria-label="Zadzwoń"><svg class="ico"><use href="#i-phone"/></svg></a>
+            </div>
+            <div class="person">
+              <div><div class="n" style="font-size:13.5px">Anna Sikora</div><div class="role">księgowość · a.sikora@auto-mobil.pl</div></div>
+            </div>
+          </div>
+
+          <div class="blk">
+            <div class="blk-h"><h3>Ustalenia</h3><button class="lnk"><svg class="ico s"><use href="#i-note"/></svg>Edytuj</button></div>
+            <div class="notes">
+              <p>Kradzieże kół na placu (2× w październiku), chcą widzieć plac w nocy i mieć reakcję, nie tylko nagranie.</p>
+              <p>Konkurencja wyceniła ok. 590 zł/mies. bez wideoweryfikacji. Budżet „do 700 zł”.</p>
+              <p>Decyzja właściciela po prezentacji — najlepiej przed świętami.</p>
+            </div>
+          </div>
+
+          <div class="blk">
+            <div class="blk-h"><h3>Obiekt i zakres</h3><button class="lnk"><svg class="ico s"><use href="#i-pin"/></svg>Mapa</button></div>
+            <div class="big-line">Salon Auto-Mobil Radom</div>
+            <div class="quiet">Salon samochodowy · ul. Mobilna 12, Radom · nowy obiekt, powstanie przy wygranej</div>
+            <div class="svc"><span class="pill violet"><svg class="ico s"><use href="#i-cam"/></svg>Kamery</span><span class="pill sky">Wideoweryfikacja</span></div>
+            <dl class="kv">
+              <dt>Kamery (szacunek)</dt><dd class="num">ok. 12</dd>
+              <dt>Typ instalacji</dt><dd class="miss">brak</dd>
+            </dl>
+          </div>
+
+          <details class="blk o-last">
+            <summary><h3>Szczegóły szansy</h3><svg class="ico s chev" style="color:var(--muted)"><use href="#i-chev"/></svg></summary>
+            <dl class="kv">
+              <dt>Klient</dt><dd>prospekt, NIP 975-927-58-07</dd>
+              <dt>Rodzaj szansy</dt><dd>Nowy obiekt</dd>
+              <dt>Źródło</dt><dd>Polecenie</dd>
+              <dt>Ważony abonament (40%)</dt><dd class="num">276 zł / mies.</dd>
+              <dt>Ostatni kontakt</dt><dd>wczoraj</dd>
+              <dt>Zlecenie</dt><dd>powstanie przy wygranej</dd>
+            </dl>
+          </details>
+        </div>
+      </div>
+
+      <div class="panel" data-panel="off">
+        <div class="side-blocks">
+          <div class="blk">
+            <div class="blk-h"><h3>Projekt CCTV</h3><button class="lnk">Nowy projekt</button></div>
+            <div class="req"><svg class="ico"><use href="#i-wrench"/></svg><div><b>Prośba do technika — czeka</b><div class="quiet">Tomasz Lis · termin pon. 30.11 · „12–14 kamer, plac + serwis, zdjęcia z wizji w kalendarzu”</div><button class="lnk">Wycofaj prośbę</button></div></div>
+          </div>
+          <div class="blk">
+            <div class="blk-h"><h3>Oferty</h3></div>
+            <div class="quiet">Jeszcze nie ma oferty. Możesz ją zrobić od razu z danych szansy albo poczekać na projekt technika.</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="bottombar">
+    <a class="btn icon" href="#" aria-label="Zadzwoń"><svg class="ico"><use href="#i-phone"/></svg></a>
+    <button class="btn primary"><svg class="ico"><use href="#i-fileplus"/></svg>Zrób ofertę</button>
+    <button class="btn icon" aria-label="Zaplanuj"><svg class="ico"><use href="#i-cal"/></svg></button>
+    <button class="btn icon" aria-label="Więcej akcji"><svg class="ico"><use href="#i-more"/></svg></button>
+  </div>
+</section>
+
+<!-- =====================================================================
+     STAN B — NEGOCJACJE, TUŻ PRZED WYGRANĄ
+     ===================================================================== -->
+<section class="state" data-state="b">
+  <a class="back" href="#"><svg class="ico s"><use href="#i-back"/></svg> Szanse sprzedaży</a>
+
+  <div class="head">
+    <div style="min-width:0">
+      <h1 class="title">Auto-Mobil — monitoring placu i salonu</h1>
+      <div class="sub"><strong>Auto-Mobil Sp. z o.o.</strong><span class="hide-narrow"> · Radom, ul. Mobilna 12 · opiekun: Marta Kowalczyk</span></div>
+    </div>
+    <div class="actions">
+      <button class="btn win"><svg class="ico"><use href="#i-trophy"/></svg>Wygrana — utwórz zlecenie</button>
+      <button class="btn"><svg class="ico"><use href="#i-cal"/></svg>Zaplanuj</button>
+      <button class="btn icon" aria-label="Więcej akcji"><svg class="ico"><use href="#i-more"/></svg></button>
+    </div>
+  </div>
+
+  <div class="facts">
+    <div class="fact">
+      <div class="k">Abonament</div>
+      <div class="v num">720 zł <small>/ mies.</small></div>
+      <div class="h">z oferty <span class="num">…/004</span></div>
+    </div>
+    <div class="fact">
+      <div class="k">Wdrożenie</div>
+      <div class="v num">9 900 zł</div>
+      <div class="h">jednorazowo</div>
+    </div>
+    <div class="fact">
+      <div class="k">Zamknięcie</div>
+      <div class="v">8 grudnia</div>
+      <div class="h">za 10 dni<span class="hide-narrow"> · podpisanie u klienta</span></div>
+    </div>
+    <div class="fact stagef">
+      <div class="k">Etap</div>
+      <div class="stagebar neg"><span class="done"></span><span class="done"></span><span class="done"></span><span class="done"></span><span class="cur"></span></div>
+      <div class="stagelbl"><span>Nowy</span><span>Kontakt</span><span>Wizja</span><span>Oferta</span><span class="cur">Negocjacje</span></div>
+    </div>
+  </div>
+
+  <div class="now">
+    <div class="now-grid">
+      <div class="now-cell">
+        <div class="eyebrow"><svg class="ico s"><use href="#i-clock"/></svg>Następny krok</div>
+        <div class="next-title">Spotkanie: podpisanie umowy u klienta</div>
+        <div class="next-meta"><span class="when">wt. 8 grudnia, 12:00</span><span>za 10 dni</span><span>ul. Mobilna 12</span></div>
+        <div class="next-actions">
+          <button class="btn sm"><svg class="ico s"><use href="#i-check"/></svg>Zrobione</button>
+          <button class="btn sm ghost">Przełóż</button>
+        </div>
+      </div>
+      <div class="now-cell">
+        <div class="eyebrow" style="justify-content:space-between"><span>Do zlecenia</span>
+          <span class="progress ok num">6 z 6<i><b style="width:100%"></b></i></span></div>
+        <ul class="ready" style="margin-top:8px">
+          <li><span><span class="dot ok"></span>Oferta</span><b>OF/2026/12/004 — wariant B</b></li>
+          <li><span><span class="dot ok"></span>Start usługi</span><b>4 stycznia 2027</b></li>
+          <li><span><span class="dot ok"></span>Liczba kamer</span><b class="num">12</b></li>
+          <li><span><span class="dot ok"></span>Długość umowy</span><b class="num">36 mies.</b></li>
+          <li><span><span class="dot ok"></span>Kontakt na obiekcie</span><b>Paweł Wróbel, 600 800 900</b></li>
+          <li><span><span class="dot ok"></span>E-mail do faktur</span><b>a.sikora@auto-mobil.pl</b></li>
+        </ul>
+      </div>
+    </div>
+    <div class="alerts">
+      <div class="alert info"><svg class="ico"><use href="#i-info"/></svg><span>Przy wygranej wariant A (OF/2026/12/003) zamknie się sam. Klient trafi do kartoteki, obiekt „Salon Auto-Mobil Radom” powstanie razem ze zleceniem.</span></div>
+    </div>
+  </div>
+
+  <div class="tabs" role="tablist">
+    <button role="tab" aria-selected="true" data-tab="off">Oferta i zakres</button>
+    <button role="tab" aria-selected="false" data-tab="act">Aktywność<span class="cnt">11</span></button>
+    <button role="tab" aria-selected="false" data-tab="cli">Klient i obiekt</button>
+  </div>
+
+  <div class="body">
+    <div class="col-main">
+      <div class="panel" data-panel="act">
+        <div class="box">
+          <div class="composer">
+            <textarea rows="1" placeholder="Co ustaliłeś? Dopisz notatkę z rozmowy…"></textarea>
+            <div class="row">
+              <button class="tchip on"><svg class="ico s"><use href="#i-phone"/></svg>Telefon</button>
+              <button class="tchip"><svg class="ico s"><use href="#i-handshake"/></svg>Spotkanie</button>
+              <button class="tchip"><svg class="ico s"><use href="#i-mail"/></svg>Mail</button>
+              <button class="tchip"><svg class="ico s"><use href="#i-note"/></svg>Notatka</button>
+              <span class="spacer"></span>
+              <label class="plan hide-narrow"><input type="checkbox" checked> potem zaplanuj następny krok</label>
+              <button class="btn sm primary">Zapisz</button>
+            </div>
+          </div>
+          <div class="streamhead" style="border-top:1px solid var(--line)">
+            <h3>Historia</h3>
+            <div class="filt"><button class="on">Wszystko</button><button>Rozmowy</button><button>Zmiany</button></div>
+          </div>
+          <ul class="stream">
+            <li class="grp-lbl">Zaplanowane</li>
+            <li class="it plan"><span class="av"><svg class="ico s"><use href="#i-handshake"/></svg></span>
+              <div><div class="t">Podpisanie umowy u klienta <span class="ty">· spotkanie</span></div>
+              <div class="m">Marta Kowalczyk · ul. Mobilna 12</div></div>
+              <div class="r">wt. 8.12, 12:00</div></li>
+            <li class="grp-lbl">Wykonane</li>
+            <li class="it"><span class="av"><svg class="ico s"><use href="#i-phone"/></svg></span>
+              <div><div class="t">Klient wybiera wariant B <span class="ty">· telefon</span></div>
+              <div class="d">Właściciel akceptuje 720 zł/mies. przy umowie na 36 miesięcy. Start montażu po Nowym Roku, najlepiej od 4 stycznia. Faktury na księgowość.</div></div>
+              <div class="r">wczoraj</div></li>
+            <li class="it sys"><span class="av"><i></i></span><div class="t"><b>Marta Kowalczyk</b> przeniosła na etap <b>Negocjacje</b> · zamknięcie: 8 grudnia</div><div class="r">wczoraj</div></li>
+            <li class="it"><span class="av"><svg class="ico s"><use href="#i-mail"/></svg></span>
+              <div><div class="t">Wysłane oferty: wariant A i B <span class="ty">· mail</span></div>
+              <div class="att"><svg class="ico s"><use href="#i-clip"/></svg>OF-2026-12-003.pdf, OF-2026-12-004.pdf</div></div>
+              <div class="r">4 dni temu</div></li>
+            <li class="it"><span class="av"><svg class="ico s"><use href="#i-handshake"/></svg></span>
+              <div><div class="t">Prezentacja projektu u właściciela <span class="ty">· spotkanie</span></div>
+              <div class="d">Pokazany rzut z rozmieszczeniem kamer. Prosi o wariant tańszy (bez tyłu serwisu) do porównania.</div></div>
+              <div class="r">6 dni temu</div></li>
+            <li class="it sys"><span class="av"><i></i></span><div class="t">Tomasz Lis oddał <b>projekt CCTV</b> (12 kamer) — prośba zamknięta</div><div class="r">8 dni temu</div></li>
+          </ul>
+          <button class="showmore">Pokaż starsze (5)</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="col-side">
+      <div class="panel on" data-panel="off">
+        <div class="side-blocks">
+          <div class="blk">
+            <div class="blk-h"><h3>Oferty (2)</h3><button class="lnk">+ Wariant</button></div>
+            <div class="offer pick">
+              <div class="top"><span class="no">OF/2026/12/004</span><span class="pill amber">Wysłana</span></div>
+              <div class="what">Wariant B · 12 kamer + wideoweryfikacja · wybrana przez klienta</div>
+              <div class="amt"><b class="num">720 zł/mies.</b><span class="num">jednorazowo 9 900 zł</span></div>
+            </div>
+            <div class="offer dim">
+              <div class="top"><span class="no" style="font-weight:550">OF/2026/12/003</span><span class="pill amber">Wysłana</span></div>
+              <div class="amt"><b class="num">590 zł/mies.</b><span>Wariant A · 8 kamer, bez tyłu serwisu</span></div>
+            </div>
+          </div>
+
+          <div class="blk">
+            <div class="blk-h"><h3>Zakres usług</h3><button class="lnk"><svg class="ico s"><use href="#i-note"/></svg>Zmień</button></div>
+            <div class="svc" style="margin-top:0"><span class="pill violet"><svg class="ico s"><use href="#i-cam"/></svg>Kamery</span><span class="pill sky">Wideoweryfikacja</span></div>
+            <dl class="kv">
+              <dt>Kamery</dt><dd class="num">12</dd>
+              <dt>Umowa</dt><dd class="num">36 mies.</dd>
+              <dt>Start usługi</dt><dd>4 stycznia 2027</dd>
+              <dt>Typ instalacji</dt><dd>Nowa instalacja</dd>
+            </dl>
+          </div>
+
+          <div class="blk">
+            <div class="blk-h"><h3>Projekt CCTV</h3><button class="lnk">Wariant</button></div>
+            <div class="proj"><span class="thumb" aria-hidden="true"></span>
+              <div style="min-width:0"><div class="big-line" style="font-size:14px">Salon Auto-Mobil — v2</div>
+              <div class="quiet num">8 tubowych, 3 kopułowe, 1 LPR · 2 słupy · 240 m kabla</div>
+              <div style="display:flex;gap:12px"><button class="lnk"><svg class="ico s"><use href="#i-ext"/></svg>Otwórz</button><button class="lnk"><svg class="ico s"><use href="#i-fileplus"/></svg>Oferta z projektu</button></div></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel" data-panel="cli">
+        <div class="side-blocks">
+          <div class="blk">
+            <div class="blk-h"><h3>Osoba kontaktowa</h3><button class="lnk">+ Dodaj</button></div>
+            <div class="person">
+              <div><div class="n">Paweł Wróbel <svg class="ico s star" style="fill:#f59e0b;vertical-align:-2px"><use href="#i-star"/></svg></div>
+                <div class="role">kierownik salonu · kontakt na obiekcie</div>
+                <div class="c"><a href="#"><svg class="ico s"><use href="#i-phone"/></svg>600 800 900</a><a href="#"><svg class="ico s"><use href="#i-mail"/></svg>p.wrobel@auto-mobil.pl</a></div></div>
+              <a class="callbtn" href="#" aria-label="Zadzwoń"><svg class="ico"><use href="#i-phone"/></svg></a>
+            </div>
+            <div class="person">
+              <div><div class="n" style="font-size:13.5px">Anna Sikora</div><div class="role">księgowość · faktury · a.sikora@auto-mobil.pl</div></div>
+            </div>
+          </div>
+
+          <details class="blk o-last">
+            <summary><h3>Ustalenia</h3><svg class="ico s chev" style="color:var(--muted)"><use href="#i-chev"/></svg></summary>
+            <div class="notes" style="-webkit-line-clamp:unset">
+              <p>Kradzieże kół na placu (2× w październiku), chcą widzieć plac w nocy i mieć reakcję, nie tylko nagranie.</p>
+              <p>Konkurencja: ok. 590 zł/mies. bez wideoweryfikacji. Wybrali B — wideoweryfikacja przeważyła.</p>
+            </div>
+          </details>
+
+          <details class="blk o-last">
+            <summary><h3>Klient, obiekt i szczegóły</h3><svg class="ico s chev" style="color:var(--muted)"><use href="#i-chev"/></svg></summary>
+            <dl class="kv">
+              <dt>Klient</dt><dd>prospekt, NIP 975-927-58-07</dd>
+              <dt>Obiekt</dt><dd>Salon Auto-Mobil Radom (nowy)</dd>
+              <dt>Adres</dt><dd>ul. Mobilna 12, Radom</dd>
+              <dt>Rodzaj szansy</dt><dd>Nowy obiekt</dd>
+              <dt>Źródło</dt><dd>Polecenie</dd>
+              <dt>Ważony abonament (80%)</dt><dd class="num">576 zł / mies.</dd>
+              <dt>Ostatni kontakt</dt><dd>wczoraj</dd>
+            </dl>
+          </details>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="bottombar">
+    <a class="btn icon" href="#" aria-label="Zadzwoń"><svg class="ico"><use href="#i-phone"/></svg></a>
+    <button class="btn win"><svg class="ico"><use href="#i-trophy"/></svg>Wygrana — utwórz zlecenie</button>
+    <button class="btn icon" aria-label="Więcej akcji"><svg class="ico"><use href="#i-more"/></svg></button>
+  </div>
+</section>
+
+    </div>
+   </div>
+
+   <!-- ================= UZASADNIENIE (poza kartą) ================= -->
+   <section class="why">
+     <h2>Uzasadnienie</h2>
+     <p>Karta jest zbudowana wokół tego, co handlowiec na niej robi: sprawdza, co ma zrobić teraz, robi to (dzwoni, umawia, robi ofertę, zamyka), a potem zapisuje, co ustalił. Wszystko inne to fakty do podejrzenia.</p>
+     <h3>Trzy strefy</h3>
+     <ul>
+       <li><b>Nagłówek</b> odpowiada na „kto, ile, na jakim etapie, do kiedy”. Kwoty i data zamknięcia są duże, etykiety ciche. Etap to cienki pasek zamiast rzędu przycisków, a jedyny wypełniony przycisk to główna akcja etapu.</li>
+       <li><b>„Teraz”</b> to jedyne miejsce z ostrzeżeniami: następny krok (albo czerwony brak), braki do następnego etapu z edycją na miejscu, informacje o prośbach i skutkach wygranej. Wymagania na później („do zlecenia”) są zwinięte, żeby nie straszyły na etapie wizji.</li>
+       <li><b>Praca i fakty.</b> Po lewej, najszerzej, historia z szybkim dopisaniem notatki na górze. Zmiany pól (dawna „Oś czasu”) są drobnymi szarymi wierszami w tym samym strumieniu, z filtrem. Po prawej fakty, ułożone zależnie od etapu: przed wyceną najpierw kontakt i ustalenia, przed wygraną oferty, zakres i projekt.</li>
+     </ul>
+     <h3>Co schowane i dlaczego</h3>
+     <ul>
+       <li>„Edytuj szansę”, „Przenieś do…”, „Przegrana…”, „Usuń (kosz)” są w menu „⋯”: używa się ich rzadko, a kosz nie może stać obok głównego przycisku.</li>
+       <li>Źródło, rodzaj szansy, NIP prospektu, ważony abonament, ostatni kontakt i informacja o zleceniu są w zwiniętych „Szczegółach”: przydają się przy przeglądzie lejka, nie przy pracy z klientem.</li>
+       <li>Na telefonie nagłówek i „Teraz” są zawsze na górze, reszta w trzech zakładkach (domyślna zależy od etapu). Dolny pasek: zadzwoń, główna akcja, menu.</li>
+     </ul>
+     <p>Pełna tabela budżetu miejsca i mapa wszystkich dzisiejszych funkcji: <code>docs/KARTA-SZANSY-MAKIETA.md</code>.</p>
+   </section>
+  </main>
+</div>
+
+<script>
+(function(){
+  var frame=document.getElementById('frame');
+  function press(seg,btn){seg.querySelectorAll('button').forEach(function(b){b.setAttribute('aria-pressed',b===btn?'true':'false')});}
+  var segS=document.getElementById('seg-state');
+  segS.addEventListener('click',function(e){var b=e.target.closest('button');if(!b)return;press(segS,b);
+    document.querySelectorAll('.state').forEach(function(s){s.classList.toggle('on',s.dataset.state===b.dataset.state)});
+    try{history.replaceState(null,'','#'+b.dataset.state+(frame.classList.contains('phone')?'-phone':''))}catch(_){}});
+  var segV=document.getElementById('seg-view');
+  segV.addEventListener('click',function(e){var b=e.target.closest('button');if(!b)return;press(segV,b);frame.classList.toggle('phone',b.dataset.view==='phone');});
+  var segT=document.getElementById('seg-theme');
+  segT.addEventListener('click',function(e){var b=e.target.closest('button');if(!b)return;press(segT,b);
+    if(b.dataset.theme)document.documentElement.setAttribute('data-theme',b.dataset.theme);else document.documentElement.removeAttribute('data-theme');});
+  document.querySelectorAll('.state').forEach(function(st){
+    var tabs=st.querySelector('.tabs');
+    tabs.addEventListener('click',function(e){var b=e.target.closest('button');if(!b)return;
+      tabs.querySelectorAll('button').forEach(function(x){x.setAttribute('aria-selected',x===b?'true':'false')});
+      st.querySelectorAll('.panel').forEach(function(p){p.classList.toggle('on',p.dataset.panel===b.dataset.tab)});});
+  });
+  // #b, #a-phone, #b-phone — do zrzutów i linków
+  var h=(location.hash||'').slice(1);
+  if(h){var p=h.split('-');
+    var sb=segS.querySelector('[data-state="'+p[0]+'"]'); if(sb) sb.click();
+    if(p[1]==='phone') segV.querySelector('[data-view="phone"]').click();
+    if(p[2]) segT.querySelector('[data-theme="'+p[2]+'"]').click();}
+})();
+</script>
+</body>
+</html>

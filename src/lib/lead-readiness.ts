@@ -33,6 +33,7 @@ import { syncObjectServiceFlags } from "./object-services.js";
 import { zonedNow } from "./tz.js";
 import { contractEndDate } from "./term-limits.js";
 import { pickLeadOffer } from "./lead-offer-choice.js";
+import { externalOffersByLead, mergeOfferCandidates, type ExternalOfferRow } from "./lead-external-offers.js";
 import { camerasPl } from "./pl-plural.js";
 
 // ---------------------------------------------------------------------------
@@ -246,13 +247,14 @@ export function loadReadinessInputs(dbx: DbOrTx, leads: LeadRow[]): Map<number, 
       status: schema.offers.status,
       validUntil: schema.offers.validUntil,
       contractMonths: schema.offers.contractMonths,
+      date: schema.offers.date,
+      createdAt: schema.offers.createdAt,
     })
     .from(schema.offers)
     .where(inArray(schema.offers.leadId, leadIds))
     .orderBy(desc(schema.offers.date), desc(schema.offers.id))
     .all();
   const today = zonedNow().slice(0, 10);
-  const bestByLead = new Map<number, (typeof offers)[number]>();
   const countByLead = new Map<number, number>();
   const offersByLead = new Map<number, (typeof offers)[number][]>();
   for (const o of offers) {
@@ -262,12 +264,19 @@ export function loadReadinessInputs(dbx: DbOrTx, leads: LeadRow[]): Map<number, 
     list.push(o);
     offersByLead.set(o.leadId, list);
   }
+  // Paczka D: oferty przepisane z V-Tools liczą się jak oferty CRM — do bramki „Oferta” (licznik)
+  // i do wyboru oferty bramek (kamery, długość umowy, abonament) wspólną regułą `pickLeadOffer`.
+  const extByLead = externalOffersByLead(dbx, leadIds);
+  for (const [leadId, list] of extByLead) countByLead.set(leadId, (countByLead.get(leadId) ?? 0) + list.length);
   // ADV-L7 (bughunt 2026-11-ADV-L): oferta bramek etapów (kamery, długość umowy) wybierana TĄ SAMĄ
   // regułą co kwota szansy (H1) i domyślna oferta arkusza wygranej — `pickLeadOffer`, status efektywny.
   // Wcześniej: najnowsza ważna wysłana, a bez niej najnowsza o DOWOLNYM statusie (także odrzucona).
-  for (const [leadId, list] of offersByLead) {
-    const best = pickLeadOffer(list, today);
-    if (best) bestByLead.set(leadId, best);
+  const bestByLead = new Map<number, (typeof offers)[number]>();
+  const bestExtByLead = new Map<number, ExternalOfferRow>();
+  for (const leadId of new Set([...offersByLead.keys(), ...extByLead.keys()])) {
+    const best = pickLeadOffer(mergeOfferCandidates(offersByLead.get(leadId) ?? [], extByLead.get(leadId) ?? []), today);
+    if (best?.source === "crm") bestByLead.set(leadId, best.row);
+    else if (best?.source === "vtools") bestExtByLead.set(leadId, best.row);
   }
   const bestIds = [...bestByLead.values()].map((o) => o.id);
   const sections = bestIds.length
@@ -284,6 +293,7 @@ export function loadReadinessInputs(dbx: DbOrTx, leads: LeadRow[]): Map<number, 
     const ctr = l.contractorId != null ? contractors.get(l.contractorId) ?? null : null;
     const obj = l.objectId != null ? objects.get(l.objectId) ?? null : null;
     const best = bestByLead.get(l.id);
+    const bestExt = bestExtByLead.get(l.id);
     out.set(l.id, {
       lead: l,
       contractor: ctr ? { phone: ctr.phone, email: ctr.email, contactPerson: ctr.contactPerson } : null,
@@ -306,7 +316,13 @@ export function loadReadinessInputs(dbx: DbOrTx, leads: LeadRow[]): Map<number, 
             ),
             hasMonthly: monthly.has(best.id),
           }
-        : null,
+        : bestExt
+          ? {
+              contractMonths: bestExt.contractMonths ?? null,
+              cameras: bestExt.cameraCount ?? 0,
+              hasMonthly: (bestExt.monthlyNet ?? 0) > 0,
+            }
+          : null,
     });
   }
   return out;

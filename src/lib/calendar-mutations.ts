@@ -250,13 +250,21 @@ export function parseInput(body: unknown): ParsedInput {
   // Kafelek notatki: tytuł, daty, technicy i reszta są WYMUSZANE (patrz niżej) — z ciała
   // liczą się tylko `noteId`, `startAt` i `status`.
   const isNote = type === "notatka";
+  const noteId = isNote ? optInt(b.noteId, "noteId") : null;
+  /*
+   * NOTATKA SZANSY (K5 karty szansy, 2026-11-28): w dziale handlowym notatka bez `noteId`,
+   * ale przypięta do szansy (`leadId`), jest SAMODZIELNYM wpisem — treść w tytule i opisie,
+   * cały dzień, bez serii. Kompozytor „Co ustaliłeś?” na karcie szansy zapisuje tak typ
+   * „Notatka” (dawniej jako wykonane „zadanie”). Poza tym przypadkiem notatka nadal musi
+   * wskazywać istniejącą notatkę innego wydarzenia.
+   */
+  const leadNote = isNote && noteId == null && isSales && b.leadId != null && b.leadId !== "";
   const title = typeof b.title === "string" ? b.title.trim() : "";
   // Urlop/notatka: tytuł opcjonalny (generowany w transakcji — z nazwiska technika / treści notatki)
-  if (!title && !isUrlop && !isNote) throw new ApiError(400, "Tytuł jest wymagany");
+  if (!title && !isUrlop && (!isNote || leadNote)) throw new ApiError(400, "Tytuł jest wymagany");
   if (title.length > 300) throw new ApiError(400, "Tytuł jest za długi (max 300 znaków)");
 
-  const noteId = isNote ? optInt(b.noteId, "noteId") : null;
-  if (isNote && noteId == null) throw new ApiError(400, "Wydarzenie typu notatka wymaga wskazania notatki (pole noteId)");
+  if (isNote && noteId == null && !leadNote) throw new ApiError(400, "Wydarzenie typu notatka wymaga wskazania notatki (pole noteId)");
 
   // Urlop: domyślnie cały dzień (chyba że klient jawnie poda allDay=false). Notatka: ZAWSZE cały dzień.
   const allDay = isNote
@@ -291,7 +299,7 @@ export function parseInput(body: unknown): ParsedInput {
     technicianIds = [...new Set(b.technicianIds.map((x) => optInt(x, "technicianIds")!))];
   }
   let salespersonIds: number[] = [];
-  if (b.salespersonIds != null && !isNote && isSales) {
+  if (b.salespersonIds != null && (!isNote || leadNote) && isSales) {
     if (!Array.isArray(b.salespersonIds)) throw new ApiError(400, "Pole salespersonIds: oczekiwano tablicy");
     salespersonIds = [...new Set(b.salespersonIds.map((x) => optInt(x, "salespersonIds")!))];
   }
@@ -310,12 +318,13 @@ export function parseInput(body: unknown): ParsedInput {
   }
 
   // Notatka: obiekt/zlecenie kopiujemy ze źródłowego wydarzenia w transakcji, reszta odpada.
-  const noRefs = isUrlop || isNote;
+  // Notatka szansy nie ma źródła — jej szansa, kontakt i obiekt przychodzą z ciała.
+  const noRefs = isUrlop || (isNote && !leadNote);
   return {
     department,
     type,
     title,
-    description: isNote ? null : optText(b.description),
+    description: isNote && !leadNote ? null : optText(b.description),
     // Urlop nie dotyczy obiektu ani lokalizacji — ignorujemy te pola
     location: noRefs ? null : optText(b.location),
     startAt,
@@ -346,9 +355,15 @@ export function parseInput(body: unknown): ParsedInput {
  */
 export function assertRefs(tx: DbOrTx, input: ParsedInput, excludeEventId: number | null = null) {
   if (input.type === "notatka") {
-    if (input.noteId == null) throw new ApiError(400, "Wydarzenie typu notatka wymaga wskazania notatki (pole noteId)");
-    // Rzuca 400, gdy notatka nie istnieje / jest skasowana / jej wydarzenie jest kafelkiem notatki.
-    loadNoteSource(tx, input.noteId);
+    // Bez `noteId` wolno tylko notatce szansy (dział handlowy + szansa — patrz parseInput).
+    if (input.noteId == null) {
+      if (input.department !== "handlowy" || input.leadId == null) {
+        throw new ApiError(400, "Wydarzenie typu notatka wymaga wskazania notatki (pole noteId)");
+      }
+    } else {
+      // Rzuca 400, gdy notatka nie istnieje / jest skasowana / jej wydarzenie jest kafelkiem notatki.
+      loadNoteSource(tx, input.noteId);
+    }
   }
   if (input.objectId != null) {
     const o = tx.select({ id: schema.objects.id }).from(schema.objects).where(eq(schema.objects.id, input.objectId)).get();
@@ -1051,7 +1066,8 @@ export function createEvent(tx: Tx, input: ParsedInput, ctx: MutationCtx): { fir
   assertRefs(tx, input);
 
   // Kafelek notatki: bez serii, techników i realizacji — wszystko bierze się z notatki źródłowej.
-  if (input.type === "notatka") {
+  // Notatka szansy (bez `noteId`) idzie zwykłą ścieżką niżej (seria i tak jest null).
+  if (input.type === "notatka" && input.noteId != null) {
     const src = loadNoteSource(tx, input.noteId!);
     const firstId = insertNoteEvent(tx, { note: src.note, source: src.event, startAt: input.startAt, mention: null, status: input.status, ctx });
     return { firstId, seriesId: null, occurrencesCount: 1 };
@@ -1168,6 +1184,8 @@ export function updateEvent(tx: Tx, id: number, input: ParsedInput, scope: Scope
  * obiekt i zlecenie zostają, tytuł odświeżamy z aktualnej treści notatki.
  */
 function updateNoteEvent(tx: Tx, row: CalendarEventRow, input: ParsedInput, ctx: MutationCtx): CalendarEventRow {
+  // Notatka szansy (bez `noteId`): treść zostaje taka, jak ją zapisano — okno wydarzenia
+  // zmienia w kafelku notatki wyłącznie dzień i status (tak jak dla kafelków ze źródłem).
   const src = row.noteId != null ? findNoteSource(tx, row.noteId) : null;
   const after = tx
     .update(schema.calendarEvents)

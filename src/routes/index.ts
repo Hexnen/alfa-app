@@ -46,6 +46,7 @@ import activityRoutes from "./activity.js";
 import analyticsRoutes from "./analytics.js";
 import leadsRoutes from "./leads.js";
 import leadProjectsRoutes from "./lead-projects.js";
+import leadExternalOffersRoutes from "./lead-external-offers.js";
 import contactsRoutes from "./contacts.js";
 import linksRoutes from "./links.js";
 import technikRoutes from "./technik.js";
@@ -411,6 +412,8 @@ api.route("/analytics", analyticsRoutes);
 // i kontakty klientów byłyby widoczne dla każdego zalogowanego.
 // Projekt CCTV z karty szansy (Pipeline Faza 3) — ten sam wpis `/leads` w API_TAB_MAP.
 api.route("/leads", leadProjectsRoutes);
+// Oferta z V-Tools przy szansie (Paczka D karty szansy) — ten sam wpis `/leads` w API_TAB_MAP.
+api.route("/leads", leadExternalOffersRoutes);
 api.route("/leads", leadsRoutes);
 api.route("/contacts", contactsRoutes);
 

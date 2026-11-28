@@ -323,6 +323,7 @@ export function createProjectForLead(
       objectId: pre.objectId,
       leadId: lead.id,
       createdBy: user.id,
+      updatedBy: user.id,
       data: pre.data,
       // K11: ISO jak każdy późniejszy zapis (domyślne `datetime('now')` dawało inny format)
       createdAt: now,

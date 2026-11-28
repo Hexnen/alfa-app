@@ -1053,7 +1053,9 @@ export function LeadWinSheet({
         <fieldset className="space-y-2" data-testid="win-offers">
           <legend className="mb-1 text-sm font-semibold">Która oferta została przyjęta?</legend>
           {prefill.offers.map((o) => {
-            const meta = OFFER_STATUS_META[o.status];
+            // Paczka D: oferta V-Tools „zaakceptowana” = wybrana na karcie szansy (jeszcze bez wygranej).
+            const vtools = o.source === "vtools";
+            const meta = vtools && o.status === "accepted" ? { label: "Wybrana", tone: "emerald" as const } : OFFER_STATUS_META[o.status];
             const checked = !noOffer && offerId === o.id;
             return (
               <label
@@ -1076,6 +1078,7 @@ export function LeadWinSheet({
                 <span className="min-w-0 flex-1">
                   <span className="flex flex-wrap items-center gap-1.5">
                     <span className="font-medium">{o.number}</span>
+                    {vtools && <span className={pillClass("violet", { compact: true })}>V-Tools</span>}
                     {meta && <span className={pillClass(meta.tone, { compact: true })}>{meta.label}</span>}
                     <span className="text-xs text-muted-foreground">{formatDate(o.date)}</span>
                   </span>

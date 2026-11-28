@@ -94,11 +94,19 @@ export function LeadProjectSection({
   lead,
   editable,
   onLeadChanged,
+  compact = false,
 }: {
   lead: LeadDetail;
   editable: boolean;
   /** Coś zmieniło szansę (uzupełniony brak, oferta przesunęła etap) — przeładuj kartę. */
   onLeadChanged: () => void;
+  /**
+   * Wariant pod wąską prawą kolumnę karty (Paczka B, makieta „Projekt CCTV”):
+   * stan prośby w jednej linii, projekty jako zwięzłe wiersze z linkami,
+   * blokada „do wizji” jako jedna linia z „Uzupełnij”, akcje jako linki.
+   * Domyślnie `false` — dotychczasowy wygląd bez zmian.
+   */
+  compact?: boolean;
 }) {
   const navigate = useNavigate();
   const [data, setData] = useState<LeadProjectsResponse | null>(null);
@@ -171,6 +179,7 @@ export function LeadProjectSection({
     try {
       await leadProjectsApi.cancelRequest(lead.id);
       await load();
+      onLeadChanged();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Nie udało się wycofać prośby.");
     } finally {
@@ -225,6 +234,211 @@ export function LeadProjectSection({
       )}
     </div>
   );
+
+  const dialogs = (
+    <>
+      {requestOpen && (
+        <RequestDialog
+          leadId={lead.id}
+          onClose={() => setRequestOpen(false)}
+          onDone={async () => {
+            setRequestOpen(false);
+            await load();
+            // K3 (test 2026-11-28): prośba zmienia też panel „Teraz” — strona przeładowuje szansę.
+            onLeadChanged();
+          }}
+          onNotReady={async () => {
+            setRequestOpen(false);
+            await load();
+            setFillOpen(true);
+          }}
+        />
+      )}
+
+      {offerFor && (
+        <OfferFromProjectDialog
+          leadId={lead.id}
+          project={offerFor}
+          data={data}
+          onClose={() => setOfferFor(null)}
+          onCreated={(res, open) => {
+            onLeadChanged();
+            void load();
+            if (open) navigate(`/handlowy/leady/${lead.id}/oferta/${res.offer.id}`);
+          }}
+        />
+      )}
+    </>
+  );
+
+  if (compact) {
+    const linkBtn =
+      "inline-flex min-h-[44px] items-center gap-1 rounded text-xs font-medium text-primary hover:underline disabled:pointer-events-none disabled:opacity-50 md:min-h-[28px]";
+    return (
+      <div className="space-y-2.5 text-sm" data-testid="lead-project" data-variant="compact">
+        {req && req.status !== "cancelled" && (
+          <div className="flex items-start gap-2" data-testid={`lead-project-request-${req.status}`}>
+            {pending ? (
+              <Wrench className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" aria-hidden />
+            ) : (
+              <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden />
+            )}
+            <div className="min-w-0 flex-1">
+              <p className="font-semibold">
+                {pending
+                  ? req.projectId != null
+                    ? "Projekt w przygotowaniu u technika"
+                    : "Prośba do technika — czeka"
+                  : "Technik przygotował projekt"}
+              </p>
+              <p className="text-xs text-muted-foreground">
+                {[
+                  req.requestedBy?.name,
+                  pending && req.dueDate ? `termin ${formatDate(req.dueDate)}` : null,
+                  !pending && req.doneAt ? formatDate(req.doneAt) : null,
+                  req.note ? `„${req.note}”` : null,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </p>
+              {pending && editable && (
+                <button
+                  type="button"
+                  className={linkBtn}
+                  disabled={!!busy}
+                  onClick={() => void cancelRequest()}
+                  data-testid="lead-project-request-cancel"
+                >
+                  {busy === "cancel" ? <Loader2 className="h-3 w-3 animate-spin" /> : <Undo2 className="h-3 w-3" />}
+                  Wycofaj prośbę
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {taskGone && req && !won && (
+          <p className="flex items-start gap-2 text-xs text-amber-800 dark:text-amber-300" role="status" data-testid="lead-project-request-task-gone">
+            <Wrench className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden />
+            {reqReason === "task_cancelled" ? "Technik anulował zadanie" : "Technik usunął zadanie"} — prośba zamknięta. Możesz poprosić ponownie.
+          </p>
+        )}
+
+        {projects.length > 0 && (
+          <ul className="space-y-2.5" data-testid="lead-project-list">
+            {projects.map((p) => {
+              const types = (Object.entries(p.camerasByType) as [LeadProjectCameraType, number][]).filter(([, n]) => n > 0);
+              const facts = [
+                types.length ? types.map(([t, n]) => `${n} ${CAM_TYPE_LABEL[t] ?? t}`).join(", ") : kamer(p.cameras),
+                p.poles ? `${p.poles} ${polesPl(p.poles)}` : null,
+                p.cableM ? `${p.cableM} m kabla` : null,
+              ].filter(Boolean);
+              return (
+                <li key={p.id} className="flex gap-2.5" data-testid={`lead-project-${p.id}`}>
+                  <button
+                    type="button"
+                    onClick={() => openDesigner(p)}
+                    className="flex h-11 w-14 shrink-0 items-center justify-center overflow-hidden rounded border bg-muted text-muted-foreground"
+                    aria-label={`Otwórz projekt ${p.name}`}
+                  >
+                    {p.hasThumbnail ? (
+                      <img src={`/api/monitoring/${p.id}/thumbnail`} alt="" loading="lazy" className="h-full w-full object-cover" />
+                    ) : (
+                      <Camera className="h-4 w-4" aria-hidden />
+                    )}
+                  </button>
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate font-semibold" title={p.name}>
+                      {p.name}
+                    </p>
+                    {pending && req?.projectId === p.id && (
+                      <p className="text-[11px] font-medium text-sky-700 dark:text-sky-300" data-testid={`lead-project-drafting-${p.id}`}>
+                        w przygotowaniu u technika
+                      </p>
+                    )}
+                    <p className="truncate text-xs text-muted-foreground">{facts.join(" · ")}</p>
+                    <div className="flex flex-wrap items-center gap-x-3">
+                      <button type="button" className={linkBtn} onClick={() => openDesigner(p)} data-testid={`lead-project-open-${p.id}`}>
+                        <ExternalLink className="h-3 w-3" /> Otwórz
+                      </button>
+                      {editable && !closed && (
+                        <button type="button" className={linkBtn} onClick={() => setOfferFor(p)} data-testid={`lead-project-offer-${p.id}`}>
+                          <FilePlus2 className="h-3 w-3" /> Oferta z projektu
+                        </button>
+                      )}
+                      {p.offers.map((o) => (
+                        <button
+                          key={o.id}
+                          type="button"
+                          className="text-[11px] text-muted-foreground hover:underline"
+                          onClick={() => navigate(`/handlowy/leady/${lead.id}/oferta/${o.id}`)}
+                        >
+                          {o.number}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+
+        {!ready && !closed && (
+          <div className="space-y-2" data-testid="lead-project-locked">
+            <p className="flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
+              <Lock className="h-3.5 w-3.5 shrink-0" aria-hidden />
+              Projekt po uzupełnieniu danych do wizji
+              {missingItems.length > 0 ? ` (brakuje ${missingItems.length})` : ""}
+              {editable && missingItems.length > 0 && !fillOpen && (
+                <button type="button" className={linkBtn} onClick={() => setFillOpen(true)} data-testid="lead-project-fill">
+                  · Uzupełnij
+                </button>
+              )}
+            </p>
+            {editable && fillOpen && (
+              <MissingFields
+                lead={lead}
+                items={missingItems}
+                onSaved={() => {
+                  onLeadChanged();
+                  void load();
+                }}
+                onClose={() => setFillOpen(false)}
+              />
+            )}
+          </div>
+        )}
+
+        {projects.length === 0 && ready && !pending && (
+          <p className="text-xs text-muted-foreground" data-testid="lead-project-empty">
+            Brak projektu — jest opcjonalny.
+          </p>
+        )}
+
+        {editable && !closed && (
+          <div className="flex flex-wrap items-center gap-x-3" data-testid="lead-project-actions">
+            <button type="button" className={linkBtn} disabled={!!busy || !ready} onClick={() => void createProject()} data-testid="lead-project-new">
+              {busy === "create" ? <Loader2 className="h-3 w-3 animate-spin" /> : <Plus className="h-3 w-3" />}
+              {projects.length ? "Wariant projektu" : "Nowy projekt"}
+            </button>
+            {!pending && !won && (
+              <button type="button" className={linkBtn} disabled={!!busy || !ready} onClick={() => setRequestOpen(true)} data-testid="lead-project-request">
+                <Wrench className="h-3 w-3" /> Poproś technika
+              </button>
+            )}
+          </div>
+        )}
+
+        {error && (
+          <p className="flex items-start gap-1.5 text-xs text-destructive" role="alert" data-testid="lead-project-error">
+            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" /> {error}
+          </p>
+        )}
+        {dialogs}
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-3" data-testid="lead-project">
@@ -370,6 +584,8 @@ export function LeadProjectSection({
           onDone={async () => {
             setRequestOpen(false);
             await load();
+            // K3 (test 2026-11-28): prośba zmienia też panel „Teraz” — strona przeładowuje szansę.
+            onLeadChanged();
           }}
           onNotReady={async () => {
             setRequestOpen(false);
