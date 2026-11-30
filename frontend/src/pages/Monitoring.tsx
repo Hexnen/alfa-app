@@ -58,6 +58,7 @@ import {
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { camerasCount, fmtRelative, fmtTimestamp, pillClass, pluralPl, type PillTone } from "@/lib/calendar-labels";
+import { filterNumber } from "@/lib/numberField";
 
 // Designer to samodzielna strona (frontend/public/monitoring/designer.html) —
 // mapa satelitarna z kamerami, otwierana w nowej karcie z ?id= projektu.
@@ -126,11 +127,11 @@ function statusOf(p: MonitoringProject): ProjectStatus {
 /** Filtr osoby: kto ma być autorem / ostatnio edytującym. */
 type PersonRole = "any" | "created" | "updated";
 
-/** Liczba z pola tekstowego — przecinek jak kropka, śmieci traktujemy jak brak filtra. */
-function parseAmount(raw: string): number | undefined {
-  const n = parseFloat(raw.replace(",", "."));
-  return Number.isFinite(n) ? n : undefined;
-}
+/**
+ * Liczba z pola FILTRA — wspólny parser `filterNumber`: przecinek i spacje („1 234,56”, dawniej 1), śmieci = brak
+ * filtra. Bez R6 — filtr niczego nie zapisuje (kwoty-reguła 2026-11-30).
+ */
+const parseAmount = (raw: string): number | undefined => filterNumber(raw);
 
 /** Data z bazy na liczbę do porównań; brak lub śmieć = wartość pusta (NULLS LAST). */
 function parseDate(raw: string | null | undefined): number | null {

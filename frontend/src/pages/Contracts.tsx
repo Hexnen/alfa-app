@@ -62,6 +62,11 @@ import { ContractDraftsPanel } from "@/components/contracts/ContractDraftsPanel"
 import { ContractTemplatesPanel } from "@/components/contracts/ContractTemplatesPanel";
 import { ContractPreview } from "@/components/contracts/ContractPreview";
 import { SplitLayout } from "@/components/contracts/SplitLayout";
+import { DecimalField } from "@/components/DecimalField";
+import { AMOUNT_RULES, filterNumber, labeledFieldError, numberFieldError, numberToField, parseDecimalFieldValue } from "@/lib/numberField";
+
+/** Wartość umowy — kwota (R6), sufit jak backend (`src/routes/contracts.ts`, 1 mld). */
+const CONTRACT_VALUE_RULES = { ...AMOUNT_RULES, max: 1_000_000_000 };
 
 const statusColors: Record<string, "default" | "success" | "secondary" | "destructive"> = {
   draft: "secondary",
@@ -148,6 +153,8 @@ function ContractsRegisterPanel() {
   /** Edycja: „usuń dokument”, wykonywane dopiero przy zapisie formularza. */
   const [docRemove, setDocRemove] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  /** „Wartość umowy” jako tekst pola — kwota z R6 („1.500” = błąd), przecinek i spacje (kwoty-reguła 2026-11-30). */
+  const [valueText, setValueText] = useState("");
   const [saving, setSaving] = useState(false);
   const [formData, setFormData] = useState<ContractInput>({
     objectId: 0,
@@ -176,11 +183,8 @@ function ContractsRegisterPanel() {
 
   useEffect(() => {
     const t = setTimeout(() => {
-      const num = (v: string) => {
-        const n = parseFloat(v.replace(",", "."));
-        return Number.isFinite(n) ? n : undefined;
-      };
-      setRange({ min: num(minInput), max: num(maxInput) });
+      // Filtr (nie zapis): przecinek i spacje jak w polach, bez R6; śmieci = bez ograniczenia.
+      setRange({ min: filterNumber(minInput), max: filterNumber(maxInput) });
     }, 300);
     return () => clearTimeout(t);
   }, [minInput, maxInput]);
@@ -415,6 +419,11 @@ function ContractsRegisterPanel() {
       setFormError("Wybierz obiekt, którego dotyczy umowa.");
       return;
     }
+    const valueErr = numberFieldError(valueText, CONTRACT_VALUE_RULES);
+    if (valueErr) {
+      setFormError(labeledFieldError("Wartość umowy", valueErr));
+      return;
+    }
     setSaving(true);
     setFormError(null);
     try {
@@ -467,6 +476,7 @@ function ContractsRegisterPanel() {
       value: contract.value || undefined,
       status: contract.status,
     });
+    setValueText(numberToField(contract.value || null));
     setDocFile(null);
     setDocRemove(false);
     setFormError(null);
@@ -487,6 +497,7 @@ function ContractsRegisterPanel() {
       value: undefined,
       status: "draft",
     });
+    setValueText("");
   };
 
   // Filtry idą NAD obie kolumny (szeroki pasek), lista i podgląd pod nimi.
@@ -954,18 +965,16 @@ function ContractsRegisterPanel() {
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-2">
                   <Label>Wartosc (PLN)</Label>
-                  <Input
-                    type="number"
-                    step="0.01"
-                    value={formData.value || ""}
-                    onChange={(e) =>
-                      setFormData((prev) => ({
-                        ...prev,
-                        value: e.target.value
-                          ? parseFloat(e.target.value)
-                          : undefined,
-                      }))
-                    }
+                  <DecimalField
+                    id="contract-value"
+                    data-testid="contract-value"
+                    rules={CONTRACT_VALUE_RULES}
+                    value={valueText}
+                    onChange={(t) => {
+                      setValueText(t);
+                      const v = parseDecimalFieldValue(t, CONTRACT_VALUE_RULES);
+                      if (v !== undefined) setFormData((prev) => ({ ...prev, value: v ?? undefined }));
+                    }}
                   />
                 </div>
                 <div className="space-y-2">

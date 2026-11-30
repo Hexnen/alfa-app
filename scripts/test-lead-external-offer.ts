@@ -261,7 +261,23 @@ try {
   ok("2j: duplikat numeru na szansie (bez wielkości liter) → 409", dup.status === 409, dup);
   ok("2k: PUT bez kwot (abonament 0, wdrożenie puste) → 400", (await A("PUT", `/leads/${l1}/external-offers/${e1}`, { monthlyNet: 0, setupNet: null })).status === 400);
   ok("2l: PUT status „accepted” → 400 (wybór tylko przez choose)", (await A("PUT", `/leads/${l1}/external-offers/${e1}`, { status: "accepted" })).status === 400);
+  // Kwoty-reguła 2026-11-30 (R6): kwota-string „1.500” to 400 z polem, nie cicha 1,5.
+  const amb1 = await v({ monthlyNet: "1.500" });
+  ok("2n: abonament „1.500” → 400 „wpisz 1500 albo 1,50”", amb1.status === 400 && /Abonament miesięczny netto: niejednoznaczne „1\.500” — wpisz 1500 albo 1,50/.test(amb1.error ?? ""), amb1);
+  const amb2 = await v({ setupNet: "12.000" });
+  ok("2o: wdrożenie „12.000” → 400 z polem", amb2.status === 400 && /Wdrożenie .*niejednoznaczne „12\.000”/.test(amb2.error ?? ""), amb2);
   ok("2m: nic nie dopisało się po błędach", db.select().from(schema.leadExternalOffers).where(eq(schema.leadExternalOffers.leadId, l1)).all().length === 1);
+  {
+    // Poprawne zapisy dalej przechodzą: „1.50”, „1 234,56”, liczba JSON 1.5 (reguła tylko dla stringów).
+    const okA = await v({ monthlyNet: "1 234,56", setupNet: "1.50" });
+    const okB = await v({ monthlyNet: 1.5 });
+    const idA = okA.data?.item?.id as number | undefined;
+    const rowA = idA ? db.select().from(schema.leadExternalOffers).where(eq(schema.leadExternalOffers.id, idA)).get() : null;
+    ok("2p: „1 234,56” i „1.50” → 201 (1234,56 / 1,5)", okA.status === 201 && rowA?.monthlyNet === 1234.56 && rowA?.setupNet === 1.5, { okA, rowA });
+    ok("2q: liczba JSON 1.5 → 201 (bez R6)", okB.status === 201, okB);
+    // Sprzątanie przez trasę (jak użytkownik) — kwota szansy wraca do stanu sprzed testu.
+    for (const r of [okA, okB]) if (r.data?.item?.id) await A("DELETE", `/leads/${l1}/external-offers/${r.data.item.id}`);
+  }
 
   // =========================================================================
   // 3. Uprawnienia
@@ -351,6 +367,17 @@ try {
   const edit7 = await A("PUT", `/leads/${l1}/external-offers/${e2}`, { description: "poprawka przy wyłączniku" });
   ok("7e: edycja istniejącej przy wyłączniku → 200", edit7.status === 200, edit7);
   ok("7f: istniejąca dalej liczy się w lejku (kwota, bramka)", leadRow(l1).estimatedMonthly === 650 && !(d7.data.readiness.missing ?? []).some((m: { key: string }) => m.key === "offer"));
+  {
+    // Kwoty-reguła 2026-11-30 (R6): stawka w zł (panel Firma) przysłana jako „1.500” → 400, nie cicha 1,5 zł/km.
+    const amb = await ADM("PUT", "/admin/company/settings", { rateKm: "1.500" });
+    ok("R6: stawka za km „1.500” → 400 „wpisz 1500 albo 1,50”", amb.status === 400 && /Stawka za kilometr: niejednoznaczne „1\.500” — wpisz 1500 albo 1,50/.test(amb.error ?? ""), amb);
+    // K2 (retest 2026-11-30): „1.500 zł” omijało regułę (cicha 1,5 zł/h).
+    const ambZl = await ADM("PUT", "/admin/company/settings", { rateHour: "1.500 zł" });
+    ok("R6/K2: stawka RBH „1.500 zł” → 400", ambZl.status === 400 && /niejednoznaczne „1\.500 zł”/.test(ambZl.error ?? ""), ambZl);
+    const pct = await ADM("PUT", "/admin/company/settings", { minMarginPct: "12.500" });
+    ok("R6: procent „12.500” → 200 (procent, bez reguły kwot)", pct.status === 200 && pct.data?.values?.minMarginPct === 12.5, pct);
+    await ADM("PUT", "/admin/company/settings", { minMarginPct: null });
+  }
   const on = await ADM("PUT", "/admin/company/settings", { vtoolsOffersEnabled: true });
   ok("7g: ponowne włączenie → 200", on.status === 200 && on.data?.values?.vtoolsOffersEnabled === true, on);
 

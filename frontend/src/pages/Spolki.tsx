@@ -42,6 +42,7 @@ import {
   type CompanyInput,
 } from "@/lib/api";
 import { cn, formatCurrency } from "@/lib/utils";
+import { filterNumber } from "@/lib/numberField";
 
 /** Kolumny, po których da się sortować listę spółek. */
 type CompanySortKey =
@@ -79,11 +80,11 @@ type ValueMode = "all" | "with" | "without";
  */
 type VatFilter = "all" | "Czynny" | "Zwolniony" | "Niezarejestrowany" | "unchecked";
 
-/** Kwota z pola tekstowego — przecinek jak kropka, śmieci traktujemy jak brak filtra. */
-function parseAmount(raw: string): number | undefined {
-  const n = parseFloat(raw.replace(",", "."));
-  return Number.isFinite(n) ? n : undefined;
-}
+/**
+ * Kwota z pola FILTRA — wspólny parser (`filterNumber`): przecinek i spacje („1 234,56”, dawniej 1), śmieci = brak
+ * filtra. Bez R6 — filtr niczego nie zapisuje (kwoty-reguła 2026-11-30).
+ */
+const parseAmount = (raw: string): number | undefined => filterNumber(raw);
 
 /**
  * Spółki grupy — słownik wspólny z kadrami. Nazwy pochodzą z arkusza WYNAGRODZENIA

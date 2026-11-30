@@ -85,6 +85,7 @@ import { normalizeNIP } from "../utils/nip.js";
 import { createRateLimiter, clientIp } from "../lib/rate-limit.js";
 import { createDocumentSync, isIntegerUnit } from "./warehouse.js";
 import { generateOrderNumber } from "../services/orders.js";
+import { scheduleOrderNotification } from "../services/order-notify.js";
 import { joinAddress } from "../lib/maps-url.js";
 import { pickLeadOffer } from "../lib/lead-offer-choice.js";
 import { externalOfferLabel, externalOffersOf, mergeOfferCandidates } from "../lib/lead-external-offers.js";
@@ -4583,6 +4584,8 @@ app.post("/:id{[0-9]+}/accept", async (c) => {
 
       return { orderId: order.id, orderNumber: order.orderNumber, warehouseDocId: docId };
     });
+    // Powiadomienie o nowym zleceniu — po COMMIT, asynchronicznie (src/services/order-notify.ts).
+    scheduleOrderNotification(result.orderId, { origin: "offer" });
 
     return respond(
       c,

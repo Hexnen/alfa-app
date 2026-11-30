@@ -80,6 +80,7 @@ import {
   JOB_CANCELLED_MESSAGE,
   type JobJson,
 } from "./technik.js";
+import { appBaseUrl } from "../lib/mail-config.js";
 
 const app = new Hono();
 export const sharePublicRoutes = new Hono();
@@ -119,6 +120,9 @@ function eventForShares(c: Context) {
 function publicOrigin(c: Context): string {
   const env = process.env.PUBLIC_BASE_URL?.trim().replace(/\/+$/, "");
   if (env) return env;
+  // „Adres aplikacji” z Administracja → Poczta (albo APP_PUBLIC_URL) — ten sam, co w mailach (M1).
+  const configured = appBaseUrl();
+  if (configured) return configured;
   const url = new URL(c.req.url);
   const proto = c.req.header("x-forwarded-proto")?.split(",")[0]?.trim() || url.protocol.replace(/:$/, "");
   const host = c.req.header("x-forwarded-host")?.split(",")[0]?.trim() || c.req.header("host") || url.host;

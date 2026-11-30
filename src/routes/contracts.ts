@@ -53,7 +53,8 @@ function parseContractFields(raw: unknown) {
     contractNumber: parseString(b.contractNumber, { label: "Numer umowy", max: STR.SHORT }),
     startDate: parseDate(b.startDate, "Data rozpoczęcia"),
     endDate: parseDate(b.endDate, "Data zakończenia"),
-    value: parseNumber(b.value, { label: "Wartość umowy", max: 1_000_000_000 }),
+    // Kwota — R6: string „1.500” to 400 „wpisz 1500 albo 1,50” (kwoty-reguła 2026-11-30).
+    value: parseNumber(b.value, { label: "Wartość umowy", max: 1_000_000_000, amount: true }),
     filePath: parseString(b.filePath, { label: "Plik umowy", max: STR.URL }),
     status: parseEnum(b.status, CONTRACT_STATUSES, "Status"),
   };

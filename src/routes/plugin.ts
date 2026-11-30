@@ -29,7 +29,7 @@ import { db, schema } from "../db/index.js";
 import type { User } from "../db/schema.js";
 import { canView, canEdit } from "../lib/auth/permissions.js";
 import { createRateLimiter } from "../lib/rate-limit.js";
-import { resolveBaseUrl } from "../lib/order-mail.js";
+import { resolveBaseUrl } from "../lib/app-url.js";
 import { pluginBuild } from "../lib/plugin-package.js";
 import {
   parseShopPageInput,

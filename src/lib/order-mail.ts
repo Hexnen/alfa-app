@@ -34,6 +34,22 @@ export type OrderMailInput = Partial<OrderRow> & Pick<OrderRow, "orderNumber">;
 export interface OrderMailOptions {
   /** Baza dla absolutnych URL-i (logo). Np. "https://app.example.com" — bez końcowego "/". */
   baseUrl?: string;
+  /**
+   * Mail WYCHODZI z aplikacji bez człowieka, który go obejrzy (powiadomienia, testowe zlecenie).
+   * Bez `baseUrl` nie wolno wtedy zostawić ścieżek względnych (w skrzynce prowadzą donikąd):
+   * nagłówek idzie bez obrazka logo, a zamiast przycisku „Otwórz zlecenie w CRM” jest dopisek
+   * „Otwórz zlecenie w aplikacji: ZL-…”. Domyślnie `false` — podgląd w aplikacji zniesie ścieżkę względną.
+   */
+  standalone?: boolean;
+  /**
+   * Zamiast `${baseUrl}/orders/:id` — np. lista zleceń w testowym zleceniu, które nie ma karty.
+   * Używane tylko, gdy jest `baseUrl`.
+   */
+  orderPath?: string;
+  /** Wyróżniony akapit na początku treści (skąd zlecenie, „to jest test”). Tylko wariant wewnętrzny. */
+  notices?: { text: string; tone: "info" | "warn" }[];
+  /** Tekst zamiast „—” przy pustych kwotach (zgłoszenie od klienta: „do ustalenia”). Tylko wariant wewnętrzny. */
+  amountPlaceholder?: string;
 }
 
 export interface OrderConfirmationMail {
@@ -219,9 +235,13 @@ function amountPerMonths(amount: unknown, months: unknown): string | null {
 function dateTime(value: unknown): string | null {
   const raw = text(value);
   if (!raw) return null;
-  const d = new Date(/^\d{4}-\d{2}-\d{2} /.test(raw) ? raw.replace(" ", "T") : raw);
+  // `datetime('now')` w SQLite to UTC BEZ strefy — dopisujemy „Z”, inaczej Node uzna go za czas
+  // lokalny serwera i godzina wyjdzie przesunięta (M7, docs/TEST-2026-11-30-POCZTA.md). Wynik
+  // zawsze w czasie Warszawy, niezależnie od `TZ` kontenera — mail czyta człowiek w Polsce.
+  const d = new Date(/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$/.test(raw) ? `${raw.replace(" ", "T")}Z` : raw);
   if (Number.isNaN(d.getTime())) return null;
   return d.toLocaleString("pl-PL", {
+    timeZone: "Europe/Warsaw",
     day: "numeric",
     month: "numeric",
     year: "numeric",
@@ -459,10 +479,15 @@ export function wrapMailShell(params: {
                      bez kanału alfa, narożniki w kolorze paska): Word ignoruje
                      border-radius, a przezroczysty PNG potrafi spłaszczyć na
                      czarno. Dlatego komórka nie ma ani tła, ani paddingu. -->
-                <td width="68" height="68" align="center" valign="middle" style="width:68px;height:68px;line-height:0;font-size:0;">
+${
+                  // Bez adresu aplikacji mail wychodzi BEZ zdalnego obrazka (M1): pusty `logoUrl`.
+                  params.logoUrl
+                    ? `<td width="68" height="68" align="center" valign="middle" style="width:68px;height:68px;line-height:0;font-size:0;">
                   <img src="${esc(params.logoUrl)}" alt="Alfa Group" width="68" height="68" style="display:block;width:68px;height:68px;border:0;">
                 </td>
-                <td valign="middle" style="vertical-align:middle;padding-left:16px;">
+                `
+                    : ""
+                }<td valign="middle" style="vertical-align:middle;${params.logoUrl ? "padding-left:16px;" : ""}">
                   <div style="font-size:19px;line-height:1.3;">${whiteHtml(esc(params.headerTitle), "font-size:19px;font-weight:bold;letter-spacing:0.3px;")}</div>
                   <div style="font-size:12px;padding-top:3px;line-height:1.4;">${inkHtml(esc(COMPANY.name), ON_NAVY, "font-size:12px;", true)}</div>
                   ${params.headerExtraHtml}
@@ -501,7 +526,8 @@ ${params.body}
  */
 function logoUrlFrom(opts: OrderMailOptions): string {
   const base = (opts.baseUrl || "").replace(/\/+$/, "");
-  return base ? `${base}/alfa-logo-mail.png` : "/alfa-logo-mail.png";
+  if (base) return `${base}/alfa-logo-mail.png`;
+  return opts.standalone ? "" : "/alfa-logo-mail.png";
 }
 
 /** Baza URL bez końcowego ukośnika — do składania linków w CRM. */
@@ -786,7 +812,8 @@ function totalValue(order: OrderMailInput): string | null {
 }
 
 /** Wszystkie sekcje zlecenia — kolejność i grupowanie jak w schemacie `orders`. */
-function collectInternal(order: OrderMailInput, base: string): Section[] {
+function collectInternal(order: OrderMailInput, base: string, amountPlaceholder?: string): Section[] {
+  const amount = (v: unknown) => money(v) ?? amountPlaceholder ?? null;
   const contractorId = count(order.payerContractorId);
   const objectId = count(order.objectId);
   const orderId = count(order.id);
@@ -875,12 +902,12 @@ function collectInternal(order: OrderMailInput, base: string): Section[] {
       rows: [
         {
           label: "Abonament netto/mies.",
-          value: money(order.monthlyAmount),
+          value: amount(order.monthlyAmount),
         },
         { label: "Długość umowy", value: months(order.contractLengthMonths) },
-        { label: "Dzierżawa netto/mies.", value: money(order.rentalAmount) },
+        { label: "Dzierżawa netto/mies.", value: amount(order.rentalAmount) },
         { label: "Długość dzierżawy", value: months(order.rentalLengthMonths) },
-        { label: "Wartość łączna", value: totalValue(order) },
+        { label: "Wartość łączna", value: totalValue(order) ?? (amountPlaceholder && !money(order.monthlyAmount) && !money(order.rentalAmount) ? amountPlaceholder : null) },
       ],
     },
     {
@@ -918,7 +945,7 @@ export function buildOrderInternalMail(
   const number = text(order.orderNumber) ?? "";
   const base = baseFrom(opts);
   const status = statusOf(order.status);
-  const sections = collectInternal(order, base);
+  const sections = collectInternal(order, base, opts.amountPlaceholder);
   const notes = text(order.notes);
   const orderId = count(order.id);
 
@@ -926,7 +953,22 @@ export function buildOrderInternalMail(
   const objectName = text(order.objectName) ?? EMPTY;
   const subject = mailSubject(order);
 
-  const crmHref = orderId !== null && base ? `${base}/orders/${orderId}` : null;
+  const crmHref = base ? (opts.orderPath ? `${base}${opts.orderPath}` : orderId !== null ? `${base}/orders/${orderId}` : null) : null;
+  // Bez adresu aplikacji (mail wysłany automatycznie) — numer zamiast linku (M1).
+  const openHint = !crmHref && opts.standalone && number ? `Otwórz zlecenie w aplikacji: ${number} (Zlecenia → wyszukaj numer).` : null;
+  const notices = opts.notices ?? [];
+  const noticeHtml = notices
+    .map((n) => {
+      const bg = n.tone === "warn" ? "#fff4d6" : "#e8f0fa";
+      const border = n.tone === "warn" ? "#e0b54a" : "#9db8d9";
+      return `
+        <table ${TABLE_ATTRS} width="100%" style="width:100%;border-collapse:collapse;margin:0 0 12px;">
+          <tr>
+            <td ${cellBg(bg, `padding:10px 14px;border-left:4px solid ${border};font-size:13px;line-height:1.55;`)}>${inkHtml(esc(n.text), INK, "font-size:13px;line-height:1.55;font-weight:bold;")}</td>
+          </tr>
+        </table>`;
+    })
+    .join("");
 
   const html = wrapMailShell({
     subject,
@@ -938,7 +980,7 @@ export function buildOrderInternalMail(
     body: `
         <!-- Wstęp -->
         <tr>
-          <td ${cellBg(WHITE, "padding:22px 24px 4px;")}>
+          <td ${cellBg(WHITE, "padding:22px 24px 4px;")}>${noticeHtml}
             <p style="margin:0 0 18px;font-size:14px;line-height:1.65;">${inkHtml(
               `Poniżej komplet danych zlecenia tak, jak zostały zapisane w CRM. Pola bez wartości oznaczono znakiem &bdquo;${EMPTY}&rdquo;.`,
               GREY,
@@ -952,7 +994,12 @@ export function buildOrderInternalMail(
           <td ${cellBg(WHITE, "padding:0 24px;")}>
 ${sections.map((s) => cardHtml(s.title, s.rows, true)).join("\n")}
 ${noteCardHtml("Uwagi", notes, true)}
-${crmHref ? buttonHtml("Otwórz zlecenie w CRM", crmHref) : ""}
+${crmHref ? buttonHtml("Otwórz zlecenie w CRM", crmHref) : ""}${
+  openHint
+    ? `
+        <p style="margin:0 0 16px;font-size:13px;line-height:1.6;">${inkHtml(esc(openHint), INK, "font-size:13px;line-height:1.6;font-weight:bold;")}</p>`
+    : ""
+}
           </td>
         </tr>
 `,
@@ -960,6 +1007,7 @@ ${crmHref ? buttonHtml("Otwórz zlecenie w CRM", crmHref) : ""}
 
   // ---- wersja tekstowa ----------------------------------------------------
   const lines: string[] = [subject, ""];
+  for (const n of notices) lines.push(n.text, "");
   if (number) lines.push(`Zlecenie nr ${number}`, "");
   for (const section of sections) {
     lines.push(section.title.toUpperCase());
@@ -968,43 +1016,16 @@ ${crmHref ? buttonHtml("Otwórz zlecenie w CRM", crmHref) : ""}
   }
   lines.push("UWAGI", `  ${notes ?? EMPTY}`, "");
   if (crmHref) lines.push(`Otwórz zlecenie w CRM: ${crmHref}`, "");
+  if (openHint) lines.push(openHint, "");
   lines.push("Wiadomość wewnętrzna — wygenerowana automatycznie przez CRM Alfa Group.");
 
   return { subject, html, text: lines.join("\n") };
 }
 
-/**
- * Absolutny adres aplikacji dla zasobów i linków wklejanych do maila (logo, CRM).
- *
- * Kolejność: `APP_PUBLIC_URL` (wdrożenie) → `Origin` (żądanie z przeglądarki) →
- * `X-Forwarded-Host` (proxy) → `Host`. Gdy nic nie da się ustalić — pusty string,
- * czyli szablon zostawi ścieżkę względną.
- *
- * `X-Forwarded-Host` MUSI iść przed `Host`: w devie front woła /api przez proxy
- * Vite z `changeOrigin: true`, które przepisuje Host na `localhost:4001` i nie
- * przesyła Origin. Bez tego kroku mail wskazywałby backend zamiast aplikacji.
- *
- * Mieszka TUTAJ, a nie w trasach zleceń, bo z tego samego szablonu (logo w nagłówku)
- * korzystają też maile grup interwencyjnych — src/lib/intervention-mail.ts.
- */
-export function resolveBaseUrl(c: { req: { header(name: string): string | undefined } }): string {
-  const configured = (process.env.APP_PUBLIC_URL || "").trim();
-  if (configured) return configured.replace(/\/+$/, "");
-
-  const origin = (c.req.header("origin") || "").trim();
-  if (/^https?:\/\//i.test(origin)) return origin.replace(/\/+$/, "");
-
-  // Nagłówki proxy bywają listą („a, b”) — liczy się pierwszy wpis, czyli klient.
-  const first = (name: string) => (c.req.header(name) || "").split(",")[0].trim();
-
-  const host = first("x-forwarded-host") || (c.req.header("host") || "").trim();
-  if (!host) return "";
-  const proto = first("x-forwarded-proto") || "http";
-  return `${proto}://${host}`;
-}
+// `resolveBaseUrl` (adres bazowy z żądania) mieszka w src/lib/app-url.ts — ten moduł zostaje
+// czystą funkcją bez bazy i bez HTTP (scripts/test-order-mail.ts działa bez kopii bazy).
 
 /** Absolutny URL logo dla nagłówka maila (klient pocztowy nie zna adresu aplikacji). */
-export function mailLogoUrl(baseUrl: string | undefined): string {
-  const base = (baseUrl || "").replace(/\/+$/, "");
-  return base ? `${base}/alfa-logo-mail.png` : "/alfa-logo-mail.png";
+export function mailLogoUrl(baseUrl: string | undefined, standalone = false): string {
+  return logoUrlFrom({ baseUrl, standalone });
 }

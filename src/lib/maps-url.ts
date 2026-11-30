@@ -355,3 +355,76 @@ export function pinCoords(
 export function mapsUrlFromCoords(lat: number | null | undefined, lng: number | null | undefined): string | null {
   return lat != null && lng != null ? `https://www.google.com/maps?q=${lat},${lng}` : null;
 }
+
+// ---------------------------------------------------------------------------
+// LINK DO LOKALIZACJI Z FORMULARZA PUBLICZNEGO (retest 2026-11-30, runda 2 — R3)
+// ---------------------------------------------------------------------------
+//
+// `parseAllowedMapsUrl` patrzy tylko na HOST — z anonimowego formularza przechodziła każda podstrona Google
+// (`sites.google.com` z cudzą stroną, `docs.google.com/forms`, przekierowanie `www.google.com/url?q=`), a link ląduje
+// jako „Lokalizacja” na karcie w zaufanym CRM. Tu reguła jest WĄSKA: host + ścieżka Map. Kartoteka obiektu
+// (`parseMapsUrlInput`) i `resolve-location` zostają przy dotychczasowej allowliście (formularz wewnętrzny bez zmian).
+
+/** Krajowe domeny Google, pod którymi działają Mapy (`google.<tld>`). Lista zamknięta — `google.xyz` nie przejdzie. */
+const GOOGLE_MAPS_TLDS = new Set([
+  "com", "pl", "de", "at", "ch", "cz", "sk", "lt", "lv", "ee", "ua", "com.ua", "by", "ru", "fr", "be", "nl", "lu", "it",
+  "es", "pt", "ie", "co.uk", "dk", "se", "no", "fi", "is", "hu", "ro", "bg", "hr", "si", "rs", "ba", "me", "mk", "al",
+  "md", "gr", "com.tr", "com.cy", "com.mt", "ca", "com.au", "co.nz", "co.jp", "co.in", "com.br", "com.mx", "com.ar",
+  "co.za", "co.il", "ae", "com.sa", "co.kr", "com.hk", "com.sg", "com.tw",
+]);
+
+/** `52.2297, 21.0122` · `52.2297 21.0122` · `52,2297 21,0122` · `52,2297; 21,0122` → punkt (z zakresem). */
+export function coordsFromText(raw: string): { lat: number; lng: number } | null {
+  const t = (raw ?? "").trim();
+  const dot = /^(-?\d{1,3}(?:\.\d+)?)\s*[,;\s]\s*(-?\d{1,3}(?:\.\d+)?)$/.exec(t);
+  const comma = dot ? null : /^(-?\d{1,3}(?:,\d+)?)\s*[;\s]\s*(-?\d{1,3}(?:,\d+)?)$/.exec(t);
+  const m = dot ?? comma;
+  if (!m) return null;
+  const lat = Number(m[1].replace(",", "."));
+  const lng = Number(m[2].replace(",", "."));
+  return validPoint(lat, lng) ? { lat, lng } : null;
+}
+
+/**
+ * Link do lokalizacji z formularza na stronie → znormalizowany adres (zawsze `https://`) albo `null` (odrzucony).
+ *
+ * Przyjmujemy wyłącznie:
+ *   `maps.app.goo.gl/<id>` · `goo.gl/maps/<id>` · `maps.google.<tld>/` i `/maps…` (bez `/url`) ·
+ *   `www.google.<tld>/maps…` · `google.<tld>/maps…` (tld z `GOOGLE_MAPS_TLDS`),
+ *   a także współrzędne wklejone tekstem (`coordsFromText`) → `https://www.google.com/maps?q=lat,lng`.
+ * Odrzucamy: inne usługi Google (`sites.`, `docs.`, `/url?q=`, `/search`), `g.co/kgs` (karta wiedzy, nie mapa),
+ * login/hasło (`maps.google.com@evil.pl`), port, schematy inne niż http(s). `http://` z prawdziwego linku Map
+ * zapisujemy jako `https://` (ten sam adres; nic nieszyfrowanego nie trafia do karty). Bez schematu
+ * (`www.google.com/maps/…`) — dopisujemy `https://`. Rozpoznanie Map (host Google, ścieżka `/maps`) jak w
+ * `parseGoogleMapsUrl`/`isGoogleShortHost` wyżej — z dodatkowo zamkniętą listą tld i hostów krótkich linków.
+ */
+export function publicLocationUrl(raw: string): string | null {
+  const t = (raw ?? "").trim();
+  if (!t || t.length > STR.URL) return null;
+  const point = coordsFromText(t);
+  if (point) return mapsUrlFromCoords(point.lat, point.lng);
+  const withScheme = /^(?:(?:www|maps)\.)?google\.[a-z.]+\/|^(?:maps\.app\.)?goo\.gl\//i.test(t) ? `https://${t}` : t;
+  let u: URL;
+  try {
+    u = new URL(withScheme);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "https:" && u.protocol !== "http:") return null;
+  if (u.username || u.password || u.port) return null;
+  const host = u.hostname.toLowerCase();
+  const path = u.pathname;
+  let ok = false;
+  if (host === "maps.app.goo.gl") ok = path.length > 1;
+  else if (host === "goo.gl") ok = /^\/maps\/[^/]+/.test(path);
+  else {
+    const g = /^(?:(www|maps)\.)?google\.([a-z.]+)$/.exec(host);
+    if (g && GOOGLE_MAPS_TLDS.has(g[2]) && !/^\/url(\/|$)/.test(path)) {
+      const mapsPath = /^\/maps(\/|$)/.test(path);
+      ok = g[1] === "maps" ? mapsPath || path === "/" : mapsPath;
+    }
+  }
+  if (!ok) return null;
+  u.protocol = "https:";
+  return u.href;
+}

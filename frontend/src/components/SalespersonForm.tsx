@@ -11,6 +11,13 @@ import {
   DialogFooter,
 } from "./ui/dialog";
 import type { AdminUser, HrEmployeeRef, Salesperson, SalespersonInput } from "@/lib/api";
+import { DecimalField } from "@/components/DecimalField";
+import { numberFieldError, numberToField, parseDecimalFieldValue, type DecimalRules } from "@/lib/numberField";
+
+/** Koszt miesięczny handlowca — kwota (R6: „1.500” = błąd pola). */
+const COST_RULES: DecimalRules = { min: 0, empty: "null", amount: true };
+/** Prowizja w procentach — liczba 0–100, bez R6 (to nie kwota). */
+const RATE_RULES: DecimalRules = { min: 0, max: 100, empty: "null" };
 
 interface SalespersonFormProps {
   open: boolean;
@@ -50,6 +57,13 @@ export function SalespersonForm({
     notes: salesperson?.notes || "",
     active: salesperson?.active ?? true,
   });
+  /*
+   * Koszt (kwota, R6) i prowizja (procent, bez R6) jako TEKST pól — kwoty-reguła 2026-11-30. Wcześniej
+   * `type="number"` + `Number()`: przecinek w polskim Chromium ginął, a błędny wpis szedł jako 0 albo NaN.
+   */
+  const [costText, setCostText] = useState(numberToField(salesperson?.monthlyCost));
+  const [rateText, setRateText] = useState(numberToField(salesperson?.commissionRate));
+  const [numError, setNumError] = useState<{ field: "cost" | "rate"; message: string } | null>(null);
   /** Komunikat 409 z backendu: to konto prowadzi już innego handlowca. */
   const [userError, setUserError] = useState<string | null>(null);
 
@@ -65,13 +79,24 @@ export function SalespersonForm({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const costErr = onPayroll ? null : numberFieldError(costText, COST_RULES);
+    const rateErr = numberFieldError(rateText, RATE_RULES);
+    if (costErr || rateErr) {
+      setNumError(costErr ? { field: "cost", message: costErr } : { field: "rate", message: rateErr as string });
+      return;
+    }
+    setNumError(null);
     setLoading(true);
     setUserError(null);
     try {
       // Pole „Konto" wysyłamy TYLKO wtedy, gdy formularz je pokazał. Bez tego
       // zapis zwykłego użytkownika (który konta nie widzi) odpinałby je,
       // wysyłając `userId: null` z domyślnego stanu.
-      const payload: SalespersonInput = { ...formData };
+      const payload: SalespersonInput = {
+        ...formData,
+        monthlyCost: onPayroll ? formData.monthlyCost : parseDecimalFieldValue(costText, COST_RULES) ?? null,
+        commissionRate: parseDecimalFieldValue(rateText, RATE_RULES) ?? null,
+      };
       if (!users) delete payload.userId;
       await onSubmit(payload);
       onClose();
@@ -214,18 +239,14 @@ export function SalespersonForm({
                   Koszt miesięczny (zł netto)
                 </Label>
                 {/* Puste pole to „nieuzupełniony”, więc `null`, a nie 0 zł. */}
-                <Input
+                <DecimalField
                   id="salesperson-monthly-cost"
                   data-testid="salesperson-monthly-cost"
-                  type="number"
-                  step="0.01"
-                  min="0"
+                  rules={COST_RULES}
+                  error={numError?.field === "cost" ? numError.message : undefined}
                   disabled={onPayroll}
-                  className="tabular-nums"
-                  value={formData.monthlyCost ?? ""}
-                  onChange={(e) =>
-                    setField("monthlyCost", e.target.value === "" ? null : Number(e.target.value))
-                  }
+                  value={costText}
+                  onChange={setCostText}
                 />
                 {onPayroll && (
                   <p className="text-xs text-muted-foreground">
@@ -236,18 +257,13 @@ export function SalespersonForm({
               </div>
               <div className="space-y-2">
                 <Label htmlFor="salesperson-commission">Prowizja (%)</Label>
-                <Input
+                <DecimalField
                   id="salesperson-commission"
                   data-testid="salesperson-commission"
-                  type="number"
-                  step="0.1"
-                  min="0"
-                  max="100"
-                  className="tabular-nums"
-                  value={formData.commissionRate ?? ""}
-                  onChange={(e) =>
-                    setField("commissionRate", e.target.value === "" ? null : Number(e.target.value))
-                  }
+                  rules={RATE_RULES}
+                  error={numError?.field === "rate" ? numError.message : undefined}
+                  value={rateText}
+                  onChange={setRateText}
                 />
               </div>
             </div>

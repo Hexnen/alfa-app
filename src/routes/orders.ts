@@ -1,6 +1,6 @@
 import { Hono } from "hono";
 import { db, schema } from "../db/index.js";
-import { eq, and, like, or, sql, asc, desc } from "drizzle-orm";
+import { eq, and, like, or, sql, asc, desc, inArray } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
 import type { OrderInput, ApiResponse, ObjectServiceInput } from "../types/index.js";
 import {
@@ -11,7 +11,8 @@ import {
   parseOrderStatus,
 } from "../services/orders.js";
 import { isValidationError, parseNumber } from "../lib/validate.js";
-import { buildOrderConfirmationMail, buildOrderInternalMail, resolveBaseUrl } from "../lib/order-mail.js";
+import { buildOrderConfirmationMail, buildOrderInternalMail } from "../lib/order-mail.js";
+import { resolveBaseUrl } from "../lib/app-url.js";
 import {
   getMailConfig,
   isEmail,
@@ -20,6 +21,12 @@ import {
   parseAddressList,
 } from "../lib/mail-config.js";
 import { sendMail } from "../services/mail-sender.js";
+import {
+  lastOrderNotify,
+  orderNotifyState,
+  retryOrderNotification,
+  scheduleOrderNotification,
+} from "../services/order-notify.js";
 import { logActivity } from "../lib/activity-log.js";
 import { getUser } from "../middleware/auth.js";
 import { readObjectServices, todayIso, withContractedServiceFlags } from "../lib/object-services.js";
@@ -44,7 +51,8 @@ const app = new Hono();
 
 /*
  * `resolveBaseUrl` (absolutny adres aplikacji dla logo i linków w mailu) mieszka
- * w src/lib/order-mail.ts — korzystają z niego także maile grup interwencyjnych.
+ * w src/lib/app-url.ts — tylko dla tras za logowaniem (podgląd i ręczna wysyłka). Powiadomienia
+ * biorą adres wyłącznie z konfiguracji (`appBaseUrl`, M1 w docs/TEST-2026-11-30-POCZTA.md).
  */
 
 /** Body żądania → 400 z komunikatem, gdy JSON jest niepoprawny albo nie jest obiektem. */
@@ -92,6 +100,29 @@ function dateParam(raw: string | undefined): string | undefined {
 }
 
 // Get all orders with optional search (with joined contractor and object data)
+/**
+ * Formularz publiczny 2026-11-30 (docs/FORMULARZ-PUBLICZNY-2026-11-30.md): które zlecenia przyszły ze strony
+ * jako zgłoszenie klienta — wpis `field = 'public_intake'` w dzienniku (src/routes/public.ts), wartość
+ * „firma” / „osoba”. Bez migracji; jedno zapytanie na stronę listy.
+ */
+function publicIntakeKinds(ids: number[]): Map<number, "firma" | "osoba"> {
+  const out = new Map<number, "firma" | "osoba">();
+  if (ids.length === 0) return out;
+  const rows = db
+    .select({ id: schema.activityLog.entityId, v: schema.activityLog.newValue })
+    .from(schema.activityLog)
+    .where(
+      and(
+        eq(schema.activityLog.entityType, "order"),
+        eq(schema.activityLog.field, "public_intake"),
+        inArray(schema.activityLog.entityId, ids)
+      )
+    )
+    .all();
+  for (const r of rows) out.set(r.id, r.v === "osoba" ? "osoba" : "firma");
+  return out;
+}
+
 app.get("/", async (c) => {
   const search = c.req.query("search");
   const statusRaw = c.req.query("status");
@@ -231,9 +262,13 @@ app.get("/", async (c) => {
     .leftJoin(schema.objects, eq(schema.orders.objectId, schema.objects.id))
     .where(baseClause);
 
+  // Formularz publiczny 2026-11-30: zgłoszenia klienta ze strony (wpis `public_intake` w dzienniku zlecenia, bez migracji).
+  const publicIds = publicIntakeKinds(results.map((r) => r.order.id));
+
   // Map results to include current contractor/object names
   const orders = results.map((r) => ({
     ...r.order,
+    publicIntake: publicIds.get(r.order.id) ?? null,
     // ADV-L2-6: migawka o nieoczekiwanym kształcie = brak migawki (jak karta zlecenia).
     serviceChanges: parseOrderSnapshot(r.order.serviceChanges) ? r.order.serviceChanges : null,
     // Use current contractor data if available, fallback to order snapshot
@@ -383,6 +418,21 @@ app.get("/:id{[0-9]+}", async (c) => {
   }
   const data = {
     ...row.order,
+    // Formularz publiczny 2026-11-30: „firma” / „osoba” = zgłoszenie klienta ze strony (do uzupełnienia przez biuro).
+    publicIntake: publicIntakeKinds([row.order.id]).get(row.order.id) ?? null,
+    // Retest P4: zgłoszenie ze strony podobne do wcześniejszego (to samo miejsce, ten sam klient, 24 h) — numer do sprawdzenia.
+    publicIntakePossibleDuplicateOf:
+      db
+        .select({ v: schema.activityLog.newValue })
+        .from(schema.activityLog)
+        .where(
+          and(
+            eq(schema.activityLog.entityType, "order"),
+            eq(schema.activityLog.entityId, row.order.id),
+            eq(schema.activityLog.field, "public_intake_possible_duplicate")
+          )
+        )
+        .get()?.v ?? null,
     // „Było → będzie” (Faza 2): sparsowany JSON + kto wprowadził do kartoteki.
     serviceChanges,
     abonamentLines,
@@ -695,7 +745,18 @@ app.post("/:id{[0-9]+}/apply-to-object", async (c) => {
    * (ostatnio wprowadzone → bieżące warunki, od dnia edycji); pierwsze wprowadzenie — całą migawkę.
    */
   const base: ServiceChanges | null = snap?.applied ? snap.correction ?? null : snap;
-  if (!snap || order.objectId == null || !base || base.empty) {
+  // Retest 2026-11-30 runda 2 (R9): bez obiektu w kartotece (np. zgłoszenie osoby prywatnej) prawdziwy powód, nie „brak zmian”.
+  if (order.objectId == null) {
+    return c.json(
+      {
+        success: false,
+        error: "Zlecenie nie ma obiektu w kartotece (np. zgłoszenie osoby prywatnej) — załóż obiekt i kontrahenta, podepnij je w zleceniu, potem wprowadź zmiany",
+        code: "ORDER_NO_OBJECT",
+      },
+      409
+    );
+  }
+  if (!snap || !base || base.empty) {
     return c.json<ApiResponse<null>>({ success: false, error: "Zlecenie nie ma zmian do wprowadzenia do kartoteki" }, 409);
   }
   /*
@@ -1058,6 +1119,30 @@ app.get("/:id{[0-9]+}/mail/log", (c) => {
   return c.json({ success: true, data: { items } });
 });
 
+/**
+ * Stan powiadomienia o nowym zleceniu (src/services/order-notify.ts) dla karty zlecenia:
+ * ostatnia próba z dziennika, czy wysyłka trwa i czy powiadomienia są w ogóle skonfigurowane.
+ */
+app.get("/:id{[0-9]+}/notify", (c) => {
+  const id = parseInt(c.req.param("id"));
+  // `orderNotifyState` domyka też leniwie wpis „w toku” sprzed restartu (→ „przerwane”, M2).
+  return c.json({ success: true, data: orderNotifyState(id) });
+});
+
+/** Ponowienie nieudanego powiadomienia — uprawnienia jak ręczna wysyłka (POST → „edit” zakładki orders). */
+app.post("/:id{[0-9]+}/notify/retry", async (c) => {
+  const id = parseInt(c.req.param("id"));
+  const r = await retryOrderNotification(id, { user: getUser(c) });
+  if (!r.ok) return c.json({ success: false, error: r.error }, r.status);
+  const last = lastOrderNotify(id);
+  if (!r.outcome.ok) {
+    // 422, nie 502: proxy (np. Cloudflare) potrafi podmienić treść odpowiedzi 5xx na swoją stronę
+    // błędu — a karta ma pokazać „Serwer odrzucił login lub hasło” (H1, TEST-2026-11-30-POCZTA).
+    return c.json({ success: false, error: r.outcome.message, detail: r.outcome.detail, data: { last } }, 422);
+  }
+  return c.json({ success: true, data: { last } });
+});
+
 // Create order with optional contractor and object creation (ATOMIC TRANSACTION)
 app.post("/", async (c) => {
   // Ten sam walidator, co publiczny formularz ZDW: typy, długości, enumy.
@@ -1095,6 +1180,10 @@ app.post("/", async (c) => {
     }
 
     const orderResult = result.order;
+    // Powiadomienie o nowym zleceniu (po COMMIT, asynchronicznie — nie opóźnia odpowiedzi).
+    scheduleOrderNotification(orderResult.id, {
+      origin: orderResult.leadId != null ? "lead" : "internal",
+    });
 
     return c.json<ApiResponse<typeof orderResult & { createdContractor: boolean; createdObject: boolean; warnings: string[] }>>(
       {
@@ -1127,6 +1216,14 @@ app.put("/:id{[0-9]+}", async (c) => {
     return c.json<ApiResponse<null>>({ success: false, error: "Nieprawidłowe dane" }, 400);
   }
   const { expectedUpdatedAt, monthlyGi: rawGi, monthlyOfi: rawOfi, ...rest } = raw as Record<string, unknown>;
+  /*
+   * Retest P1 (2026-11-30): zlecenie OSOBY PRYWATNEJ (zgłoszenie ze strony) ma pusty NIP płatnika. Kartoteka
+   * kontrahentów wymaga NIP-u (`contractors.nip` NOT NULL UNIQUE), więc osoba nie ma kontrahenta — ale biuro musi
+   * móc uzupełnić kwoty i domknąć takie zlecenie. Pusty `payerNip` w PUT = „płatnik to osoba prywatna”, dozwolone
+   * tylko gdy zlecenie nie ma kontrahenta (niżej). Niepusty NIP — jak dotąd (walidacja sumy kontrolnej).
+   */
+  const blankPayerNip = typeof rest.payerNip === "string" && rest.payerNip.trim() === "";
+  if (blankPayerNip) delete rest.payerNip;
 
   // Check if order exists
   const existing = await db
@@ -1173,7 +1270,8 @@ app.put("/:id{[0-9]+}", async (c) => {
       monthlyGi: parseNumber(rawGi, { label: "Abonament GI", max: MAX_MONTHLY_NET, amount: true }) ?? null,
       monthlyOfi: parseNumber(rawOfi, { label: "Abonament OFI", max: MAX_MONTHLY_NET, amount: true }) ?? null,
     };
-    fields = parseOrderPatch(rest);
+    // Retest P1: samo „osoba prywatna” (pusty NIP) to też zmiana — bez tego łatka byłaby „pusta”.
+    fields = blankPayerNip && Object.keys(rest).length === 0 ? ({} as ReturnType<typeof parseOrderPatch>) : parseOrderPatch(rest);
   } catch (err) {
     if (isValidationError(err)) {
       return c.json<ApiResponse<null>>({ success: false, error: err.message }, 400);
@@ -1184,6 +1282,60 @@ app.put("/:id{[0-9]+}", async (c) => {
   const cur = existing[0];
   /** Ostrzeżenia dla frontu (zapis się udał, ale biuro powinno coś zrobić) — `warnings: string[]`. */
   const warnings: string[] = [];
+
+  // Retest P1: osoba prywatna (pusty NIP) i „Uzupełnij NIP (firma)” na zleceniu bez kontrahenta.
+  {
+    const f = fields as Record<string, unknown>;
+    const payerAfter = ("payerContractorId" in f ? f.payerContractorId : cur.payerContractorId) as number | null | undefined;
+    if (blankPayerNip) {
+      /*
+       * Retest 2026-11-30 runda 2 (R4): pusty NIP („osoba prywatna”) tylko dla zlecenia, które JEST osobą u źródła —
+       * zgłoszenie osoby z formularza (`public_intake = osoba`) albo zlecenie już z pustym NIP-em — i które TERAZ nie ma
+       * kontrahenta. Zlecenie firmy nie staje się osobą przez jednoczesne wyzerowanie NIP-u, płatnika i obiektu
+       * (ani w dwóch krokach) — kartoteka `pending` nie zostaje sierotą po cichu.
+       */
+      const personAtSource = cur.payerNip.trim() === "" || publicIntakeKinds([cur.id]).get(cur.id) === "osoba";
+      if (!personAtSource || cur.payerContractorId != null) {
+        return c.json(
+          {
+            success: false,
+            error: personAtSource
+              ? "Zlecenie ma płatnika z kartoteki kontrahentów — najpierw odepnij kontrahenta osobnym zapisem, potem oznacz płatnika jako osobę prywatną"
+              : "To zlecenie firmy — NIP płatnika jest wymagany (osobą prywatną może być tylko zlecenie przyjęte jako zgłoszenie osoby prywatnej)",
+            code: "PAYER_NIP_REQUIRED",
+          },
+          400
+        );
+      }
+      if (payerAfter != null) {
+        return c.json(
+          {
+            success: false,
+            error: "Płatnik z kartoteki kontrahentów ma NIP — zlecenie bez NIP-u (osoba prywatna) nie może mieć kontrahenta",
+            code: "PAYER_NIP_REQUIRED",
+          },
+          400
+        );
+      }
+      f.payerNip = "";
+    } else if (typeof f.payerNip === "string" && f.payerNip !== "" && payerAfter == null && !("payerContractorId" in f)) {
+      // Zlecenie bez kontrahenta dostało NIP (np. zgłoszenie osoby okazało się firmą): NIP z kartoteki = podpinamy kontrahenta.
+      const objAfter = ("objectId" in f ? f.objectId : cur.objectId) as number | null | undefined;
+      const ctr = db
+        .select({ id: schema.contractors.id, name: schema.contractors.name })
+        .from(schema.contractors)
+        .where(eq(schema.contractors.nip, f.payerNip))
+        .get();
+      if (ctr && objAfter == null) {
+        f.payerContractorId = ctr.id;
+        warnings.push(`Podpięto kontrahenta „${ctr.name}” z kartoteki (NIP ${f.payerNip})`);
+      } else if (!ctr && f.payerNip !== cur.payerNip) {
+        warnings.push(
+          `Kontrahenta z NIP-em ${f.payerNip} nie ma w kartotece — dodaj go w Kontrahentach i zapisz zlecenie ponownie, wtedy zostanie podpięty`
+        );
+      }
+    }
+  }
 
   /*
    * L1 (bughunt 2026-11-L): płatnik = kontrahent obiektu (I3) także przy EDYCJI — zmiana obiektu albo

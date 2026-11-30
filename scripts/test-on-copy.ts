@@ -56,6 +56,50 @@ console.log(`Kopia bazy: ${COPY}`);
   }
 }
 
+/*
+ * BEZPIECZEŃSTWO POCZTY: kopia produkcji niesie hasła SMTP/IMAP i włączniki wysyłki. Testy tworzą
+ * zlecenia (a każde nowe zlecenie może wysłać powiadomienie — src/services/order-notify.ts),
+ * więc w KOPII kasujemy hasła i wyłączamy wszystko, co samo łączy się z serwerem:
+ *   - poczta systemowa (`app_settings`, klucze `mail.*`): hasło SMTP, ręczna wysyłka, powiadomienia;
+ *   - poczta CMA (`cma_mail_settings`): hasło skrzynki, import raportów, podjazdy, wysyłka usterek;
+ *   - subskrypcje push (`push_subscriptions`).
+ * Robione PO migracjach (kolumny CMA dochodziły w kolejnych migracjach), na KOPII — źródło jest
+ * otwierane wyłącznie `readonly` (wyżej). KAŻDY błąd czyszczenia PRZERYWA uruchomienie: lepiej nie
+ * puścić testów wcale niż puścić je na kopii z działającym hasłem (M10, docs/TEST-2026-11-30-POCZTA.md).
+ * Testy, które sprawdzają pocztę, ustawiają sobie konfigurację same (z podmienionym transportem).
+ */
+{
+  const copy = new Database(COPY);
+  try {
+    copy.transaction(() => {
+      copy
+        .prepare("DELETE FROM app_settings WHERE key IN ('mail.smtp_password', 'mail.send_enabled', 'mail.order_notify_enabled')")
+        .run();
+      copy
+        .prepare(
+          "UPDATE cma_mail_settings SET password = '', import_enabled = 0, patrol_enabled = 0, send_enabled = 0, auto_send_after_import = 0"
+        )
+        .run();
+      copy.prepare("DELETE FROM push_subscriptions").run();
+    })();
+    const left = copy
+      .prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM app_settings WHERE key IN ('mail.smtp_password', 'mail.send_enabled', 'mail.order_notify_enabled')) AS mail,
+           (SELECT COUNT(*) FROM cma_mail_settings WHERE COALESCE(password, '') <> '' OR import_enabled = 1 OR patrol_enabled = 1 OR send_enabled = 1) AS cma,
+           (SELECT COUNT(*) FROM push_subscriptions) AS push`
+      )
+      .get() as { mail: number; cma: number; push: number };
+    if (left.mail || left.cma || left.push) throw new Error(`po czyszczeniu zostało: ${JSON.stringify(left)}`);
+  } catch (err) {
+    copy.close();
+    rmSync(WORKDIR, { recursive: true, force: true });
+    console.error("Nie udało się wyczyścić poczty w kopii bazy — przerywam, żeby żaden test nie ruszył z hasłem SMTP/IMAP:", err);
+    process.exit(1);
+  }
+  copy.close();
+}
+
 let failed = 0;
 for (const script of scripts) {
   console.log(`\n=== ${script} ===`);

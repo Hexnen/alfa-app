@@ -13,6 +13,7 @@ import { matchPriceItem, resolveHourRate, resolveKmRate } from "../lib/price-mat
 import { getCompanyConfig } from "../lib/company-config.js";
 import { logActivity, type ActivityUser } from "../lib/activity-log.js";
 import type { PriceItem } from "../db/schema.js";
+import { decimalFromText } from "../lib/money.js";
 
 const app = new Hono();
 
@@ -112,12 +113,14 @@ export function isQuoteUntouched(q: Pick<Quote, "items">): boolean {
   } catch {
     return true;
   }
-  return !items.some((i) => num(i.qty) > 0);
+  // Ilość niebędąca czystą liczbą („2 szt” ze starych wycen) też jest pracą człowieka — dawniej `parseFloat` czytał
+  // ją jako 2; po przejściu na ścisły parser (kwoty-reguła 2026-11-30) nie może przez to zrobić się „nietknięta”.
+  return !items.some((i) => num(i.qty) > 0 || (typeof i.qty === "string" && i.qty.trim() !== "" && !Number.isFinite(decimalFromText(i.qty))));
 }
 
+/** Tekst pozycji → liczba wspólnym parserem („1 234,56” → 1234,56, dawniej `parseFloat` → 1); śmieci → 0. */
 const num = (v: unknown) => {
-  const n =
-    typeof v === "string" ? parseFloat(v.replace(",", ".")) : Number(v);
+  const n = typeof v === "string" ? decimalFromText(v) : Number(v);
   return Number.isFinite(n) ? n : 0;
 };
 

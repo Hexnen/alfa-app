@@ -33,6 +33,7 @@ import {
 } from "../db/schema.js";
 import { canEdit, canView, isAdmin } from "../lib/auth/permissions.js";
 import { createOrderInTransactionSync, parseOrderInput } from "../services/orders.js";
+import { scheduleOrderNotification } from "../services/order-notify.js";
 import { isValidEmail, ValidationError } from "../lib/validate.js";
 import { WON_ORDER_CHANGES_SQL, WON_ORDER_MONTHLY_SQL, wonLeadMonthly } from "../lib/abonament-split.js";
 import { acceptOfferWithOrderSync, assertOfferFamilyAcceptableSync, chosenLeadOfferInfo, offerSupersededBySync, offerToOrderFields } from "./offers.js";
@@ -121,6 +122,7 @@ import {
   type ExternalOfferRow,
 } from "../lib/lead-external-offers.js";
 import { amountError, firstError, monthsError, strictNumber, termDateError, MAX_CONTRACT_MONTHS } from "../lib/term-limits.js";
+import { ambiguousAmountError, decimalFromText } from "../lib/money.js";
 
 const app = new Hono();
 
@@ -199,11 +201,56 @@ function optText(v: unknown, label: string, max = 500): string | null {
   return t;
 }
 
-function optNumber(v: unknown, label: string): number | null {
+/*
+ * Liczba z body (kwoty-reguła 2026-11-30). Wcześniej `Number(String(v).replace(",", "."))`: „1 234,56” → NaN,
+ * „  ” → 0, „0x10” → 16, `true` → 1, a kwota „1.500” — cicho 1,5 zł. Teraz string musi być CAŁY liczbą dziesiętną
+ * (przecinek albo kropka, spacje jako separator tysięcy); `amount` = etykieta pola KWOTOWEGO — wtedy „1.500” to
+ * 400 z polem w komunikacie (R6, `ambiguousAmountError`). Liczby JSON bez zmian.
+ */
+function optNumber(v: unknown, label: string, amount?: string): number | null {
   if (v === undefined || v === null || v === "") return null;
-  const n = typeof v === "number" ? v : Number(String(v).replace(",", "."));
-  if (!Number.isFinite(n)) throw new ApiError(400, `Nieprawidłowa liczba: ${label}`);
+  if (typeof v === "number") {
+    if (!Number.isFinite(v)) throw new ApiError(400, `Nieprawidłowa liczba: ${label}`);
+    return v;
+  }
+  if (typeof v !== "string") throw new ApiError(400, `Nieprawidłowa liczba: ${label}`);
+  if (v.trim() === "") return null;
+  const n = decimalFromText(v);
+  if (!Number.isFinite(n)) throw new ApiError(400, `Nieprawidłowa liczba: ${amount ?? label}`);
+  const ambiguous = amount ? ambiguousAmountError(v, amount) : null;
+  if (ambiguous) throw new GateError(400, ambiguous, { code: "AMBIGUOUS_AMOUNT", field: label });
   return n;
+}
+
+/**
+ * Kwoty arkusza wygranej przysłane jako STRING (API, stary klient) — ta sama reguła co `optNumber` z `amount`:
+ * „1 234,56” → 1234.56, „1.500” / „abc” → 400 wskazujące pole (`missing` — arkusz podświetla je jak brak).
+ */
+const WIN_AMOUNT_LABELS = {
+  monthlyAmount: "Abonament",
+  monthlyGi: "Abonament GI",
+  monthlyOfi: "Abonament OFI",
+  rentalAmount: "Dzierżawa",
+} as const;
+function normalizeWinAmounts(values: Record<string, unknown>): void {
+  for (const [k, label] of Object.entries(WIN_AMOUNT_LABELS)) {
+    const raw = values[k];
+    if (typeof raw !== "string") continue;
+    if (raw.trim() === "") {
+      values[k] = null;
+      continue;
+    }
+    const n = decimalFromText(raw);
+    const error = ambiguousAmountError(raw, label) ?? (Number.isFinite(n) ? null : `${label}: nieprawidłowa kwota — wpisz np. 1234,56`);
+    if (error) {
+      throw new GateError(400, error, {
+        code: "WIN_MISSING",
+        missing: [k],
+        missingItems: [{ key: k, label: error, stage: "wygrany", where: "wygrana", field: k }],
+      });
+    }
+    values[k] = n;
+  }
 }
 
 function optInt(v: unknown, label: string): number | null {
@@ -1317,12 +1364,12 @@ function parseLeadInput(b: Record<string, unknown>, partial: boolean): LeadPatch
   if (has("lng")) out.lng = optCoord(b.lng, "lng", 180);
   if (has("services")) out.services = parseServices(b.services) ?? [];
   if (has("estimatedMonthly")) {
-    out.estimatedMonthly = optNumber(b.estimatedMonthly, "estimatedMonthly");
+    out.estimatedMonthly = optNumber(b.estimatedMonthly, "estimatedMonthly", "Abonament (szacunek)");
     // W3-3 (R4): kwota w rozsądnym zakresie — szansa jest źródłem prefillu wygranej.
     const e = amountError(out.estimatedMonthly, "Abonament (szacunek)");
     if (e) throw new ApiError(400, e);
   }
-  if (has("estimatedSetup")) out.estimatedSetup = optNumber(b.estimatedSetup, "estimatedSetup");
+  if (has("estimatedSetup")) out.estimatedSetup = optNumber(b.estimatedSetup, "estimatedSetup", "Wdrożenie (szacunek)");
   if (has("probability")) out.probability = parseProbability(b.probability);
   if (has("expectedCloseDate")) out.expectedCloseDate = optDate(b.expectedCloseDate, "expectedCloseDate");
   if (has("salespersonId")) out.salespersonId = optInt(b.salespersonId, "salespersonId");
@@ -2692,6 +2739,13 @@ function winGate(
   return { required, missing: items.map((i) => i.key), missingItems: items, subscriptionGate };
 }
 
+const CHANGE_AMOUNT_LABEL = {
+  monthlyZdw: "Abonament ZDW",
+  monthlyOfi: "Abonament OFI",
+  monthlyGi: "Abonament GI",
+  monthlyRental: "Dzierżawa",
+} as const;
+
 /** `changes` z body `POST /win` (poprawki „po zmianie” z tabelki). */
 function parseChangesOverride(raw: unknown): Partial<ServiceState> | undefined {
   if (raw === undefined || raw === null) return undefined;
@@ -2703,7 +2757,7 @@ function parseChangesOverride(raw: unknown): Partial<ServiceState> | undefined {
   if (has("cameraCount")) out.cameraCount = optIntIn(r.cameraCount, "changes.cameraCount", 0, 10000, "Liczba kamer: 0–10000");
   for (const k of ["monthlyZdw", "monthlyOfi", "monthlyGi", "monthlyRental"] as const) {
     if (!has(k)) continue;
-    const n = optNumber(r[k], `changes.${k}`);
+    const n = optNumber(r[k], `changes.${k}`, `${CHANGE_AMOUNT_LABEL[k]} po zmianie`);
     if (n != null && n < 0) throw new ApiError(400, "Kwota nie może być ujemna");
     const e = amountError(n, `changes.${k}`);
     if (e) throw new ApiError(400, e);
@@ -3621,6 +3675,7 @@ app.post("/:id{[0-9]+}/win", async (c) => {
     for (const k of WIN_INPUT_KEYS) {
       if (has(k)) values[k] = b[k];
     }
+    normalizeWinAmounts(values);
     values.notes = withSetupLine(values.notes, ctx.setupNoteLine);
     // Termin startu podany w arkuszu = start okresów usług (prefill liczył je z szansy albo „dziś” szacunkowo).
     if (has("serviceStartDate") && !has("objectServices") && typeof values.serviceStartDate === "string" && values.serviceStartDate) {
@@ -4139,6 +4194,8 @@ app.post("/:id{[0-9]+}/win", async (c) => {
     });
 
     const { closedEvents: winClosedEvents, ...winResult } = result;
+    // Powiadomienie o nowym zleceniu „z szansy” (src/services/order-notify.ts) — po COMMIT, asynchronicznie.
+    scheduleOrderNotification(result.orderId, { origin: "lead" });
     if (winClosedEvents.length) {
       publishCalendarChange({ department: "technical", kind: "updated", eventIds: winClosedEvents, actorUserId: user?.id ?? null });
     }

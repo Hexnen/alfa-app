@@ -20,48 +20,118 @@ import {
   fromHeader,
   getMailConfig,
   isMailSendingReady,
+  isSmtpConfigured,
   normalizeAddresses,
   senderAddress,
   type MailSettingsValues,
 } from "../lib/mail-config.js";
 
-/** Nodemailer bywa hojny w zwlekaniu — te limity są przepisane z modułu CMA. */
-const CONNECTION_TIMEOUT_MS = 20000;
-const GREETING_TIMEOUT_MS = 20000;
+/**
+ * Limity czasu SMTP (M5, docs/TEST-2026-11-30-POCZTA.md). Nodemailer domyślnie czeka na ciszę
+ * gniazda 10 MINUT (`socketTimeout`), więc serwer, który przyjął DATA i zamilkł, blokował
+ * powiadomienie i „Ponów” na tak długo. Teraz: połączenie 15 s, powitanie 15 s, cisza w trakcie
+ * rozmowy 30 s, a cała wysyłka twardo najwyżej 60 s — błąd wraca po kilkudziesięciu sekundach.
+ */
+export const CONNECTION_TIMEOUT_MS = 15_000;
+export const GREETING_TIMEOUT_MS = 15_000;
+export const SOCKET_TIMEOUT_MS = 30_000;
+export const SEND_HARD_TIMEOUT_MS = 60_000;
 
-/** Błąd SMTP → jedno zdanie po polsku (z technicznym szczegółem w nawiasie). */
-export function describeSmtpError(error: unknown): string {
+/**
+ * Błąd SMTP → jedno pole do `mail_log` (Historia wysyłek). M6: TEN SAM słownik co karta zlecenia
+ * i „Sprawdź połączenie” (`explainSmtpError`) — komunikat po ludzku, surowy tekst w nawiasie.
+ * Wcześniej każdy `ESOCKET` (nodemailer tak opakowuje też ECONNREFUSED) był tu „limitem czasu”,
+ * a na karcie tego samego zlecenia „serwer odrzucił połączenie”.
+ */
+export function describeSmtpError(
+  error: unknown,
+  values?: Pick<MailSettingsValues, "smtpHost" | "smtpPort" | "smtpSecure">
+): string {
+  const info = explainSmtpError(error, values);
+  return info.detail ? `${info.message} (${info.detail})` : info.message;
+}
+
+/**
+ * Błąd SMTP po ludzku: `message` — jedno zdanie dla kogoś, kto nie zna SMTP
+ * („Serwer odrzucił login lub hasło”), `detail` — surowy tekst serwera/wyjątku do „Szczegóły”.
+ * JEDYNY słownik komunikatów SMTP w aplikacji (historia, karta zlecenia, testy połączenia).
+ */
+export function explainSmtpError(
+  error: unknown,
+  values?: Pick<MailSettingsValues, "smtpHost" | "smtpPort" | "smtpSecure">
+): { message: string; detail: string | null } {
   const err = error as {
     message?: string;
     code?: string;
     hostname?: string;
     responseCode?: number;
     response?: string;
+    command?: string;
   };
+  const raw = [err?.code, err?.responseCode, err?.response || err?.message || (error ? String(error) : "")]
+    .filter((x) => x !== undefined && x !== null && x !== "")
+    .join(" · ");
+  const detail = raw || null;
+  const where = values ? `${values.smtpHost}:${values.smtpPort}` : "serwerem";
+  const msg = err?.message ?? "";
 
-  if (err?.code === "EAUTH" || err?.responseCode === 535) {
-    const detail = err.response || err.message;
-    return `Błąd logowania SMTP: nieprawidłowy login lub hasło${detail ? ` (${detail})` : ""}.`;
+  if (err?.code === "EAUTH" || err?.responseCode === 535 || err?.responseCode === 534) {
+    return { message: "Serwer odrzucił login lub hasło — sprawdź dane logowania skrzynki.", detail };
   }
-  if (err?.code === "ENOTFOUND" || err?.code === "EAI_AGAIN") {
-    return `Błąd połączenia SMTP: nie znaleziono serwera${err.hostname ? ` „${err.hostname}”` : ""} (DNS).`;
+  // Nodemailer opakowuje błędy gniazda w `ESOCKET`/`EDNS` — właściwy kod siedzi w treści.
+  const has = (code: string) => err?.code === code || msg.includes(code);
+  if (has("ENOTFOUND") || has("EAI_AGAIN") || err?.code === "EDNS") {
+    return {
+      message: `Nie znaleziono serwera „${err?.hostname || values?.smtpHost || "?"}” — sprawdź adres serwera.`,
+      detail,
+    };
   }
-  if (err?.code === "ECONNREFUSED") {
-    return "Błąd połączenia SMTP: serwer odrzucił połączenie.";
+  if (has("ECONNREFUSED")) {
+    return { message: `Nie można połączyć z ${where} — serwer odrzucił połączenie (sprawdź port).`, detail };
   }
-  if (
-    err?.code === "ETIMEDOUT" ||
-    err?.code === "ESOCKET" ||
-    /timed?\s?out|timeout/i.test(err?.message ?? "")
-  ) {
-    return "Błąd połączenia SMTP: przekroczono limit czasu połączenia.";
+  if (/wrong version number|ssl3_get_record|unknown protocol|EPROTO|certificate|self[- ]signed/i.test(msg) || err?.code === "EPROTO") {
+    return {
+      message: `Nie można nawiązać szyfrowanego połączenia z ${where} — sprawdź „Szyfrowanie SSL” (port 465 = włączone, 587 = wyłączone).`,
+      detail,
+    };
   }
-  const detail = err?.response || err?.message || String(error);
-  return `Błąd SMTP: ${detail}`;
+  // Cisza gniazda po nawiązaniu połączenia (`socketTimeout`) — nodemailer zgłasza wtedy „Timeout”
+  // (połączenie i powitanie mają własne komunikaty). Serwer mógł już przyjąć treść.
+  if (err?.code === "ETIMEDOUT" && msg === "Timeout") {
+    return {
+      message: `Serwer ${where} przestał odpowiadać w trakcie wysyłki (${SOCKET_TIMEOUT_MS / 1000} s ciszy) — nie wiadomo, czy mail wyszedł.`,
+      detail,
+    };
+  }
+  if (err?.code === "ETIMEDOUT" && /wysyłka trwała/.test(msg)) {
+    return { message: `Serwer ${where} nie dokończył wysyłki w ${SEND_HARD_TIMEOUT_MS / 1000} s — nie wiadomo, czy mail wyszedł.`, detail };
+  }
+  if (err?.code === "ETIMEDOUT" || err?.code === "ESOCKET" || err?.code === "ECONNECTION" || /timed?\s?out|timeout/i.test(msg)) {
+    return {
+      message: `Nie można połączyć z ${where} — serwer nie odpowiada (sprawdź adres, port i szyfrowanie).`,
+      detail,
+    };
+  }
+  if (err?.code === "EENVELOPE" || (err?.responseCode && err.responseCode >= 550 && err.responseCode <= 554)) {
+    return { message: "Serwer nie przyjął wiadomości (adresat albo nadawca odrzucony).", detail };
+  }
+  return { message: "Serwer pocztowy zwrócił błąd.", detail };
+}
+
+type MailTransport = Pick<ReturnType<typeof nodemailer.createTransport>, "sendMail" | "verify" | "close">;
+let transportOverride: ((values: MailSettingsValues) => MailTransport) | null = null;
+
+/**
+ * TYLKO DLA TESTÓW: podmiana transportu (scripts/test-order-notify.ts) — żaden test nie łączy się
+ * z prawdziwym serwerem. `null` przywraca nodemailer.
+ */
+export function __setMailTransportForTests(factory: ((values: MailSettingsValues) => MailTransport) | null) {
+  transportOverride = factory;
 }
 
 /** Transport z ustawień poczty (app_settings). */
-export function createMailTransport(values: MailSettingsValues) {
+export function createMailTransport(values: MailSettingsValues): MailTransport {
+  if (transportOverride) return transportOverride(values);
   return nodemailer.createTransport({
     host: values.smtpHost,
     port: values.smtpPort,
@@ -69,7 +139,28 @@ export function createMailTransport(values: MailSettingsValues) {
     auth: { user: values.smtpUser, pass: values.smtpPassword },
     connectionTimeout: CONNECTION_TIMEOUT_MS,
     greetingTimeout: GREETING_TIMEOUT_MS,
+    socketTimeout: SOCKET_TIMEOUT_MS,
   });
+}
+
+/**
+ * Obietnica z twardym limitem czasu: po `ms` odrzuca błędem `ETIMEDOUT` (a `onTimeout` zamyka
+ * transport). Zabezpieczenie na wypadek, gdyby serwer sączył bajty tak, że `socketTimeout`
+ * nigdy nie strzeli — wysyłka i tak kończy się w przewidywalnym czasie.
+ */
+export function withHardTimeout<T>(p: Promise<T>, ms: number, onTimeout?: () => void): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const limit = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      try {
+        onTimeout?.();
+      } catch {
+        /* zamykanie transportu po limicie — błąd bez znaczenia */
+      }
+      reject(Object.assign(new Error(`Limit czasu: wysyłka trwała dłużej niż ${ms / 1000} s`), { code: "ETIMEDOUT" }));
+    }, ms);
+  });
+  return Promise.race([p, limit]).finally(() => clearTimeout(timer));
 }
 
 export interface SendMailInput {
@@ -92,11 +183,22 @@ export interface SendMailInput {
    * to zbędna druga runda po sieci.
    */
   verify?: boolean;
+  /**
+   * Pominąć włącznik RĘCZNEJ wysyłki (`sendEnabled`) — wymagane jest tylko kompletne konto SMTP.
+   * Wiadomość testowa z panelu i powiadomienia o nowych zleceniach (one mają własny włącznik).
+   */
+  ignoreSendSwitch?: boolean;
 }
 
 export type SendMailResult =
   | { ok: true; logEntry: MailLogEntry }
-  | { ok: false; error: string; logEntry: MailLogEntry };
+  | {
+      ok: false;
+      error: string;
+      /** Ten sam błąd po ludzku + surowy tekst (do „Szczegóły”). */
+      errorInfo: { message: string; detail: string | null };
+      logEntry: MailLogEntry;
+    };
 
 /** Lista adresów → tekst do kolumny logu (pusta lista = NULL, nie pusty string). */
 function joinAddresses(list: string[]): string | null {
@@ -151,9 +253,10 @@ export async function sendMail(input: SendMailInput): Promise<SendMailResult> {
   const variant = input.variant ?? null;
   const subject = input.subject || "(bez tematu)";
 
-  const fail = (error: string): SendMailResult => ({
+  const fail = (error: string, errorInfo?: { message: string; detail: string | null }): SendMailResult => ({
     ok: false,
     error,
+    errorInfo: errorInfo ?? { message: error, detail: null },
     logEntry: writeLog({
       entityType: input.entityType,
       entityId: input.entityId,
@@ -171,7 +274,7 @@ export async function sendMail(input: SendMailInput): Promise<SendMailResult> {
 
   const { values } = getMailConfig();
 
-  const readiness = isMailSendingReady(values);
+  const readiness = input.ignoreSendSwitch ? isSmtpConfigured(values) : isMailSendingReady(values);
   if (!readiness.ready) {
     return fail(readiness.reason ?? "Wysyłka maili nie jest skonfigurowana");
   }
@@ -181,17 +284,23 @@ export async function sendMail(input: SendMailInput): Promise<SendMailResult> {
 
   const transporter = createMailTransport(values);
   try {
-    if (input.verify) await transporter.verify();
-    const info = await transporter.sendMail({
-      from: fromHeader(values),
-      to,
-      cc: cc.length ? cc : undefined,
-      bcc: bcc.length ? bcc : undefined,
-      replyTo: values.replyTo.trim() || undefined,
-      subject,
-      text: input.text,
-      html: input.html,
-    });
+    const info = await withHardTimeout(
+      (async () => {
+        if (input.verify) await transporter.verify();
+        return transporter.sendMail({
+          from: fromHeader(values),
+          to,
+          cc: cc.length ? cc : undefined,
+          bcc: bcc.length ? bcc : undefined,
+          replyTo: values.replyTo.trim() || undefined,
+          subject,
+          text: input.text,
+          html: input.html,
+        });
+      })(),
+      SEND_HARD_TIMEOUT_MS,
+      () => transporter.close()
+    );
 
     return {
       ok: true,
@@ -210,7 +319,7 @@ export async function sendMail(input: SendMailInput): Promise<SendMailResult> {
       }),
     };
   } catch (error) {
-    return fail(describeSmtpError(error));
+    return fail(describeSmtpError(error, values), explainSmtpError(error, values));
   } finally {
     transporter.close();
   }

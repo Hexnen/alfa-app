@@ -36,9 +36,23 @@ const {
   normalizeAddresses,
   parseAddressList,
   senderAddress,
+  normalizeAppUrl,
+  appBaseUrl,
+  smtpFingerprint,
 } = await import("../src/lib/mail-config.js");
+const { resolveBaseUrl } = await import("../src/lib/app-url.js");
 const { deleteSetting, setSetting } = await import("../src/lib/settings.js");
-const { buildTestMail, sendMail } = await import("../src/services/mail-sender.js");
+const {
+  buildTestMail,
+  sendMail,
+  describeSmtpError,
+  explainSmtpError,
+  withHardTimeout,
+  CONNECTION_TIMEOUT_MS,
+  GREETING_TIMEOUT_MS,
+  SOCKET_TIMEOUT_MS,
+  SEND_HARD_TIMEOUT_MS,
+} = await import("../src/services/mail-sender.js");
 
 let failures = 0;
 function ok(label: string, cond: boolean, extra?: unknown) {
@@ -254,6 +268,76 @@ try {
   ok("HTML zawiera adres nadawcy", testMail.html.includes("biuro@alfa-group.pl"));
   ok("HTML bez zewnętrznego CSS", !/<link|@import/i.test(testMail.html));
   ok("wersja tekstowa niepusta", testMail.text.length > 20);
+
+  // --- 7. Poprawki po teście 2026-11-30 (docs/TEST-2026-11-30-POCZTA.md) ----
+  console.log("\n== M11 / M1 / M3 / M6 ==");
+  ok("M11a: adres ze znakiem NUL odrzucony", !isEmail("a@b.pl\u0000"));
+  ok("M11b: adres z \\x07 / \\x7f odrzucony", !isEmail("a\u0007b@x.pl") && !isEmail("ab@x.pl\u007f"));
+  ok("M11c: zwykły adres dalej przechodzi", isEmail("zlecenia@alfagroup.com.pl"));
+  ok("M11d: walidacja pola adresu powiadomień zwraca błąd", MAIL_FIELDS.orderNotifyTo.validate("a@b.pl\u0000") !== null);
+
+  ok("M1a: normalizeAppUrl — origin bez ukośnika", normalizeAppUrl("https://crm.firma.pl/") === "https://crm.firma.pl");
+  ok("M1b: normalizeAppUrl — port zostaje", normalizeAppUrl("http://localhost:4000") === "http://localhost:4000");
+  ok(
+    "M1c: normalizeAppUrl odrzuca javascript:, ścieżkę, zapytanie, login, brak schematu, znaki sterujące",
+    [
+      "javascript:alert(1)",
+      "https://crm.firma.pl/login",
+      "https://crm.firma.pl/?a=1",
+      "https://u:p@crm.firma.pl",
+      "crm.firma.pl",
+      "https://crm.firma.pl\u0000",
+      'https://a.pl"><img',
+      "ftp://crm.firma.pl",
+    ].every((v) => normalizeAppUrl(v) === null)
+  );
+  ok("M1d: pole „Adres aplikacji” — błąd walidacji dla ścieżki", MAIL_FIELDS.appUrl.validate("https://crm.firma.pl/x") !== null);
+  clearMailSettings();
+  const envBefore = process.env.APP_PUBLIC_URL;
+  process.env.APP_PUBLIC_URL = "https://env.example.invalid/";
+  ok("M1e: appBaseUrl z env (gdy brak w bazie)", appBaseUrl() === "https://env.example.invalid", appBaseUrl());
+  setSetting(MAIL_FIELDS.appUrl.dbKey, "https://db.example.invalid", null);
+  ok("M1f: appBaseUrl — ustawienie z panelu wygrywa z env", appBaseUrl() === "https://db.example.invalid", appBaseUrl());
+  setSetting(MAIL_FIELDS.appUrl.dbKey, "https://zly.example.invalid/sciezka", null);
+  ok("M1g: uszkodzony wpis w bazie → env (nie surowy wpis)", appBaseUrl() === "https://env.example.invalid", appBaseUrl());
+  if (envBefore === undefined) delete process.env.APP_PUBLIC_URL;
+  else process.env.APP_PUBLIC_URL = envBefore;
+  deleteSetting(MAIL_FIELDS.appUrl.dbKey);
+  const hostile = {
+    req: {
+      header: (n: string) =>
+        (({ origin: "https://evil.example", host: "evil2.example", "x-forwarded-host": "evil3.example" }) as Record<string, string>)[n.toLowerCase()],
+    },
+  };
+  ok("M1h: resolveBaseUrl bez konfiguracji — nagłówki (tylko trasy za logowaniem)", resolveBaseUrl(hostile) === "https://evil.example");
+  setSetting(MAIL_FIELDS.appUrl.dbKey, "https://crm.example.invalid", null);
+  ok("M1i: resolveBaseUrl — konfiguracja wygrywa z nagłówkami", resolveBaseUrl(hostile) === "https://crm.example.invalid");
+  deleteSetting(MAIL_FIELDS.appUrl.dbKey);
+  const weird = { req: { header: (n: string) => (n.toLowerCase() === "host" ? 'evil.example"><script>' : undefined) } };
+  ok("M1j: resolveBaseUrl — śmieci w Host → pusty adres", resolveBaseUrl(weird) === "");
+
+  const base = { ...MAIL_DEFAULTS, smtpHost: "smtp.x.pl", smtpUser: "a@x.pl", smtpPassword: "p1", fromAddress: "a@x.pl" };
+  const fp = smtpFingerprint(base);
+  ok("M3a: odcisk zmienia się po zmianie hasła/serwera/portu/SSL/loginu/nadawcy", [
+    { smtpPassword: "p2" }, { smtpHost: "smtp.y.pl" }, { smtpPort: 587 }, { smtpSecure: false }, { smtpUser: "b@x.pl" }, { fromAddress: "c@x.pl" },
+  ].every((patch) => smtpFingerprint({ ...base, ...patch }) !== fp));
+  ok("M3b: odcisk NIE zmienia się po zmianie nazwy nadawcy / adresów powiadomień", smtpFingerprint({ ...base, fromName: "Inna", orderNotifyTo: "z@x.pl" }) === fp);
+  ok("M3c: odcisk nie zawiera hasła", !fp.includes("p1") && fp.length === 16);
+
+  const refused = Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:4145"), { code: "ESOCKET" });
+  const v = { smtpHost: "127.0.0.1", smtpPort: 4145, smtpSecure: false };
+  ok("M6a: historia (describeSmtpError) i karta (explainSmtpError) — ten sam komunikat dla ECONNREFUSED", describeSmtpError(refused, v).startsWith(explainSmtpError(refused, v).message) && /odrzucił połączenie/.test(describeSmtpError(refused, v)), describeSmtpError(refused, v));
+  ok("M6b: ECONNREFUSED to NIE „limit czasu”", !/limit czasu|nie odpowiada/.test(describeSmtpError(refused, v)));
+
+  ok("M5a: limity SMTP — połączenie+powitanie+cisza ≤ 60 s, twardy limit ≤ 60 s", CONNECTION_TIMEOUT_MS + GREETING_TIMEOUT_MS + SOCKET_TIMEOUT_MS <= 60_000 && SEND_HARD_TIMEOUT_MS <= 60_000);
+  let closed = false;
+  const hang = await withHardTimeout(new Promise(() => undefined), 50, () => (closed = true)).then(
+    () => null,
+    (e: { code?: string; message?: string }) => e
+  );
+  ok("M5b: wiszący serwer → ETIMEDOUT po limicie i zamknięty transport", hang?.code === "ETIMEDOUT" && closed, hang);
+  ok("M5d: cisza gniazda w trakcie wysyłki → „przestał odpowiadać”, nie „nie można połączyć”", /przestał odpowiadać/.test(explainSmtpError(Object.assign(new Error("Timeout"), { code: "ETIMEDOUT" }), v).message));
+  ok("M5c: komunikat po ludzku dla twardego limitu", /nie dokończył wysyłki/.test(explainSmtpError(hang, v).message), explainSmtpError(hang, v));
 } finally {
   // --- Sprzątanie ---------------------------------------------------------
   clearMailSettings();

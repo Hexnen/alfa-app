@@ -27,6 +27,7 @@ import { logActivity, type DbOrTx } from "../lib/activity-log.js";
 import { touchLead } from "../lib/sales-leads.js";
 import { liveLead } from "../lib/lead-projects.js";
 import { zonedNow } from "../lib/tz.js";
+import { ambiguousAmountError } from "../lib/money.js";
 import { isRealDate, MAX_CONTRACT_MONTHS, MAX_MONTHLY_NET } from "../lib/term-limits.js";
 import {
   externalOfferById,
@@ -125,6 +126,9 @@ function num(v: unknown, label: string): number | null {
 }
 
 function amount(v: unknown, label: string, max: number): number | null {
+  // R6 (kwoty-reguła 2026-11-30): string „1.500” w KWOCIE = 400 z polem (1500 czy 1,50?), nie cicha 1,5.
+  const ambiguous = ambiguousAmountError(v, label);
+  if (ambiguous) throw new ApiError(400, ambiguous);
   const n = num(v, label);
   if (n === null) return null;
   if (n < 0) throw new ApiError(400, `${label}: kwota nie może być ujemna`);

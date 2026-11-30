@@ -1,6 +1,6 @@
 /**
- * Test uprawnień modułu Oferty i Usługi na ŻYWYM backendzie (port 4001):
- *   ./alfa start && npx tsx scripts/test-offers-perms.ts
+ * Test uprawnień modułu Oferty i Usługi na ŻYWYM backendzie uruchomionym na KOPII bazy (instrukcja niżej):
+ *   ALFA_DB_PATH=<kopia> ALFA_TEST_API=http://127.0.0.1:<port>/api npx tsx scripts/test-offers-perms.ts
  *
  * Testy in-process (scripts/test-offers.ts) montują router bez middleware, więc
  * nie przechodzą przez `tabPermissionGuard` — tu sprawdzamy właśnie jego:
@@ -16,23 +16,26 @@
 import { db, schema } from "../src/db/index.js";
 import { and, eq, like } from "drizzle-orm";
 import { createSession, SESSION_COOKIE } from "../src/lib/auth/sessions.js";
+import { resolve } from "node:path";
 
 /*
- * TEN TEST WYMAGA ŻYWEGO BACKENDU i pracuje na TEJ SAMEJ bazie, co on.
- * Uruchomiony przez `test-on-copy.ts` dostaje `ALFA_DB_PATH` wskazujący kopię:
- * sesję zakłada w kopii, a serwer czyta oryginał, więc każde żądanie wraca 401
- * i wygląda to na regresję, którą nie jest. Mówimy o tym wprost.
+ * TYLKO NA KOPII BAZY (retest 2026-11-30). Test zakłada konta, sesje i oferty przez ŻYWY backend. Dawniej szedł na serwer
+ * dev (port 4001 → data/alfa.db) i pisał do prawdziwej bazy deweloperskiej (test-offers-perms zostawiał w dzienniku
+ * wpisy „__ZZ_OFPERM___costs” — 22 sztuki z 31.08–26.11). Teraz wymaga backendu uruchomionego na KOPII i tej samej
+ * kopii w `ALFA_DB_PATH` (sesja zakładana w kopii musi być widoczna dla serwera):
+ *   ALFA_DB_PATH=/tmp/k/alfa.db PORT=4135 npx tsx src/index.ts &
+ *   ALFA_DB_PATH=/tmp/k/alfa.db ALFA_TEST_API=http://127.0.0.1:4135/api npx tsx scripts/test-offers-perms.ts
+ * (`test-on-copy.ts` tu nie pasuje — robi własną kopię, której żaden serwer nie czyta).
  */
-if (process.env.ALFA_DB_PATH) {
+const DB_COPY = process.env.ALFA_DB_PATH;
+const BASE = process.env.ALFA_TEST_API ?? "";
+if (!DB_COPY || resolve(DB_COPY) === resolve("./data/alfa.db") || !BASE) {
   console.error(
-    "Ten test nie działa na kopii bazy (ALFA_DB_PATH) — sesja poszłaby do kopii,\n" +
-      "a serwer czyta data/alfa.db. Uruchom bezpośrednio: ./alfa start && npx tsx " +
-      process.argv[1]
+    "Ten test pisze przez żywy backend — tylko na KOPII bazy. Ustaw ALFA_DB_PATH (kopia, nie ./data/alfa.db)\n" +
+      "i ALFA_TEST_API (backend uruchomiony na tej samej kopii), np. http://127.0.0.1:4135/api."
   );
   process.exit(1);
 }
-
-const BASE = "http://localhost:4001/api";
 const PREFIX = "__ZZ_OFPERM__";
 
 let failures = 0;
@@ -51,6 +54,8 @@ function cleanup() {
     db.delete(schema.sessions).where(eq(schema.sessions.userId, u.id)).run();
   }
   db.delete(schema.users).where(like(schema.users.email, `${PREFIX}%`)).run();
+  // Wpisy dziennika ofert założonych i skasowanych PRZEZ API (konto już usunięte → `user_id` null, zostaje etykieta).
+  db.delete(schema.activityLog).where(like(schema.activityLog.userLabel, `${PREFIX}%`)).run();
 }
 
 function makeUser(suffix: string, permissions: Record<string, "view" | "edit">) {

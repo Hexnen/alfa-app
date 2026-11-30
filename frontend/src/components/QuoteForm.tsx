@@ -12,6 +12,9 @@ import {
 import { Printer, Plus, Trash2 } from "lucide-react";
 import { printQuote } from "@/lib/quotePrint";
 import type { Quote, QuoteInput, QuoteItem } from "@/lib/api";
+import { cn } from "@/lib/utils";
+import { fieldToNum } from "@/components/kadry/shared";
+import { labeledFieldError, numberFieldError, type DecimalRules } from "@/lib/numberField";
 
 interface QuoteFormProps {
   open: boolean;
@@ -25,13 +28,19 @@ const pln = new Intl.NumberFormat("pl-PL", {
   currency: "PLN",
 });
 
-const num = (v: string) => {
-  const n = parseFloat((v || "").replace(",", "."));
-  return Number.isFinite(n) ? n : 0;
-};
+/*
+ * Pozycje wyceny trzymają TEKST (ilość, cena) — kwoty-reguła 2026-11-30: podgląd sumy czyta go wspólnym parserem
+ * (dawniej `parseFloat`: „1 234,56” → 1 zł), a zapis sprawdza wpisy: cena to KWOTA (R6 — „1.500” = błąd pola),
+ * ilość — liczba (bez R6, „1.500” m kabla jest poprawne). Śmieci to błąd przy polu, nie ciche 0.
+ */
+const num = (v: string) => fieldToNum(v || "") ?? 0;
+const QTY_RULES: DecimalRules = { min: 0, empty: "null" };
+const PRICE_RULES: DecimalRules = { min: 0, empty: "null", amount: true };
 
 export function QuoteForm({ open, onClose, onSubmit, quote }: QuoteFormProps) {
   const [loading, setLoading] = useState(false);
+  /** Błędy pól pozycji (`${idx}-qty` / `${idx}-price`) po próbie zapisu. */
+  const [itemErrors, setItemErrors] = useState<Record<string, string>>({});
   const [formData, setFormData] = useState<QuoteInput>({
     date: quote.date,
     site: quote.site,
@@ -49,6 +58,15 @@ export function QuoteForm({ open, onClose, onSubmit, quote }: QuoteFormProps) {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const errs: Record<string, string> = {};
+    (formData.items || []).forEach((it, idx) => {
+      const q = numberFieldError(it.qty, QTY_RULES);
+      if (q) errs[`${idx}-qty`] = labeledFieldError(`Poz. ${idx + 1}, ilość`, q);
+      const p = numberFieldError(it.price, PRICE_RULES);
+      if (p) errs[`${idx}-price`] = labeledFieldError(`Poz. ${idx + 1}, cena`, p);
+    });
+    setItemErrors(errs);
+    if (Object.keys(errs).length) return;
     setLoading(true);
     try {
       await onSubmit(formData);
@@ -157,9 +175,10 @@ export function QuoteForm({ open, onClose, onSubmit, quote }: QuoteFormProps) {
                     onChange={(e) => setItem(idx, "name", e.target.value)}
                   />
                   <Input
-                    className="w-20"
+                    className={cn("w-20", itemErrors[`${idx}-qty`] && "border-destructive")}
                     placeholder="Ilość"
                     inputMode="decimal"
+                    aria-invalid={itemErrors[`${idx}-qty`] ? true : undefined}
                     value={it.qty}
                     onChange={(e) => setItem(idx, "qty", e.target.value)}
                   />
@@ -170,9 +189,10 @@ export function QuoteForm({ open, onClose, onSubmit, quote }: QuoteFormProps) {
                     onChange={(e) => setItem(idx, "unit", e.target.value)}
                   />
                   <Input
-                    className="w-24"
+                    className={cn("w-24", itemErrors[`${idx}-price`] && "border-destructive")}
                     placeholder="Cena"
                     inputMode="decimal"
+                    aria-invalid={itemErrors[`${idx}-price`] ? true : undefined}
                     value={it.price}
                     onChange={(e) => setItem(idx, "price", e.target.value)}
                   />
@@ -195,6 +215,14 @@ export function QuoteForm({ open, onClose, onSubmit, quote }: QuoteFormProps) {
               ))}
             </div>
           </div>
+
+          {Object.keys(itemErrors).length > 0 && (
+            <ul className="space-y-0.5 text-xs text-destructive" role="alert" data-testid="quote-item-errors">
+              {Object.values(itemErrors).map((m) => (
+                <li key={m}>{m}</li>
+              ))}
+            </ul>
+          )}
 
           <div className="flex justify-end">
             <div className="rounded-md bg-muted px-4 py-2 text-sm font-semibold tabular-nums">

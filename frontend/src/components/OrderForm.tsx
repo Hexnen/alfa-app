@@ -161,6 +161,12 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
   const [selectedContractor, setSelectedContractor] = useState<Contractor | null>(null);
   const [createContractor, setCreateContractor] = useState(!order);
   const [showContractorForm, setShowContractorForm] = useState(!order);
+  /*
+   * Retest P1 (2026-11-30): zlecenie BEZ kontrahenta w kartotece (zgłoszenie osoby prywatnej ze strony) — w edycji biuro
+   * wybiera: „Osoba prywatna (bez NIP-u)” albo „Firma — uzupełnij NIP”. Kartoteka kontrahentów wymaga NIP-u, więc osoba
+   * zostaje zleceniem bez kontrahenta; NIP z kartoteki backend podpina do kontrahenta (PUT /orders/:id).
+   */
+  const [payerKind, setPayerKind] = useState<"osoba" | "firma">(order && order.payerNip === "" ? "osoba" : "firma");
   
   // Object state
   // Wąski słownik `/orders/payer-objects` (bez kwot) — wystarcza klucz „orders”,
@@ -274,6 +280,7 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
       const hasObject = hasOrder && order.objectId != null;
       
       setContractorNIP(order?.payerNip || "");
+      setPayerKind(order && order.payerNip === "" ? "osoba" : "firma");
       setSelectedContractor(order?.contractor || null);
       setCreateContractor(!hasContractor);
       setShowContractorForm(!hasContractor);
@@ -684,8 +691,11 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
     }
     
     // Validation
-    if (!formData.payerNip || !validateNIP(formData.payerNip)) {
-      setError("Podaj prawidłowy NIP");
+    const noContractorEdit = !!order && order.payerContractorId == null;
+    const privatePayer = noContractorEdit && payerKind === "osoba";
+    if (!privatePayer && (!formData.payerNip || !validateNIP(formData.payerNip))) {
+      setError(noContractorEdit ? "Podaj prawidłowy NIP firmy albo wybierz „Osoba prywatna (bez NIP-u)”." : "Podaj prawidłowy NIP");
+      if (noContractorEdit) document.getElementById("payerNipEdit")?.focus();
       return;
     }
     
@@ -751,7 +761,7 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
       }
       await onSubmit({
         ...formData,
-        payerNip: normalizeNIP(formData.payerNip),
+        payerNip: privatePayer ? "" : normalizeNIP(formData.payerNip),
         createContractor,
         createObject,
         // Okresy usług zakładanego obiektu; flagi `objectHas*` jadą obok tylko
@@ -896,7 +906,73 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
                 </h3>
               </div>
 
-              {/* NIP Field */}
+              {/* Retest P1: edycja zlecenia bez kontrahenta — osoba prywatna albo firma z NIP-em do uzupełnienia. */}
+              {isEditing && order?.payerContractorId == null ? (
+                <div className="p-4 bg-white border border-slate-200 rounded-lg space-y-3" data-testid="order-payer-kind">
+                  <div className="flex flex-wrap gap-2" role="radiogroup" aria-label="Kto jest płatnikiem">
+                    {(
+                      [
+                        ["osoba", "Osoba prywatna (bez NIP-u)"],
+                        ["firma", "Firma — uzupełnij NIP"],
+                      ] as const
+                    ).map(([k, label]) => (
+                      <button
+                        key={k}
+                        type="button"
+                        role="radio"
+                        aria-checked={payerKind === k}
+                        data-testid={`order-payer-kind-${k}`}
+                        onClick={() => {
+                          setPayerKind(k);
+                          setError(null);
+                        }}
+                        className={
+                          "rounded-md border px-3 py-1.5 text-sm font-medium " +
+                          (payerKind === k ? "border-indigo-500 bg-indigo-50 text-indigo-800" : "border-slate-300 bg-white text-slate-700")
+                        }
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-xs text-slate-500">
+                    {payerKind === "osoba"
+                      ? "Kartoteka kontrahentów wymaga NIP-u, więc osoba prywatna zostaje zleceniem bez kontrahenta i obiektu w kartotece — kwoty, warunki i status uzupełniasz tutaj."
+                      : "NIP firmy z kartoteki podepnie jej kontrahenta do zlecenia. Firmy spoza kartoteki najpierw dodaj w Kontrahentach."}
+                  </p>
+                  <div className="grid gap-4 sm:grid-cols-2">
+                    {payerKind === "firma" && (
+                      <div className="space-y-2">
+                        <Label htmlFor="payerNipEdit">
+                          NIP firmy <span className="text-red-500">*</span>
+                        </Label>
+                        <Input
+                          id="payerNipEdit"
+                          data-testid="order-payer-nip-edit"
+                          value={formData.payerNip}
+                          inputMode="numeric"
+                          placeholder="10 cyfr"
+                          onChange={(e) => setFormData((prev) => ({ ...prev, payerNip: e.target.value }))}
+                          className="bg-white"
+                        />
+                      </div>
+                    )}
+                    <div className="space-y-2">
+                      <Label htmlFor="payerNameEdit">
+                        {payerKind === "osoba" ? "Płatnik (imię i nazwisko)" : "Nazwa firmy"} <span className="text-red-500">*</span>
+                      </Label>
+                      <Input
+                        id="payerNameEdit"
+                        name="payerName"
+                        data-testid="order-payer-name-edit"
+                        value={formData.payerName}
+                        onChange={handleChange}
+                        className="bg-white"
+                      />
+                    </div>
+                  </div>
+                </div>
+              ) : (
               <NIPField
                 value={contractorNIP}
                 onChange={handleNIPChange}
@@ -904,6 +980,7 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
                 onCompanyFound={handleCompanyFound}
                 disabled={isEditing}
               />
+              )}
 
               {/* New Contractor Form */}
               {showContractorForm && createContractor && !isEditing && (

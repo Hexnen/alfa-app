@@ -214,6 +214,15 @@ try {
   ok("handlowy/kalendarz: GET /salespeople (pełna lista) → 403", (await salesCal("GET", "/salespeople")).status === 403);
   ok("handlowcy: GET /salespeople → 200", (await handlowcy("GET", "/salespeople")).status === 200);
   ok("katalog handlowców tylko do odczytu: POST → 403", (await salesCal("POST", "/salespeople/catalog", {})).status === 403);
+  {
+    // Kwoty-reguła 2026-11-30: koszt handlowca to KWOTA (R6 — „1.500” = 400), prowizja to PROCENT (bez R6).
+    const spEdit = clientFor(makeUser("handlowcy-edit", { handlowcy: "edit" }));
+    const amb = await spEdit("POST", "/salespeople", { lastName: `${PREFIX}R6`, monthlyCost: "1.500" });
+    ok("R6: POST /salespeople koszt „1.500” → 400 „wpisz 1500 albo 1,50”", amb.status === 400 && /Koszt miesięczny: niejednoznaczne „1\.500” — wpisz 1500 albo 1,50/.test(amb.error ?? ""), amb);
+    const good = await spEdit("POST", "/salespeople", { lastName: `${PREFIX}R6`, monthlyCost: "1 234,56", commissionRate: "1.500" });
+    const row = good.data as { monthlyCost?: number; commissionRate?: number } | undefined;
+    ok("R6: koszt „1 234,56” → 1234,56; prowizja „1.500” → 1,5 (procent, bez reguły kwot)", good.status === 201 && row?.monthlyCost === 1234.56 && row?.commissionRate === 1.5, good);
+  }
   ok("technical/kalendarz: GET /salespeople/catalog → 403", (await techCal("GET", "/salespeople/catalog")).status === 403);
 
   // ------------------------------------------------------------------ /leads/pick

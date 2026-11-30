@@ -376,5 +376,33 @@ const legacyInternal = buildOrderInternalMail(legacyOrder, { baseUrl: "https://a
 ok("wewn. stare zlecenie: wiersz „Usługi” z „—”", /USŁUGI[\s\S]{0,400}—/.test(legacyInternal.html) || legacyInternal.text.includes("Usługi: —"), legacyInternal.text.match(/Usługi.*/)?.[0]);
 ok("wewn.: wiersz „Usługi” z okresami", internal.text.includes("Kamery 12 szt. · od 1 kwietnia 2026"), internal.text.match(/Usługi.*/)?.[0]);
 
+// ---------------------------------------------------------------------------
+// 7. M7 (TEST-2026-11-30-POCZTA): czas z bazy (UTC bez strefy) → czas Warszawy, niezależnie od TZ
+// ---------------------------------------------------------------------------
+{
+  const winter = buildOrderInternalMail({ orderNumber: "ZL-T", createdAt: "2026-11-30 10:26:00", updatedAt: "2026-07-01 08:05:00" }, {});
+  ok("M7a: „Utworzono” 10:26 UTC (zima) → 11:26 w Warszawie", winter.text.includes("Utworzono: 30.11.2026, 11:26"), winter.text.match(/Utworzono.*/)?.[0]);
+  ok("M7b: „Zaktualizowano” 08:05 UTC (lato) → 10:05 w Warszawie", winter.text.includes("Zaktualizowano: 1.07.2026, 10:05"), winter.text.match(/Zaktualizowano.*/)?.[0]);
+  const iso = buildOrderInternalMail({ orderNumber: "ZL-T", createdAt: "2026-11-30T23:30:00Z" }, {});
+  ok("M7c: ISO z „Z” po północy w Warszawie → następny dzień", iso.text.includes("Utworzono: 1.12.2026, 00:30"), iso.text.match(/Utworzono.*/)?.[0]);
+}
+
+// ---------------------------------------------------------------------------
+// 8. M1: mail wysyłany automatycznie bez adresu aplikacji — bez linków do CRM i bez zdalnego logo
+// ---------------------------------------------------------------------------
+{
+  const sa = buildOrderInternalMail(full, { standalone: true });
+  ok("M1a: bez baseUrl (standalone) — brak <img> logo", !/<img\b/i.test(sa.html), sa.html.match(/<img[^>]*>/)?.[0]);
+  ok("M1b: bez baseUrl (standalone) — brak przycisku do CRM i linków /orders /objects /contractors", !/href="\/?(orders|objects|contractors)/.test(sa.html) && !sa.html.includes("Otwórz zlecenie w CRM"));
+  ok("M1c: dopisek „Otwórz zlecenie w aplikacji: <numer>” (HTML i tekst)", sa.html.includes("Otwórz zlecenie w aplikacji: ZDW/2026/0042") && sa.text.includes("Otwórz zlecenie w aplikacji: ZDW/2026/0042"));
+  const withBase = buildOrderInternalMail(full, { standalone: true, baseUrl: "https://crm.example.invalid", orderPath: "/orders" });
+  ok("M1d: z adresem i orderPath — link do listy zleceń, logo absolutne", withBase.html.includes('href="https://crm.example.invalid/orders"') && withBase.html.includes('src="https://crm.example.invalid/alfa-logo-mail.png"'));
+  const preview = buildOrderInternalMail(full, {});
+  ok("M1e: podgląd w aplikacji (bez standalone) — logo względne jak dotąd", preview.html.includes('src="/alfa-logo-mail.png"'));
+  const placeholder = buildOrderInternalMail({ orderNumber: "ZL-P" }, { amountPlaceholder: "do ustalenia", notices: [{ tone: "info", text: "Zgłoszenie <od> klienta" }] });
+  ok("B: puste kwoty → „do ustalenia”", placeholder.text.includes("Abonament netto/mies.: do ustalenia") && placeholder.text.includes("Wartość łączna: do ustalenia"), placeholder.text.match(/Abonament.*/)?.[0]);
+  ok("B: akapit zescapowany w HTML i obecny w tekście", placeholder.html.includes("Zgłoszenie &lt;od&gt; klienta") && placeholder.text.includes("Zgłoszenie <od> klienta"));
+}
+
 console.log(failures === 0 ? "\nWszystko OK" : `\n${failures} test(ów) nie przeszło`);
 process.exit(failures === 0 ? 0 : 1);

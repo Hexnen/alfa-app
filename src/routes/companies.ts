@@ -7,6 +7,7 @@ import { normalizeNIP, validateNIP } from "../utils/nip.js";
 import { isMfError, lookupCompanyByNip } from "../lib/mf-whitelist.js";
 import { getUser } from "../middleware/auth.js";
 import { canView, isAdmin, parsePermissions } from "../lib/auth/permissions.js";
+import { decimalFromText } from "../lib/money.js";
 
 const app = new Hono();
 
@@ -87,7 +88,8 @@ interface CompanyFields {
  */
 function parseMarkup(v: unknown, label: string): { value: number | null } | { error: string } {
   if (v === undefined || v === null || v === "") return { value: null };
-  const n = typeof v === "number" ? v : typeof v === "string" ? parseFloat(v.replace(",", ".")) : NaN;
+  // Mnożnik (nie kwota) — bez R6; wspólny parser zamiast `parseFloat` („1,6x” → 1,6 po cichu, „1 6” → 1).
+  const n = typeof v === "number" ? v : typeof v === "string" ? decimalFromText(v) : NaN;
   if (!Number.isFinite(n)) {
     return { error: `Narzut składek (${label}) musi być liczbą albo pozostać pusty` };
   }

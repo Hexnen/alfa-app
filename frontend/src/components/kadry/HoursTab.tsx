@@ -86,6 +86,7 @@ import { SortTh, Th, type SortDir } from "./parts";
 import { monthYearLabel } from "@/lib/plDates";
 import { useConfirm } from "./useConfirm";
 import { PasteHoursDialog } from "./PasteHoursDialog";
+import { ambiguousAmountError } from "@/lib/ambiguousAmount";
 
 /** Pola liczbowe wiersza — kolejność zgodna z kolumnami tabeli. */
 type NumericField =
@@ -770,6 +771,12 @@ export function HrHoursTab({
     // czytał prefiks, więc „3 200,00” zapisywało się jako 3 — z ptaszkiem.
     if (!textField && !isNumFieldValid(value)) {
       setErrors((p) => ({ ...p, [r.id]: NUM_FIELD_ERROR }));
+      return;
+    }
+    // Potrącenia i dodatki to KWOTY (zł) — „1.500” (1500 czy 1,50?) to błąd wiersza (R6). Godziny bez reguły.
+    const ambiguous = field === "deductions" || field === "bonuses" ? ambiguousAmountError(value) : null;
+    if (ambiguous) {
+      setErrors((p) => ({ ...p, [r.id]: ambiguous }));
       return;
     }
 

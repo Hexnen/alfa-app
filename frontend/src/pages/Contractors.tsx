@@ -56,6 +56,7 @@ import {
   type ObjectWithContractor,
 } from "@/lib/api";
 import { cn, formatCurrency, objectServicesLabel, statusLabels } from "@/lib/utils";
+import { filterNumber } from "@/lib/numberField";
 
 const statusColors: Record<string, "warning" | "info" | "success" | "secondary"> = {
   pending: "warning",
@@ -150,11 +151,8 @@ export function Contractors() {
 
   useEffect(() => {
     const t = setTimeout(() => {
-      const num = (v: string) => {
-        const n = parseFloat(v.replace(",", "."));
-        return Number.isFinite(n) ? n : undefined;
-      };
-      setRange({ min: num(minInput), max: num(maxInput) });
+      // Filtr (nie zapis): przecinek i spacje jak w polach, bez R6; śmieci = bez ograniczenia (kwoty-reguła 2026-11-30).
+      setRange({ min: filterNumber(minInput), max: filterNumber(maxInput) });
     }, 300);
     return () => clearTimeout(t);
   }, [minInput, maxInput]);

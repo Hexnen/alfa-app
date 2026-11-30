@@ -132,7 +132,7 @@ export function InterventionDialog({
       setError("Podaj datę i godzinę podjazdu.");
       return;
     }
-    const hours = parseAmountField(standbyHours);
+    const hours = parseAmountField(standbyHours, { quantity: true });   // godziny — ilość, bez R6
     if (hours === "INVALID") {
       setError("Godziny postoju muszą być liczbą nieujemną (przecinek albo kropka).");
       return;

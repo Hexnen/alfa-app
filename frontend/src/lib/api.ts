@@ -1223,6 +1223,13 @@ export interface Order {
   salespersonName?: string | null;
   /** Tytuł powiązanej szansy — etykieta linku „Szansa" na karcie zlecenia. */
   leadTitle?: string | null;
+  /**
+   * Formularz publiczny 2026-11-30: zgłoszenie klienta ze strony („firma” / „osoba” prywatna) — kwoty i warunki
+   * uzupełnia biuro. null = zlecenie biura/z szansy. `?` bo starszy backend pola nie odsyła.
+   */
+  publicIntake?: "firma" | "osoba" | null;
+  /** Retest P4: numer wcześniejszego, podobnego zgłoszenia ze strony (to samo miejsce i klient w 24 h) — tylko karta. */
+  publicIntakePossibleDuplicateOf?: string | null;
   // --- Faza 2 (R2): zlecenie na istniejącym obiekcie ---
   /** `zmiana` = rozbudowa/dosprzedaż istniejącego obiektu (kartoteka zmienia się dopiero „Wprowadź do kartoteki”). */
   kind?: "nowy_obiekt" | "zmiana" | null;
@@ -1594,24 +1601,21 @@ export async function getOrderMailPreview(id: number, variant: OrderMailVariant 
   );
 }
 
-// Public order intake (external "Formularz Zlecenia do ZDW" — no auth required).
-// Payload is the subset of OrderInput mapped from the legacy ZDW form.
+// Public order intake — formularz zgłoszeń na stronie (`/formularz/zlecenie`, bez logowania).
+// Formularz publiczny 2026-11-30 (docs/FORMULARZ-PUBLICZNY-2026-11-30.md): tylko to, co klient wie i ma podać.
+// Kwoty, długość umowy, dzierżawa, nr oferty V-Tools, wystawca faktury, megafony i okresy usług to pola
+// WEWNĘTRZNE — backend je odrzuca (src/routes/public.ts `PUBLIC_INTERNAL_FIELDS`), uzupełnia je biuro.
 export interface PublicOrderIntakeInput {
+  /** „firma” (z NIP-em) albo „osoba” prywatna (bez NIP-u — biuro zakłada kartotekę ręcznie). */
+  customerType: "firma" | "osoba";
   requesterName: string;
   requesterPhone: string;
   requesterEmail: string;
   isCameraInstallation?: boolean;
-  vtoolsOfferNumber?: string;
   payerName: string;
   payerNip: string;
   payerInvoiceEmail?: string;
-  monthlyAmount?: number;
-  contractLengthMonths?: number;
-  rentalAmount?: number;
-  rentalLengthMonths?: number;
-  invoiceIssuer?: string;
   cameraCount?: number;
-  megaphoneCount?: number;
   objectName: string;
   objectKind?: string;
   objectAddress?: string;
@@ -1622,21 +1626,33 @@ export interface PublicOrderIntakeInput {
   contactEmail?: string;
   serviceStartDate?: string;
   notes?: string;
-  internetIncluded?: boolean;
   interventionGroup?: boolean;
   videoReception?: boolean;
-  installationStartDate?: string;
-  /**
-   * Okresy usług zakładanego obiektu (whitelist body: src/routes/public.ts:64).
-   * Klient nie widzi ich w formularzu — lista powstaje z jego odpowiedzi o montaż
-   * kamer i wideorecepcję. Gdy pole nie przyjdzie, backend liczy je tak samo sam.
-   */
-  objectServices?: ObjectServiceInput[];
-  /** A8 (ankieta 2026-11-28): dane z wykazu VAT i mail do faktur — tylko dla NOWEGO kontrahenta. */
+  /** A8 (ankieta 2026-11-28): siedziba z wykazu VAT — tylko dla NOWEGO kontrahenta. */
   contractorAddress?: string;
   contractorCity?: string;
   contractorPostalCode?: string;
-  contractorEmail?: string;
+  /** Antyspam: znacznik z `GET /public/order-intake/start` (jednorazowy, ważny ograniczony czas). */
+  formToken: string;
+  /** Pole-pułapka — człowiek go nie widzi, wysyłamy puste. */
+  website: string;
+  /** Potwierdzenie zapoznania się z klauzulą RODO + wersja treści, którą klient widział. */
+  rodoConsent: boolean;
+  rodoVersion?: string;
+}
+
+/** Otwarcie formularza publicznego: znacznik antyspamowy, nazwa firmy do nagłówka i klauzula RODO. */
+export interface PublicOrderIntakeStart {
+  token: string;
+  tokenTtlMs: number;
+  company: { name: string; phone: string | null; email?: string | null };
+  rodo: { text: string; version: string };
+  /** Retest runda 2 (R8): próg linków w uwagach z serwera (env `PUBLIC_FORM_MAX_LINKS_IN_NOTES`). */
+  maxLinksInNotes?: number;
+}
+
+export async function startPublicOrderIntake() {
+  return request<ApiResponse<PublicOrderIntakeStart>>("/public/order-intake/start");
 }
 
 /** Dane firmy dostępne dla formularza publicznego (węższe niż w panelu). */
@@ -8932,6 +8948,13 @@ export interface CompanySettingsValues {
   autofillOnEventDone: boolean;
   /** Paczka D: czy wolno dodawać na szansie ofertę przepisaną z V-Tools (istniejące działają zawsze). */
   vtoolsOffersEnabled: boolean;
+  /** Formularz na stronie: spółka-administrator (skrót z kartoteki Spółek), telefon, e-mail w sprawach danych, własna klauzula RODO. */
+  publicFormControllerCompany: string;
+  publicFormPhone: string;
+  publicFormPrivacyEmail: string;
+  /** Retest P3: e-mail biura dla klientów (odmowa z limitu); pusty = e-mail w sprawach danych. */
+  publicFormContactEmail: string;
+  publicFormRodoClause: string;
 }
 
 export type CompanySettingsField = keyof CompanySettingsValues;
@@ -9016,6 +9039,11 @@ export const COMPANY_FALLBACK_VALUES: CompanySettingsValues = {
   autofillFields: [...AUTOFILL_FIELDS],
   autofillOnEventDone: true,
   vtoolsOffersEnabled: true,
+  publicFormControllerCompany: "",
+  publicFormPhone: "",
+  publicFormPrivacyEmail: "",
+  publicFormContactEmail: "",
+  publicFormRodoClause: "",
 };
 
 /**
@@ -9082,6 +9110,11 @@ function coerceCompanyValues(raw: unknown): CompanySettingsValues {
     autofillFields: Array.isArray(v.autofillFields) ? v.autofillFields.map(String) : fb.autofillFields,
     autofillOnEventDone: asBool(v.autofillOnEventDone, fb.autofillOnEventDone),
     vtoolsOffersEnabled: asBool(v.vtoolsOffersEnabled, fb.vtoolsOffersEnabled),
+    publicFormControllerCompany: asStr(v.publicFormControllerCompany, fb.publicFormControllerCompany),
+    publicFormPhone: asStr(v.publicFormPhone, fb.publicFormPhone),
+    publicFormPrivacyEmail: asStr(v.publicFormPrivacyEmail, fb.publicFormPrivacyEmail),
+    publicFormContactEmail: asStr(v.publicFormContactEmail, fb.publicFormContactEmail),
+    publicFormRodoClause: asStr(v.publicFormRodoClause, fb.publicFormRodoClause),
   };
 }
 
@@ -9095,7 +9128,49 @@ function normalizeCompanySettings(raw: unknown): AdminCompanySettings {
   };
 }
 
+/** Retest P3/P5: podgląd formularza na stronie w panelu admina (`POST /admin/company/public-form-preview`). */
+/** Retest runda 2 (R2): stan administratora danych — `snapshot`/`missing`/`none` = ostrzeżenie dla admina. */
+export type PublicFormControllerStatus = "ok" | "default" | "snapshot" | "missing" | "none";
+
+export interface PublicFormPreview {
+  companies: { id: number; name: string; fullName: string | null; nip: string | null; active: boolean }[];
+  controller: {
+    requested: string;
+    matched: boolean;
+    name: string | null;
+    id: number | null;
+    status: PublicFormControllerStatus;
+    warning: string | null;
+    legalName: string;
+    address: string;
+    nip: string | null;
+    krs: string | null;
+  };
+  /** Stan ZAPISANEGO ustawienia (pasek ostrzeżeń panelu), niezależnie od szkicu. */
+  savedController: { status: PublicFormControllerStatus; warning: string | null; id: number | null };
+  /** Retest runda 2 (R6): brak telefonu i e-maila biura — klient przy odmowie nie dostaje kontaktu. */
+  contactWarning: string | null;
+  header: { name: string; phone: string | null; email: string | null };
+  rodo: { text: string; version: string };
+  load: { caution: boolean; limits: Record<string, number> };
+  warnings: { at: string; kind: string | null; summary: string | null }[];
+}
+
 export const adminCompanyApi = {
+  async publicFormPreview(body: {
+    controller?: string;
+    phone?: string;
+    privacyEmail?: string;
+    contactEmail?: string;
+    clause?: string;
+  }): Promise<PublicFormPreview> {
+    const r = await request<ApiResponse<PublicFormPreview>>("/admin/company/public-form-preview", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    return r.data as PublicFormPreview;
+  },
+
   async settings(): Promise<AdminCompanySettings> {
     const r = await request<ApiResponse<AdminCompanySettings>>("/admin/company/settings");
     return normalizeCompanySettings(r.data);
@@ -9258,7 +9333,7 @@ export const adminCatalogSeedApi = {
  * `rfq`/`termination` należą do Grup interwencyjnych (zapytanie o ofertę i
  * wypowiedzenie obiektu) — dziennik `mail_log` jest wspólny dla całej aplikacji.
  */
-export type MailVariant = "client" | "internal" | "test" | "rfq" | "termination";
+export type MailVariant = "client" | "internal" | "test" | "rfq" | "termination" | "notify";
 
 /**
  * Wpis dziennika wysyłek. Powstaje TAK SAMO przy sukcesie i przy porażce
@@ -9299,8 +9374,33 @@ export interface MailSettingsValues {
   orderInternalTo: string;
   /** Stała kopia ukryta maila do klienta (np. archiwum sekretariatu). */
   orderClientBcc: string;
-  /** Główny bezpiecznik: wyłączone = podgląd działa, wysyłka nie. */
+  /** Ręczna wysyłka maili ze zleceń: wyłączone = podgląd działa, „Wyślij” nie. */
   sendEnabled: boolean;
+  /** Powiadomienie o każdym nowym zleceniu na jeden adres (własny włącznik, niezależny od ręcznej wysyłki). */
+  orderNotifyEnabled: boolean;
+  /** Adres powiadomień — jedna skrzynka. */
+  orderNotifyTo: string;
+  /** „all” = wszystkie nowe zlecenia, „public” = tylko zgłoszenia od klientów z formularza na stronie. */
+  orderNotifyScope: "all" | "public";
+  /** Adres aplikacji („https://crm.firma.pl”) — źródło linków i logo w powiadomieniach. Pusty = bez linków. */
+  appUrl: string;
+}
+
+/** Gotowość z backendu: `ready` + powód po polsku, gdy czegoś brakuje. */
+export interface MailReadiness {
+  ready: boolean;
+  reason?: string;
+}
+
+/** Ostatnie „Sprawdź połączenie” / wiadomość testowa (pasek stanu na /admin/poczta). */
+export interface MailLastCheck {
+  at: string;
+  ok: boolean;
+  kind: "verify" | "test" | "notify-test" | "order-test";
+  message: string;
+  detail: string | null;
+  /** Test dotyczył innej konfiguracji skrzynki niż obecna („Nie testowano po zmianie”). */
+  stale: boolean;
 }
 
 export type MailSettingsField = keyof MailSettingsValues;
@@ -9318,6 +9418,24 @@ export interface AdminMailSettings {
   sources?: Partial<Record<MailSettingsField, AssistantSettingSource>>;
   defaults?: Partial<MailSettingsValues>;
   meta?: Partial<Record<MailSettingsField, MailSettingsMetaField>>;
+  /** Ręczna wysyłka gotowa (włącznik + konto). */
+  sending?: MailReadiness;
+  /** Samo konto SMTP kompletne (bez włącznika) — od tego zależą test i powiadomienia. */
+  smtp?: MailReadiness;
+  lastCheck?: MailLastCheck | null;
+  /** Adres bazowy, z którego powstają linki w powiadomieniach (pusty = maile bez linków). */
+  appBaseUrl?: string;
+}
+
+/** Testowe zlecenie z /admin/poczta (część B) — warianty jak w src/services/order-notify.ts. */
+export type TestOrderVariant = "internal" | "public" | "lead";
+export interface TestOrderPreview {
+  variant: TestOrderVariant;
+  subject: string;
+  html: string;
+  text: string;
+  defaultTo: string | null;
+  appBaseUrl: string;
 }
 
 /**
@@ -9344,6 +9462,10 @@ export const MAIL_FALLBACK_VALUES: MailSettingsValues = {
   orderInternalTo: "",
   orderClientBcc: "",
   sendEnabled: false,
+  orderNotifyEnabled: false,
+  orderNotifyTo: "",
+  orderNotifyScope: "all",
+  appUrl: "",
 };
 
 /** Klucze z backendu bywają `smtp_host` — dopuszczamy obie konwencje. */
@@ -9376,6 +9498,10 @@ function coerceMailValues(raw: unknown): MailSettingsValues {
     orderInternalTo: asStr(v.orderInternalTo, fb.orderInternalTo),
     orderClientBcc: asStr(v.orderClientBcc, fb.orderClientBcc),
     sendEnabled: asBool(v.sendEnabled, fb.sendEnabled),
+    orderNotifyEnabled: asBool(v.orderNotifyEnabled, fb.orderNotifyEnabled),
+    orderNotifyTo: asStr(v.orderNotifyTo, fb.orderNotifyTo),
+    orderNotifyScope: v.orderNotifyScope === "public" ? "public" : "all",
+    appUrl: asStr(v.appUrl, fb.appUrl),
   };
 }
 
@@ -9425,10 +9551,41 @@ function normalizeMailSettings(raw: unknown): AdminMailSettings {
     sources: normalizeMailKeyed<AssistantSettingSource>(body.sources),
     defaults: body.defaults ? coerceMailValues(body.defaults) : undefined,
     meta: normalizeMailMeta(body.meta),
+    sending: normalizeReadiness(body.sending),
+    smtp: normalizeReadiness(body.smtp),
+    lastCheck: normalizeLastCheck(body.lastCheck),
+    appBaseUrl: typeof body.appBaseUrl === "string" ? body.appBaseUrl : undefined,
   };
 }
 
-const MAIL_VARIANTS: MailVariant[] = ["client", "internal", "test", "rfq", "termination"];
+function normalizeReadiness(raw: unknown): MailReadiness | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const r = raw as Record<string, unknown>;
+  return { ready: r.ready === true, reason: typeof r.reason === "string" ? r.reason : undefined };
+}
+
+function normalizeLastCheck(raw: unknown): MailLastCheck | null {
+  if (!raw || typeof raw !== "object") return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.at !== "string" || typeof r.ok !== "boolean") return null;
+  const kind = r.kind === "test" || r.kind === "notify-test" || r.kind === "order-test" ? r.kind : "verify";
+  return {
+    at: r.at,
+    ok: r.ok,
+    kind,
+    message: typeof r.message === "string" ? r.message : "",
+    detail: typeof r.detail === "string" ? r.detail : null,
+    stale: r.stale === true,
+  };
+}
+
+/** Błąd z backendu poczty: komunikat po ludzku + surowy tekst serwera (do „Szczegóły”). */
+export function mailErrorDetail(e: unknown): string | null {
+  const body = (e as { body?: Record<string, unknown> } | null)?.body;
+  return body && typeof body.detail === "string" && body.detail ? body.detail : null;
+}
+
+const MAIL_VARIANTS: MailVariant[] = ["client", "internal", "test", "rfq", "termination", "notify"];
 
 /** Wpis dziennika — pola tekstowe bywają `null`, id bywa stringiem z SQLite. */
 function normalizeMailLogEntry(raw: unknown): MailLogEntry {
@@ -9498,6 +9655,50 @@ export const adminMailApi = {
     return { messageId: r.data?.messageId ?? null };
   },
 
+  /** „Sprawdź połączenie” — łączy się i loguje, nic nie wysyła. Zwraca komunikat i ostatni test. */
+  async verifySmtp(): Promise<{ message: string; lastCheck: MailLastCheck | null }> {
+    const r = await request<ApiResponse<{ lastCheck?: unknown }> & { message?: string }>("/admin/mail/verify-smtp", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    return { message: r.message ?? "Połączenie działa.", lastCheck: normalizeLastCheck(r.data?.lastCheck) };
+  },
+
+  /** Testowe zlecenie — podgląd HTML (nic nie wysyła, działa bez skrzynki). */
+  async testOrderPreview(variant: TestOrderVariant): Promise<TestOrderPreview> {
+    const r = await request<ApiResponse<TestOrderPreview>>("/admin/mail/test-order/preview", {
+      method: "POST",
+      body: JSON.stringify({ variant }),
+    });
+    const d = (r.data ?? {}) as Partial<TestOrderPreview>;
+    return {
+      variant: d.variant ?? variant,
+      subject: d.subject ?? "",
+      html: d.html ?? "",
+      text: d.text ?? "",
+      defaultTo: d.defaultTo ?? null,
+      appBaseUrl: d.appBaseUrl ?? "",
+    };
+  },
+
+  /** Testowe zlecenie — wysyłka na jeden adres (pusty = adres powiadomień, potem adres admina). */
+  async testOrderSend(variant: TestOrderVariant, to?: string): Promise<{ message: string; to: string }> {
+    const r = await request<ApiResponse<{ to?: string }> & { message?: string }>("/admin/mail/test-order/send", {
+      method: "POST",
+      body: JSON.stringify(to ? { variant, to } : { variant }),
+    });
+    return { message: r.message ?? "Wysłano testowe zlecenie.", to: r.data?.to ?? to ?? "" };
+  },
+
+  /** Przykładowe powiadomienie o nowym zleceniu na zapisany adres powiadomień. */
+  async testNotify(): Promise<{ message: string }> {
+    const r = await request<ApiResponse<{ to?: string }> & { message?: string }>("/admin/mail/test-notify", {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    return { message: r.message ?? "Wysłano testowe powiadomienie." };
+  },
+
   async log(params?: {
     limit?: number;
     offset?: number;
@@ -9557,6 +9758,50 @@ export async function sendOrderMail(
 }
 
 /** Historia wysyłek konkretnego zlecenia (ten sam dziennik, zawężony). */
+/** Powiadomienie o nowym zleceniu (src/services/order-notify.ts) — stan na karcie zlecenia. */
+export interface OrderNotifyRecord {
+  /** `pending` = wysyłka w toku (wpis powstaje przed wysyłką). */
+  status: "sent" | "failed" | "pending";
+  to: string;
+  origin: "internal" | "public" | "lead" | "offer";
+  message: string | null;
+  detail: string | null;
+  /** UTC „RRRR-MM-DD GG:MM:SS”. */
+  at: string;
+  userLabel: string | null;
+  /** Wysyłka przerwana (np. restart serwera) — wynik nieznany. */
+  interrupted?: boolean;
+}
+export interface OrderNotifyStatus {
+  last: OrderNotifyRecord | null;
+  inFlight: boolean;
+  enabled: boolean;
+  configuredTo: string | null;
+  /** Dlaczego „Ponów” jest niedostępne (np. powiadomienia wyłączone); null = dostępne. */
+  retryBlocked: string | null;
+}
+
+export async function getOrderNotifyStatus(id: number): Promise<OrderNotifyStatus> {
+  const r = await request<ApiResponse<OrderNotifyStatus>>(`/orders/${id}/notify`);
+  const d = (r.data ?? {}) as Partial<OrderNotifyStatus>;
+  return {
+    last: d.last ?? null,
+    inFlight: d.inFlight === true,
+    enabled: d.enabled === true,
+    configuredTo: d.configuredTo ?? null,
+    retryBlocked: typeof d.retryBlocked === "string" ? d.retryBlocked : null,
+  };
+}
+
+/** Ponowienie nieudanego powiadomienia. Błąd SMTP = wyjątek z `body.detail` i `body.data.last`. */
+export async function retryOrderNotify(id: number): Promise<OrderNotifyRecord | null> {
+  const r = await request<ApiResponse<{ last: OrderNotifyRecord | null }>>(`/orders/${id}/notify/retry`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+  return r.data?.last ?? null;
+}
+
 export async function getOrderMailLog(id: number): Promise<MailLogEntry[]> {
   const r = await request<ApiResponse<{ items: MailLogEntry[] }>>(`/orders/${id}/mail/log`);
   return normalizeMailLogList(r.data).items;

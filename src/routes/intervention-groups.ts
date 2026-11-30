@@ -67,11 +67,12 @@ import {
   renderInterventionMail,
   type InterventionMailKind,
 } from "../lib/intervention-mail.js";
-import { resolveBaseUrl } from "../lib/order-mail.js";
+import { resolveBaseUrl } from "../lib/app-url.js";
 import { getMailConfig, isEmail, isMailSendingReady, normalizeAddresses } from "../lib/mail-config.js";
 import { sendMail } from "../services/mail-sender.js";
 import { setSetting } from "../lib/settings.js";
 import { zonedToday } from "../lib/tz.js";
+import { ambiguousAmountError, decimalFromText } from "../lib/money.js";
 
 const app = new Hono();
 
@@ -299,14 +300,19 @@ function parseAmount(raw: unknown): number | null | typeof INVALID {
   if (raw === undefined || raw === null) return null;
   if (typeof raw === "number") return Number.isFinite(raw) ? raw : INVALID;
   if (typeof raw !== "string") return INVALID;
-  const trimmed = raw.trim();
-  if (trimmed === "") return null;
-  const n = Number(trimmed.replace(",", "."));
+  if (raw.trim() === "") return null;
+  // Wspólny parser (kwoty-reguła 2026-11-30): „1 234,56” → 1234,56 (dawniej błąd), „0x10” → błąd (dawniej 16).
+  const n = decimalFromText(raw);
   return Number.isFinite(n) ? n : INVALID;
 }
 
-/** Kwota nieujemna albo 400 z polskim komunikatem. */
-function amountField(raw: unknown, label: string): number | null {
+/**
+ * Liczba nieujemna albo 400 z polskim komunikatem. `quantity` = pole ILOŚCIOWE (godziny postoju) — bez R6;
+ * kwota (domyślnie) odrzuca string „1.500” (1500 czy 1,50?).
+ */
+function amountField(raw: unknown, label: string, quantity = false): number | null {
+  const ambiguous = quantity ? null : ambiguousAmountError(raw, label);
+  if (ambiguous) throw new ApiError(400, ambiguous);
   const v = parseAmount(raw);
   if (v === INVALID) throw new ApiError(400, `${label} musi być liczbą`);
   if (v !== null && v < 0) throw new ApiError(400, `${label} nie może być ujemna`);
@@ -1326,7 +1332,7 @@ function parseInterventionBody(body: Record<string, unknown>): InterventionField
     happenedAt,
     reason: textOrNull(body.reason, "Powód", 500),
     reportedBy: textOrNull(body.reportedBy, "Zgłaszający", 200),
-    standbyHours: amountField(body.standbyHours, "Godziny postoju"),
+    standbyHours: amountField(body.standbyHours, "Godziny postoju", true),
     notes: textOrNull(body.notes, "Notatki", 5000),
   };
 }

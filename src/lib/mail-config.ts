@@ -1,6 +1,7 @@
 /**
  * Ustawienia poczty WYCHODZĄCEJ aplikacji (tabela app_settings, klucze `mail.*`) —
- * konto SMTP, nadawca i adresaci maili ze zleceń.
+ * konto SMTP, nadawca, adresaci maili ze zleceń i powiadomienia o nowych zleceniach
+ * (`mail.order_notify_*`, src/services/order-notify.ts). Stan ostatniego testu: `mail.last_check`.
  *
  * Precedencja: DB → env (tylko `orderInternalTo`) → wartość domyślna. Wartości czytane
  * przy KAŻDEJ operacji (bez restartu backendu), z fallbackiem na domyślne, gdy wpis
@@ -18,6 +19,7 @@
  * NIGDY nie wraca do frontu (endpoint zwraca tylko `hasPassword`) i NIGDY nie trafia
  * do activity_log — dokładnie jak `assistant.api_key`.
  */
+import { createHash } from "node:crypto";
 import { getSetting } from "./settings.js";
 
 // ---------------------------------------------------------------------------
@@ -29,7 +31,10 @@ import { getSetting } from "./settings.js";
  * na kilkaset znaków, który i tak przepuszcza adresy nieistniejące; jedyną prawdziwą
  * weryfikacją jest odpowiedź serwera SMTP. Tu odsiewamy literówki („jan@”, „jan doe”).
  */
-const EMAIL_RE = /^[^\s@,;<>"]+@[^\s@,;<>".]+\.[^\s@,;<>"]{2,}$/;
+// Znaki sterujące (\x00–\x1f, \x7f) wykluczone jawnie: `\s` ich nie obejmuje, a `trim()` ich nie usuwa
+// (M11, docs/TEST-2026-11-30-POCZTA.md — „a@b.pl\u0000” przechodził walidację).
+// eslint-disable-next-line no-control-regex
+const EMAIL_RE = /^[^\s\x00-\x1f\x7f@,;<>"]+@[^\s\x00-\x1f\x7f@,;<>".]+\.[^\s\x00-\x1f\x7f@,;<>"]{2,}$/;
 
 export function isEmail(value: unknown): boolean {
   return typeof value === "string" && EMAIL_RE.test(value.trim());
@@ -108,9 +113,29 @@ export interface MailSettingsValues {
   orderInternalTo: string;
   /** Ukryta kopia (BCC) maili wysyłanych do klienta — np. archiwum biura. */
   orderClientBcc: string;
-  /** Główny wyłącznik: bez niego aplikacja niczego nie wysyła (tylko podgląd). */
+  /**
+   * Ręczna wysyłka maili (przycisk „Wyślij” w oknie podglądu maila zlecenia i w Grupach
+   * interwencyjnych). Wyłączona = tylko podgląd i kopiowanie do Outlooka. NIE dotyczy powiadomień o nowych zleceniach (własny
+   * włącznik niżej) ani sprawdzania połączenia / wiadomości testowej z panelu admina.
+   */
   sendEnabled: boolean;
+  /** Powiadomienie o KAŻDYM nowym zleceniu na jeden adres (src/services/order-notify.ts). */
+  orderNotifyEnabled: boolean;
+  /** Jeden adres, na który idzie powiadomienie (wewnętrzna wersja maila zlecenia). */
+  orderNotifyTo: string;
+  /** „all” = każde nowe zlecenie; „public” = tylko zgłoszenia od klientów z formularza na stronie. */
+  orderNotifyScope: OrderNotifyScope;
+  /**
+   * Adres aplikacji („https://crm.firma.pl”) — JEDYNE źródło linków i logo w mailach wysyłanych
+   * automatycznie (powiadomienia, wszystko z tras publicznych). Pusty = maile bez linków i bez
+   * zdalnego logo. Env `APP_PUBLIC_URL` jako zapas. Zob. `appBaseUrl()` niżej i M1 w
+   * docs/TEST-2026-11-30-POCZTA.md.
+   */
+  appUrl: string;
 }
+
+export const ORDER_NOTIFY_SCOPES = ["all", "public"] as const;
+export type OrderNotifyScope = (typeof ORDER_NOTIFY_SCOPES)[number];
 
 export type MailSettingField = keyof MailSettingsValues;
 export type Source = "db" | "env" | "default";
@@ -127,9 +152,13 @@ export const MAIL_DEFAULTS: MailSettingsValues = {
   orderInternalTo: "",
   orderClientBcc: "",
   sendEnabled: false,
+  orderNotifyEnabled: false,
+  orderNotifyTo: "",
+  orderNotifyScope: "all",
+  appUrl: "",
 };
 
-export type MailFieldType = "string" | "password" | "number" | "boolean" | "email" | "emailList";
+export type MailFieldType = "string" | "password" | "number" | "boolean" | "email" | "emailList" | "choice" | "url";
 
 export interface MailFieldDef<T> {
   /** Klucz w app_settings. */
@@ -295,6 +324,67 @@ function booleanField(dbKey: string, label: string, help: string): MailFieldDef<
   };
 }
 
+function scopeField(dbKey: string, label: string, help: string): MailFieldDef<OrderNotifyScope> {
+  const ok = (v: unknown): v is OrderNotifyScope =>
+    typeof v === "string" && (ORDER_NOTIFY_SCOPES as readonly string[]).includes(v);
+  return {
+    dbKey,
+    label,
+    help,
+    type: "choice",
+    validate: (v) => (ok(v) ? null : `${label}: dozwolone wartości: ${ORDER_NOTIFY_SCOPES.join(", ")}`),
+    coerce: (v) => (typeof v === "string" ? v.trim() : v),
+    parse: (raw) => (ok(raw.trim()) ? (raw.trim() as OrderNotifyScope) : undefined),
+    serialize: (v) => v,
+    format: (v) => (v === "public" ? "tylko zgłoszenia od klientów" : "wszystkie zlecenia"),
+  };
+}
+
+/**
+ * Adres aplikacji → sam origin („https://crm.firma.pl”) albo null, gdy to nie jest poprawny adres
+ * http(s) z hostem. Ścieżka „/” na końcu jest zdejmowana; inna ścieżka, zapytanie, fragment, login
+ * w adresie i znaki sterujące → null (adres trafia do HTML-a maili — ma być prosty i przewidywalny).
+ */
+export function normalizeAppUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const v = raw.trim();
+  // eslint-disable-next-line no-control-regex
+  if (!v || v.length > 200 || /[\s\x00-\x1f\x7f<>"'`\\]/.test(v)) return null;
+  if (!/^https?:\/\//i.test(v)) return null;
+  let u: URL;
+  try {
+    u = new URL(v);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+  if (!u.hostname || u.username || u.password || u.search || u.hash) return null;
+  if (u.pathname !== "/" && u.pathname !== "") return null;
+  return u.origin;
+}
+
+function urlField(dbKey: string, label: string, help: string, envKey?: string): MailFieldDef<string> {
+  return {
+    dbKey,
+    envKey,
+    label,
+    help,
+    type: "url",
+    validate: (v) => {
+      if (typeof v !== "string") return `${label}: oczekiwano tekstu`;
+      if (v && normalizeAppUrl(v) === null) {
+        return `${label}: „${v}” nie jest adresem aplikacji — wpisz np. https://crm.firma.pl (http/https, sama domena, bez ścieżki)`;
+      }
+      return null;
+    },
+    coerce: (v) => (typeof v === "string" ? (v.trim() ? normalizeAppUrl(v) ?? v.trim() : "") : v),
+    // Uszkodzony wpis w bazie / env = brak adresu (lecimy dalej w precedencji), nigdy „coś z bazy”.
+    parse: (raw) => (raw.trim() === "" ? "" : normalizeAppUrl(raw) ?? undefined),
+    serialize: (v) => v,
+    format: (v) => v || "(brak)",
+  };
+}
+
 export const MAIL_FIELDS: { [K in MailSettingField]: MailFieldDef<MailSettingsValues[K]> } = {
   smtpHost: stringField("mail.smtp_host", "Serwer SMTP", "Adres serwera poczty wychodzącej, np. smtp.zenbox.pl."),
   smtpPort: portField("mail.smtp_port", "Port SMTP", "465 dla połączenia SSL, 587 dla STARTTLS."),
@@ -333,8 +423,29 @@ export const MAIL_FIELDS: { [K in MailSettingField]: MailFieldDef<MailSettingsVa
   ),
   sendEnabled: booleanField(
     "mail.send_enabled",
-    "Wysyłka maili",
-    "Główny wyłącznik. Wyłączona = aplikacja tylko pokazuje podgląd, nic nie wychodzi."
+    "Ręczna wysyłka maili",
+    "Przycisk „Wyślij” w oknie podglądu maila zlecenia i w Grupach interwencyjnych (zapytania, wypowiedzenia). Wyłączona = działa podgląd i kopiowanie do Outlooka, „Wyślij” jest nieaktywny."
+  ),
+  orderNotifyEnabled: booleanField(
+    "mail.order_notify_enabled",
+    "Powiadomienia o nowych zleceniach",
+    "Włączone = po każdym nowym zleceniu aplikacja sama wysyła jeden mail na adres niżej. Do klienta nic nie wychodzi."
+  ),
+  orderNotifyTo: emailField(
+    "mail.order_notify_to",
+    "Adres powiadomień o nowych zleceniach",
+    "Jedna skrzynka, np. zlecenia@firma.pl."
+  ),
+  orderNotifyScope: scopeField(
+    "mail.order_notify_scope",
+    "Zakres powiadomień",
+    "Wszystkie nowe zlecenia albo tylko zgłoszenia od klientów z formularza na stronie."
+  ),
+  appUrl: urlField(
+    "mail.app_url",
+    "Adres aplikacji",
+    "Adres, pod którym pracownicy otwierają aplikację, np. https://crm.firma.pl. Z niego powstają linki i logo w powiadomieniach. Puste = maile bez linków.",
+    "APP_PUBLIC_URL"
   ),
 };
 
@@ -439,6 +550,47 @@ export function isMailSendingReady(
     return { ready: false, reason: `Adres nadawcy „${from}” nie jest poprawnym adresem e-mail` };
   }
   return { ready: true };
+}
+
+/**
+ * Czy konto SMTP jest kompletne — BEZ patrzenia na włącznik ręcznej wysyłki. Tego używa
+ * „Sprawdź połączenie”, wiadomość testowa i powiadomienia o nowych zleceniach (mają własny włącznik).
+ */
+export function isSmtpConfigured(
+  cfg: MailSettingsValues | { values: MailSettingsValues }
+): MailReadiness {
+  const values = "values" in cfg ? cfg.values : cfg;
+  return isMailSendingReady({ ...values, sendEnabled: true });
+}
+
+/**
+ * Adres bazowy dla maili wysyłanych AUTOMATYCZNIE (powiadomienia o nowych zleceniach, wszystko
+ * z tras publicznych, testowe zlecenie z panelu): WYŁĄCZNIE z konfiguracji — ustawienie
+ * „Adres aplikacji” (`mail.app_url`), a gdy go nie ma, env `APP_PUBLIC_URL`. NIGDY z nagłówków
+ * żądania: anonimowy klient może podać dowolny `Origin`/`Host`/`X-Forwarded-Host`, a link
+ * „Otwórz zlecenie” prowadziłby do jego domeny (M1, docs/TEST-2026-11-30-POCZTA.md).
+ * Pusty string = adresu nie skonfigurowano; mail wychodzi wtedy bez linków i bez zdalnego logo.
+ */
+export function appBaseUrl(): string {
+  return normalizeAppUrl(resolveMailField("appUrl").value) ?? "";
+}
+
+/**
+ * Odcisk konfiguracji skrzynki (serwer, port, SSL, login, hasło, nadawca) — zapisywany razem
+ * z wynikiem „Sprawdź połączenie”/testu. Gdy bieżąca konfiguracja ma inny odcisk, wynik testu
+ * dotyczy innych ustawień i pasek stanu pokazuje „Nie testowano po zmianie” (M3).
+ * Skrót SHA-256 (16 znaków) — hasło nie da się z niego odczytać, a i tak nie opuszcza backendu.
+ */
+export function smtpFingerprint(values: MailSettingsValues): string {
+  const parts = [
+    values.smtpHost.trim().toLowerCase(),
+    String(values.smtpPort),
+    values.smtpSecure ? "1" : "0",
+    values.smtpUser.trim(),
+    values.smtpPassword,
+    senderAddress(values).toLowerCase(),
+  ];
+  return createHash("sha256").update(parts.join("\u0001")).digest("hex").slice(0, 16);
 }
 
 /** Słowniki i opis pól dla panelu admina (meta w GET /admin/mail/settings). */

@@ -15,6 +15,7 @@
 import { useState, type ReactNode } from "react";
 import { ArrowRight, Check, ChevronDown, ChevronRight, Lock, Minus, Plus } from "lucide-react";
 import { Input } from "@/components/ui/input";
+import { DecimalInput } from "@/components/offers/DecimalInput";
 import type { ServiceState } from "@/lib/api";
 import { SERVICE_BY_KEY, SERVICE_KEYS, type ServiceKey } from "@/lib/serviceRegistry";
 import { endDateFor, previewServiceChanges } from "@/lib/leadReadiness";
@@ -24,10 +25,11 @@ import { cn, formatCurrency, formatDate } from "@/lib/utils";
 const FIELD_H = "h-11 sm:h-9";
 
 const money = (n: number | null | undefined) => (n == null ? "—" : formatCurrency(n));
-const numOrNull = (v: string): number | null => {
-  const n = parseFloat(v.replace(",", "."));
-  return Number.isFinite(n) ? n : null;
-};
+/*
+ * Pola „po zmianie” — `DecimalInput` z ofert (kwoty-reguła 2026-11-30): tekst pola, zapis na blur/Enter. Wcześniej
+ * `parseFloat` na każdym znaku: przecinka nie dało się wpisać, „1 234,56” → 1, wklejone „1.500” → 1,5 zł.
+ * Kwoty z R6 („1.500” = błąd przy polu), kamery — liczba całkowita; błędny wpis nie zmienia stanu docelowego.
+ */
 
 type MoneyKey = "monthlyZdw" | "monthlyOfi" | "monthlyGi" | "monthlyRental";
 const MONEY_ROWS: { key: MoneyKey; label: string }[] = [
@@ -157,12 +159,15 @@ export function ServiceChangesTable({
           >
             <Minus className="h-4 w-4" />
           </button>
-          <Input
-            inputMode="numeric"
+          <DecimalInput
             aria-label="Łączna liczba kamer po zmianie"
-            className={cn(FIELD_H, "w-16 text-center tabular-nums")}
-            value={target ?? ""}
-            onChange={(e) => set({ cameraCount: e.target.value.trim() === "" ? null : Math.max(0, Math.round(numOrNull(e.target.value) ?? 0)) })}
+            className={cn(FIELD_H, "w-16 text-center")}
+            value={target ?? null}
+            min={0}
+            max={10000}
+            integer="Podaj liczbę całkowitą (sztuki)"
+            empty="null"
+            onCommit={(v) => set({ cameraCount: v })}
             data-testid={`${testId}-cameras`}
           />
           <button
@@ -200,13 +205,16 @@ export function ServiceChangesTable({
       label: r.label,
       was: <span className="tabular-nums">{money(was)}</span>,
       will: editable ? (
-        <Input
-          inputMode="decimal"
+        <DecimalInput
           aria-label={`${r.label} po zmianie (zł/mies.)`}
-          className={cn(FIELD_H, "w-28 tabular-nums")}
-          value={will ?? ""}
+          className={cn(FIELD_H, "w-28")}
+          value={will ?? null}
           placeholder="—"
-          onChange={(e) => set({ [r.key]: e.target.value.trim() === "" ? null : numOrNull(e.target.value) } as Partial<ServiceState>)}
+          min={0}
+          max={1_000_000}
+          empty="null"
+          amount
+          onCommit={(v) => set({ [r.key]: v } as Partial<ServiceState>)}
           data-testid={`${testId}-${r.key}`}
         />
       ) : (

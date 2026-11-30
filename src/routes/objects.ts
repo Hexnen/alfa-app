@@ -30,6 +30,7 @@ import { parseMapsUrlInput, stripTrailingCity } from "../lib/maps-url.js";
 import { isServiceKey, SERVICE_REGISTRY, type ServiceFlagField, type ServiceFlags, type ServiceKey } from "../lib/service-registry.js";
 import { isValidationError, parseDate, parseString, ValidationError } from "../lib/validate.js";
 import { MAX_MONTHLY_NET } from "../lib/term-limits.js";
+import { ambiguousAmountError, decimalFromText } from "../lib/money.js";
 import {
   HAS_ANY_REVENUE_SQL,
   MONTHLY_REVENUE_SQL,
@@ -242,7 +243,14 @@ class AmountValidationError extends ValidationError {
  */
 function parseMoneyOrNull(v: unknown, label: string, max: number = MAX_MONTHLY_NET): number | null {
   if (v === null || v === "") return null;
-  const n = typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? Number(v.trim().replace(",", ".")) : NaN;
+  // Kwoty-reguła 2026-11-30: string przez wspólny `parseMoney` — „1 234,56” to 1234,56 (dawniej NaN → 400),
+  // „0x10”/„1e3” to błąd (dawniej 16/1000), a „1.500” — 400 R6 „wpisz 1500 albo 1,50” zamiast cichego 1,5.
+  // Pusty po trim string („  ”) dalej 400, jak dotąd.
+  if (typeof v === "string" && v.trim() !== "") {
+    const ambiguous = ambiguousAmountError(v, label);
+    if (ambiguous) throw new AmountValidationError(ambiguous);
+  }
+  const n = typeof v === "number" ? v : typeof v === "string" && v.trim() !== "" ? decimalFromText(v) : NaN;
   if (!Number.isFinite(n) || n < 0) throw new AmountValidationError(`${label}: nieprawidłowa kwota`);
   if (n > max) throw new AmountValidationError(`${label}: maksymalnie ${max.toLocaleString("pl-PL")} zł`);
   return Math.round(n * 100) / 100;

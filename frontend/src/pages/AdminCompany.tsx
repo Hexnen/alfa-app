@@ -22,6 +22,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
 import { LocationPicker } from "@/components/LocationPicker";
+import { DecimalInput } from "@/components/offers/DecimalInput";
 import { ErrorBox, Field, SectionCard, Switch, Tile } from "@/components/admin-assistant/shared";
 import { deepEq, errMsg, selectClass, useFlash } from "@/components/admin-assistant/helpers";
 import { tip } from "@/components/ui/tooltip";
@@ -42,6 +43,7 @@ import {
   type CompanySettingsField,
   type CompanySettingsValues,
   type ObjectWithContractor,
+  type PublicFormPreview,
 } from "@/lib/api";
 
 const pln = new Intl.NumberFormat("pl-PL", { style: "currency", currency: "PLN" });
@@ -83,6 +85,10 @@ export function AdminCompany() {
   const [testResult, setTestResult] = useState<CompanyDistanceTest | null>(null);
   const [testError, setTestError] = useState<string | null>(null);
 
+  /** Retest P3/P5: podgląd formularza na stronie (lista spółek, klauzula z danymi, ostrzeżenia limitów). */
+  const [pfPreview, setPfPreview] = useState<PublicFormPreview | null>(null);
+  const [pfPreviewOpen, setPfPreviewOpen] = useState(false);
+
   const load = useCallback(async () => {
     const s = await adminCompanyApi.settings();
     setSettings(s);
@@ -122,6 +128,23 @@ export function AdminCompany() {
       return next;
     });
   const isDirty = (k: CompanySettingsField) => k in draft;
+
+  // Podgląd liczony z bieżącego szkicu (także niezapisanego) — z opóźnieniem, żeby nie strzelać przy każdej literze.
+  const pfController = val("publicFormControllerCompany");
+  const pfPhone = val("publicFormPhone");
+  const pfPrivacy = val("publicFormPrivacyEmail");
+  const pfContact = val("publicFormContactEmail");
+  const pfClause = val("publicFormRodoClause");
+  useEffect(() => {
+    if (unavailable || !settings) return;
+    const t = window.setTimeout(() => {
+      adminCompanyApi
+        .publicFormPreview({ controller: pfController, phone: pfPhone, privacyEmail: pfPrivacy, contactEmail: pfContact, clause: pfClause })
+        .then(setPfPreview)
+        .catch(() => setPfPreview(null));
+    }, 400);
+    return () => window.clearTimeout(t);
+  }, [pfController, pfPhone, pfPrivacy, pfContact, pfClause, unavailable, settings]);
   const dirtyCount = Object.keys(draft).length;
   const source = (k: CompanySettingsField) => settings?.sources?.[k];
 
@@ -138,6 +161,13 @@ export function AdminCompany() {
 
   const save = async () => {
     if (dirtyCount === 0 || unavailable) return;
+    // Pole z błędnym wpisem (np. stawka „1.500” — 1500 czy 1,50?) zostaje z komunikatem; bez zapisu do poprawki.
+    const invalid = document.querySelector<HTMLElement>("input[data-testid^='company-'][aria-invalid='true']");
+    if (invalid) {
+      setError("Popraw pole zaznaczone na czerwono — wpis nie jest poprawną liczbą.");
+      invalid.focus();
+      return;
+    }
     setSaving(true);
     setError(null);
     try {
@@ -255,6 +285,20 @@ export function AdminCompany() {
         </div>
       )}
       {error && <ErrorBox>{error}</ErrorBox>}
+      {/* Retest runda 2 (R2/R6): pasek ostrzeżeń formularza na stronie — widoczny bez przewijania do sekcji. */}
+      {(pfPreview?.savedController?.warning || pfPreview?.contactWarning) && (
+        <div
+          className="rounded-md border border-amber-500/50 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:bg-amber-500/10 dark:text-amber-300"
+          role="alert"
+          data-testid="company-public-form-alert"
+        >
+          {pfPreview.savedController?.warning && <p>{pfPreview.savedController.warning}</p>}
+          {pfPreview.contactWarning && <p>{pfPreview.contactWarning}</p>}
+          <a href="#formularz-www" className="text-xs underline">
+            Przejdź do „Formularz zgłoszeń na stronie”
+          </a>
+        </div>
+      )}
       {notice && (
         <div
           className="rounded-md border border-green-600/40 bg-green-600/10 px-3 py-2 text-sm text-green-700 dark:text-green-400"
@@ -421,16 +465,15 @@ export function AdminCompany() {
             dirty={isDirty("workDayHours")}
             description="Ile godzin proponować dla wydarzenia całodniowego (dni × norma). Wyłącznie sugestia w „Uzupełnij z danych” protokołu — sama się nie wpisuje."
           >
-            <Input
+            <DecimalInput
               id="company-work-day-hours"
               data-testid="company-work-day-hours"
-              type="number"
-              step="0.25"
-              min="0"
-              max="24"
               className="tabular-nums"
+              min={0}
+              max={24}
+              empty={0}
               value={val("workDayHours")}
-              onChange={(e) => setField("workDayHours", parseFloat(e.target.value) || 0)}
+              onCommit={(v) => setField("workDayHours", v ?? 0)}
             />
           </Field>
           <Field
@@ -440,15 +483,15 @@ export function AdminCompany() {
             dirty={isDirty("rateHour")}
             description="Trafia do „Kwota za godziny” (godziny × stawka). Pozycja RBH w cenniku technika ma pierwszeństwo."
           >
-            <Input
+            <DecimalInput
               id="company-rate-hour"
               data-testid="company-rate-hour"
-              type="number"
-              step="0.01"
-              min="0"
               className="tabular-nums"
+              min={0}
+              empty={0}
+              amount
               value={val("rateHour")}
-              onChange={(e) => setField("rateHour", parseFloat(e.target.value) || 0)}
+              onCommit={(v) => setField("rateHour", v ?? 0)}
             />
           </Field>
           <Field
@@ -458,15 +501,15 @@ export function AdminCompany() {
             dirty={isDirty("hourlyCost")}
             description="Ile kosztuje nas godzina pracy — z tego liczy się strata na serwisach bezpłatnych."
           >
-            <Input
+            <DecimalInput
               id="company-hourly-cost"
               data-testid="company-hourly-cost"
-              type="number"
-              step="0.01"
-              min="0"
               className="tabular-nums"
+              min={0}
+              empty={0}
+              amount
               value={val("hourlyCost")}
-              onChange={(e) => setField("hourlyCost", parseFloat(e.target.value) || 0)}
+              onCommit={(v) => setField("hourlyCost", v ?? 0)}
             />
           </Field>
           <Field
@@ -476,15 +519,15 @@ export function AdminCompany() {
             dirty={isDirty("rateKm")}
             description={kmExample}
           >
-            <Input
+            <DecimalInput
               id="company-rate-km"
               data-testid="company-rate-km"
-              type="number"
-              step="0.01"
-              min="0"
               className="tabular-nums"
+              min={0}
+              empty={0}
+              amount
               value={rateKm}
-              onChange={(e) => setField("rateKm", parseFloat(e.target.value) || 0)}
+              onCommit={(v) => setField("rateKm", v ?? 0)}
             />
           </Field>
         </div>
@@ -534,15 +577,14 @@ export function AdminCompany() {
             dirty={isDirty("materialMarkup")}
             description="Doliczany do sumy materiałów z protokołu wycenionych po cenniku. 0 = sprzedaż po cenniku."
           >
-            <Input
+            <DecimalInput
               id="company-material-markup"
               data-testid="company-material-markup"
-              type="number"
-              step="1"
-              min="0"
               className="tabular-nums"
+              min={0}
+              empty={0}
               value={val("materialMarkup")}
-              onChange={(e) => setField("materialMarkup", parseFloat(e.target.value) || 0)}
+              onCommit={(v) => setField("materialMarkup", v ?? 0)}
             />
           </Field>
           <Field
@@ -552,15 +594,14 @@ export function AdminCompany() {
             dirty={isDirty("warehouseMarkup")}
             description="Z niego liczy się cena sprzedaży towaru, który nie ma własnej. Towar z ręcznie wpisaną ceną ignoruje ten narzut."
           >
-            <Input
+            <DecimalInput
               id="company-warehouse-markup"
               data-testid="company-warehouse-markup"
-              type="number"
-              step="1"
-              min="0"
               className="tabular-nums"
+              min={0}
+              empty={0}
               value={val("warehouseMarkup")}
-              onChange={(e) => setField("warehouseMarkup", parseFloat(e.target.value) || 0)}
+              onCommit={(v) => setField("warehouseMarkup", v ?? 0)}
             />
           </Field>
           <Field
@@ -570,16 +611,15 @@ export function AdminCompany() {
             dirty={isDirty("minMarginPct")}
             description="Pozycje i oferty poniżej tego progu są oznaczane na czerwono. 0 = bez ostrzeżeń."
           >
-            <Input
+            <DecimalInput
               id="company-min-margin"
               data-testid="company-min-margin"
-              type="number"
-              step="1"
-              min="0"
-              max="100"
               className="tabular-nums"
+              min={0}
+              max={100}
+              empty={0}
               value={val("minMarginPct")}
-              onChange={(e) => setField("minMarginPct", parseFloat(e.target.value) || 0)}
+              onCommit={(v) => setField("minMarginPct", v ?? 0)}
             />
           </Field>
           <Field
@@ -589,15 +629,14 @@ export function AdminCompany() {
             dirty={isDirty("leaseAnnualRate")}
             description="Podpowiadany przy włączaniu dzierżawy na ofercie. Rata = wartość sprzętu × ten procent ÷ 12; na pojedynczej ofercie można go nadpisać."
           >
-            <Input
+            <DecimalInput
               id="company-lease-rate"
               data-testid="company-lease-rate"
-              type="number"
-              step="1"
-              min="0"
               className="tabular-nums"
+              min={0}
+              empty={0}
               value={val("leaseAnnualRate")}
-              onChange={(e) => setField("leaseAnnualRate", parseFloat(e.target.value) || 0)}
+              onCommit={(v) => setField("leaseAnnualRate", v ?? 0)}
             />
           </Field>
         </div>
@@ -616,6 +655,179 @@ export function AdminCompany() {
             label="Dodawanie ofert z V-Tools"
           />
         </Field>
+      </SectionCard>
+
+      {/* Formularz publiczny 2026-11-30 (docs/FORMULARZ-PUBLICZNY-2026-11-30.md): nagłówek i klauzula RODO formularza na stronie. */}
+      <SectionCard
+        id="formularz-www"
+        title="Formularz zgłoszeń na stronie"
+        description="Publiczny formularz /formularz/zlecenie: kto jest administratorem danych, jaki telefon pokazujemy klientowi i treść informacji o przetwarzaniu danych (RODO), którą klient musi potwierdzić przed wysłaniem."
+      >
+        <div className="grid gap-4 sm:grid-cols-3">
+          <Field
+            id="company-public-controller"
+            label="Spółka-administrator danych"
+            source={source("publicFormControllerCompany")}
+            dirty={isDirty("publicFormControllerCompany")}
+            description="Spółka z kartoteki Spółek — z niej bierzemy pełną nazwę, adres, NIP i KRS do klauzuli. Domyślnie: pierwsza aktywna spółka z NIP-em."
+          >
+            {/* Retest P5: lista wyboru zamiast tekstu — literówka nie podmieni po cichu administratora danych. */}
+            <select
+              id="company-public-controller"
+              data-testid="company-public-controller"
+              className={selectClass}
+              value={val("publicFormControllerCompany")}
+              aria-invalid={pfPreview?.controller.matched === false ? true : undefined}
+              onChange={(e) => setField("publicFormControllerCompany", e.target.value)}
+            >
+              <option value="">— domyślna (pierwsza aktywna spółka z NIP-em) —</option>
+              {/* Retest runda 2 (R2): wartość = id spółki (trwały identyfikator), nie skrót. */}
+              {pfController && pfPreview && !pfPreview.companies.some((c) => String(c.id) === pfController) && (
+                <option value={pfController}>
+                  {pfPreview.controller.legalName ? `${pfPreview.controller.legalName} — ` : ""}nie ma tej spółki w kartotece
+                </option>
+              )}
+              {(pfPreview?.companies ?? []).map((c) => (
+                <option key={c.id} value={String(c.id)} disabled={!c.nip || (!c.active && String(c.id) !== pfController)}>
+                  {c.name}
+                  {c.fullName && c.fullName !== c.name ? ` — ${c.fullName}` : ""}
+                  {!c.nip ? " (bez NIP-u — nie może być administratorem)" : ""}
+                  {!c.active ? " (nieaktywna)" : ""}
+                </option>
+              ))}
+            </select>
+            {pfPreview && (
+              <p
+                className={cn("mt-1 text-xs", pfPreview.controller.matched ? "text-slate-500" : "text-red-600")}
+                data-testid="company-public-controller-resolved"
+              >
+                {pfPreview.controller.matched
+                  ? `Administrator w klauzuli: ${pfPreview.controller.legalName}${pfPreview.controller.nip ? `, NIP ${pfPreview.controller.nip}` : ""}`
+                  : pfPreview.controller.warning ??
+                    `Nie ma spółki „${pfPreview.controller.requested}” w kartotece — wybierz spółkę z listy (zapis zostanie odrzucony).`}
+              </p>
+            )}
+          </Field>
+          <Field
+            id="company-public-phone"
+            label="Telefon biura w formularzu"
+            source={source("publicFormPhone")}
+            dirty={isDirty("publicFormPhone")}
+            description="Pokazywany w nagłówku, przy błędzie wysyłki („zadzwoń”) i w klauzuli. Puste = bez numeru."
+          >
+            <Input
+              id="company-public-phone"
+              data-testid="company-public-phone"
+              value={val("publicFormPhone")}
+              placeholder="np. 22 123 45 67"
+              onChange={(e) => setField("publicFormPhone", e.target.value)}
+            />
+          </Field>
+          <Field
+            id="company-public-privacy-email"
+            label="E-mail w sprawach danych osobowych"
+            source={source("publicFormPrivacyEmail")}
+            dirty={isDirty("publicFormPrivacyEmail")}
+            description="Adres, pod którym klient realizuje swoje prawa (dostęp, usunięcie danych)."
+          >
+            <Input
+              id="company-public-privacy-email"
+              data-testid="company-public-privacy-email"
+              value={val("publicFormPrivacyEmail")}
+              placeholder="np. dane@firma.pl"
+              onChange={(e) => setField("publicFormPrivacyEmail", e.target.value)}
+            />
+          </Field>
+          <Field
+            id="company-public-contact-email"
+            label="E-mail biura dla klientów"
+            source={source("publicFormContactEmail")}
+            dirty={isDirty("publicFormContactEmail")}
+            description="Pokazywany obok telefonu, gdy formularz chwilowo nie przyjmuje zgłoszeń („napisz: …”). Puste = e-mail w sprawach danych."
+          >
+            <Input
+              id="company-public-contact-email"
+              data-testid="company-public-contact-email"
+              value={val("publicFormContactEmail")}
+              placeholder="np. biuro@firma.pl"
+              onChange={(e) => setField("publicFormContactEmail", e.target.value)}
+            />
+          </Field>
+        </div>
+        <Field
+          id="company-public-rodo"
+          label="Treść klauzuli RODO (opcjonalnie)"
+          source={source("publicFormRodoClause")}
+          dirty={isDirty("publicFormRodoClause")}
+          description="Puste = treść domyślna (wzór art. 13 RODO — do przejrzenia przez prawnika; widać ją w formularzu pod „Pokaż pełną treść”). Znaczniki podstawiane automatycznie: {administrator}, {adres}, {nip}, {krs}, {email}, {telefon}, {kontakt}. Każda zmiana treści zmienia jej wersję zapisywaną przy zgłoszeniu."
+        >
+          <textarea
+            id="company-public-rodo"
+            data-testid="company-public-rodo"
+            className="min-h-[160px] w-full rounded-md border border-input bg-background px-3 py-2 text-sm"
+            value={val("publicFormRodoClause")}
+            maxLength={12000}
+            placeholder="Zostaw puste, aby używać treści domyślnej."
+            onChange={(e) => setField("publicFormRodoClause", e.target.value)}
+          />
+        </Field>
+        <a
+          href="/formularz/zlecenie"
+          target="_blank"
+          rel="noreferrer"
+          className="text-sm text-primary hover:underline"
+          data-testid="company-public-form-preview"
+        >
+          Otwórz formularz na stronie (podgląd)
+        </a>
+        {pfPreview && (
+          <div className="space-y-3" data-testid="company-public-form-status">
+            <div>
+              <button
+                type="button"
+                className="text-sm text-primary hover:underline"
+                onClick={() => setPfPreviewOpen((v) => !v)}
+                data-testid="company-public-rodo-preview-toggle"
+              >
+                {pfPreviewOpen ? "Ukryj podgląd klauzuli" : "Pokaż klauzulę z podstawionymi danymi"}
+              </button>
+              {pfPreviewOpen && (
+                <pre
+                  className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap rounded-md border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700"
+                  data-testid="company-public-rodo-preview"
+                >
+                  {pfPreview.rodo.text}
+                  {`\n\n(wersja treści ${pfPreview.rodo.version} — zapisywana przy zgłoszeniu)`}
+                </pre>
+              )}
+            </div>
+            <div className="rounded-md border border-slate-200 bg-white p-3 text-xs text-slate-600">
+              <p className="font-medium text-slate-700">
+                Limity formularza
+                {pfPreview.load.caution ? (
+                  <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-amber-800">podwyższona ostrożność</span>
+                ) : null}
+              </p>
+              <p className="mt-1">
+                {pfPreview.load.limits.perIpPerHour} zgłoszeń/h z jednego adresu; od {pfPreview.load.limits.cautionPerHour}/h
+                łącznie — podwyższona ostrożność (bez odmowy); twardy sufit {pfPreview.load.limits.hardPerHour}/h. Odmowa z limitu
+                podaje klientowi telefon i e-mail biura.
+              </p>
+              {pfPreview.warnings.length > 0 ? (
+                <ul className="mt-2 space-y-1" data-testid="company-public-form-warnings">
+                  {pfPreview.warnings.map((w, i) => (
+                    <li key={i} className="text-amber-800">
+                      <span className="text-slate-500">{w.at} UTC — </span>
+                      {w.summary}
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="mt-2 text-slate-500">Brak ostrzeżeń.</p>
+              )}
+            </div>
+          </div>
+        )}
       </SectionCard>
 
       <SectionCard
@@ -649,16 +861,15 @@ export function AdminCompany() {
               val("employerMarkupUop")
             )}`}
           >
-            <Input
+            <DecimalInput
               id="company-markup-uop"
               data-testid="company-markup-uop"
-              type="number"
-              step="0.01"
-              min="1"
-              max="3"
               className="tabular-nums"
+              min={1}
+              max={3}
+              empty={0}
               value={val("employerMarkupUop")}
-              onChange={(e) => setField("employerMarkupUop", parseFloat(e.target.value) || 0)}
+              onCommit={(v) => setField("employerMarkupUop", v ?? 0)}
             />
           </Field>
           <Field
@@ -670,16 +881,15 @@ export function AdminCompany() {
               val("employerMarkupZlecenieZua")
             )}`}
           >
-            <Input
+            <DecimalInput
               id="company-markup-zlecenie-zua"
               data-testid="company-markup-zlecenie-zua"
-              type="number"
-              step="0.01"
-              min="1"
-              max="3"
               className="tabular-nums"
+              min={1}
+              max={3}
+              empty={0}
               value={val("employerMarkupZlecenieZua")}
-              onChange={(e) => setField("employerMarkupZlecenieZua", parseFloat(e.target.value) || 0)}
+              onCommit={(v) => setField("employerMarkupZlecenieZua", v ?? 0)}
             />
           </Field>
           <Field
@@ -691,16 +901,15 @@ export function AdminCompany() {
               val("employerMarkupZlecenieZza")
             )}`}
           >
-            <Input
+            <DecimalInput
               id="company-markup-zlecenie-zza"
               data-testid="company-markup-zlecenie-zza"
-              type="number"
-              step="0.01"
-              min="1"
-              max="3"
               className="tabular-nums"
+              min={1}
+              max={3}
+              empty={0}
               value={val("employerMarkupZlecenieZza")}
-              onChange={(e) => setField("employerMarkupZlecenieZza", parseFloat(e.target.value) || 0)}
+              onCommit={(v) => setField("employerMarkupZlecenieZza", v ?? 0)}
             />
           </Field>
           <Field
@@ -712,16 +921,15 @@ export function AdminCompany() {
               val("employerMarkupOfficeDefault")
             )}`}
           >
-            <Input
+            <DecimalInput
               id="company-markup-office"
               data-testid="company-markup-office"
-              type="number"
-              step="0.01"
-              min="1"
-              max="3"
               className="tabular-nums"
+              min={1}
+              max={3}
+              empty={0}
               value={val("employerMarkupOfficeDefault")}
-              onChange={(e) => setField("employerMarkupOfficeDefault", parseFloat(e.target.value) || 0)}
+              onCommit={(v) => setField("employerMarkupOfficeDefault", v ?? 0)}
             />
           </Field>
         </div>
@@ -899,6 +1107,12 @@ export function AdminCompany() {
               <span className="text-muted-foreground">
                 ({dirtyCount} {dirtyCount === 1 ? "pole" : dirtyCount < 5 ? "pola" : "pól"})
               </span>
+              {/* Retest runda 2 (R2): zapis innych ustawień nie przechodzi „bez przypomnienia” o administratorze danych. */}
+              {pfPreview?.savedController?.warning && !isDirty("publicFormControllerCompany") && (
+                <span className="ml-2 text-amber-700 dark:text-amber-400" data-testid="company-save-bar-controller-warning">
+                  Uwaga: administrator danych formularza wymaga ponownego wyboru.
+                </span>
+              )}
             </div>
             <div className="flex gap-2">
               <Button type="button" variant="ghost" onClick={() => setDraft({})} disabled={saving}>

@@ -109,6 +109,7 @@ import {
   MONTH_NAMES,
   NUM_FIELD_ERROR,
 } from "./shared";
+import { ambiguousAmountError } from "@/lib/ambiguousAmount";
 
 const EDIT_MODE_KEY = "kadry:wynagrodzenia:tryb-edycji";
 /**
@@ -1023,6 +1024,12 @@ export function PayrollTab({
       setError(k, NUM_FIELD_ERROR);
       return;
     }
+    // Wszystkie pola wypłaty to kwoty/stawki w zł — „1.500” (1500 czy 1,50?) to błąd komórki (R6).
+    const ambiguous = ambiguousAmountError(value);
+    if (ambiguous) {
+      setError(k, ambiguous);
+      return;
+    }
     const before = numToField(fieldToNum(payrollCellValue(r, field)));
     const after = numToField(fieldToNum(value));
     if (before === after) {
@@ -1063,6 +1070,12 @@ export function PayrollTab({
     const k = key(-r.id, field);
     if (!isNumFieldValid(value)) {
       setError(k, NUM_FIELD_ERROR);
+      return;
+    }
+    // Kwoty i stawka biura — R6; „Godziny do rozliczenia” to ilość (bez reguły).
+    const ambiguous = field === "hoursForAccounting" ? null : ambiguousAmountError(value);
+    if (ambiguous) {
+      setError(k, ambiguous);
       return;
     }
     const before = numToField(fieldToNum(officeCellValue(r, field)));

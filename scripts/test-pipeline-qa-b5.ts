@@ -400,6 +400,11 @@ try {
   // W5 — estimatedMonthly = wygrana kwota; KPI „Wygrane”
   // =========================================================================
   const statsBefore = await OFFICE("GET", `/leads/stats/pipeline?from=${today}`);
+  // W5e porównuje kolumnę „wygrany” PRZED i PO wygranej: suma bezwzględna zależy od stanu bazy (wygrane z innych
+  // skryptów w tym samym przebiegu `test-on-copy` — jedna kopia na wywołanie — zaniżały ją, np. faza3-review → 177).
+  const wonColOf = (b: { data?: { columns?: Array<{ stage: string; monthly: number }> } }) =>
+    b.data?.columns?.find((c) => c.stage === "wygrany");
+  const boardBefore = await OFFICE("GET", `/leads/board`);
   const l5 = await A("POST", "/leads", newLeadBody("Wygrana z GI", freshNip(), { address: "ul. Gi 1", city: "Płock", lat: 52.5, lng: 19.7, services: ["kamery", "gi"], estimatedMonthly: 100 }));
   const of5 = offerWith(l5.data.id, [
     { category: "cctv", items: [{ name: "Kamera IP", qty: 6 }, { name: "Abonament monitoring", monthly: 450 }] },
@@ -416,8 +421,14 @@ try {
   const statsAfter2 = await OFFICE("GET", `/leads/stats/pipeline?from=${today}`);
   ok("W5d: KPI liczy kwotę zlecenia, nie szacunek szansy", statsAfter2.data?.won?.monthly === statsAfter.data?.won?.monthly, { a: statsAfter.data?.won, b: statsAfter2.data?.won });
   const board = await OFFICE("GET", `/leads/board`);
-  const wonCol = board.data?.columns?.find((c: { stage: string }) => c.stage === "wygrany");
-  ok("W5e: kanban: kolumna „wygrany” sumuje kwotę zlecenia", wonCol && wonCol.monthly >= 720, wonCol?.monthly);
+  const wonColBefore = wonColOf(boardBefore);
+  const wonCol = wonColOf(board);
+  const wonColDelta = wonCol && wonColBefore ? wonCol.monthly - wonColBefore.monthly : NaN;
+  ok(
+    "W5e: kanban: kolumna „wygrany” rośnie o kwotę zlecenia (720, nie szacunek 100)",
+    Math.abs(wonColDelta - 720) < 0.01,
+    { wonColDelta, before: wonColBefore?.monthly, after: wonCol?.monthly }
+  );
 
   // =========================================================================
   // D10 — linie GI/OFI w GET /orders/:id

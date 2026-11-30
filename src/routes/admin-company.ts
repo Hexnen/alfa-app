@@ -8,7 +8,7 @@
  */
 import { Hono } from "hono";
 import { db, schema } from "../db/index.js";
-import { and, eq } from "drizzle-orm";
+import { and, asc, desc, eq } from "drizzle-orm";
 import { requireAdmin, getUser } from "../middleware/auth.js";
 import { logActivity } from "../lib/activity-log.js";
 import { deleteSetting, getSetting, setSetting } from "../lib/settings.js";
@@ -27,6 +27,15 @@ import {
 } from "../lib/company-config.js";
 import { distanceForObject, geocode, isGeoError } from "../lib/geo.js";
 import { plMoney, plNum, resolveKmRate } from "../lib/realization-autofill.js";
+import {
+  CONTROLLER_SNAPSHOT_KEY,
+  findControllerCompany,
+  publicFormCompany,
+  publicFormRodo,
+  resolveControllerSetting,
+  snapshotOf,
+} from "../lib/public-form-rodo.js";
+import { publicIntakeLoad } from "./public.js";
 
 const app = new Hono();
 app.use("*", requireAdmin);
@@ -45,7 +54,11 @@ function settingsPayload() {
   };
 }
 
-app.get("/settings", (c) => c.json({ success: true, data: settingsPayload() }));
+app.get("/settings", (c) => {
+  // Retest runda 2 (R2): stary zapis administratora danych (skrót spółki) → id, zanim panel pokaże listę wyboru.
+  resolveControllerSetting();
+  return c.json({ success: true, data: settingsPayload() });
+});
 
 type Op = {
   dbKey: string;
@@ -72,6 +85,9 @@ app.put("/settings", async (c) => {
 
   const errors: string[] = [];
   const ops: Op[] = [];
+  /** Retest runda 2 (R2): migawka danych wybranego administratora (zapisywana razem z wyborem). */
+  let controllerSnapshot: string | null = null;
+  resolveControllerSetting();
   const before = getCompanyConfig();
 
   for (const name of COMPANY_FIELD_NAMES) {
@@ -100,7 +116,24 @@ app.put("/settings", async (c) => {
     if (def.type === "stringArray" && Array.isArray(raw)) {
       val = raw.filter((x) => typeof x === "string" && x.trim()).map((x) => (x as string).trim());
     }
-    const err = def.validate(val);
+    let err = def.validate(val);
+    /*
+     * Retest P5: spółka-administrator danych musi istnieć w kartotece Spółek — literówka była zapisywana, a klauzula
+     * po cichu brała inną spółkę. Panel daje listę wyboru; tu bramka dla API.
+     * Retest runda 2 (R2): zapisujemy ID spółki (trwały identyfikator), nie skrót — skrót z API (stary klient) jest
+     * zamieniany na id. Przy wyborze zapisujemy też migawkę danych administratora (klauzula przeżyje usunięcie spółki).
+     */
+    if (!err && name === "publicFormControllerCompany" && typeof val === "string" && val.trim() !== "") {
+      const ref = val.trim();
+      const co = findControllerCompany(ref);
+      if (!co) err = `${def.label}: nie ma spółki „${ref}” w kartotece Spółek — wybierz spółkę z listy`;
+      else if (!co.nip || !co.nip.trim()) err = `${def.label}: spółka „${co.name}” nie ma NIP-u w kartotece Spółek — administrator danych w klauzuli musi mieć NIP i adres`;
+      else if (!co.active) err = `${def.label}: spółka „${co.name}” jest nieaktywna — wybierz aktywną spółkę`;
+      else {
+        val = String(co.id);
+        controllerSnapshot = JSON.stringify(snapshotOf(co));
+      }
+    }
     if (err) {
       errors.push(err);
       continue;
@@ -121,6 +154,9 @@ app.put("/settings", async (c) => {
   if (errors.length) return c.json({ success: false, error: errors.join("; ") }, 400);
 
   db.transaction((tx) => {
+    if (controllerSnapshot && ops.some((o) => o.dbKey === COMPANY_FIELDS.publicFormControllerCompany.dbKey && o.value !== null)) {
+      setSetting(CONTROLLER_SNAPSHOT_KEY, controllerSnapshot, user.id, tx);
+    }
     for (const op of ops) {
       if (op.value === null) deleteSetting(op.dbKey, tx);
       else setSetting(op.dbKey, op.value, user.id, tx);
@@ -138,6 +174,71 @@ app.put("/settings", async (c) => {
   });
 
   return c.json({ success: true, data: settingsPayload() });
+});
+
+// ---------------------------------------------------------------------------
+// Formularz zgłoszeń na stronie — lista spółek, podgląd klauzuli, ostrzeżenia (retest P3/P5)
+// ---------------------------------------------------------------------------
+
+/**
+ * POST /public-form-preview { controller?, phone?, privacyEmail?, contactEmail?, clause? } — podgląd klauzuli RODO
+ * i nagłówka z podstawionymi danymi (także niezapisanymi z panelu), lista spółek do wyboru administratora,
+ * stan obciążenia formularza i ostatnie ostrzeżenia (`activity_log`, `entity_type = public_form`).
+ */
+app.post("/public-form-preview", async (c) => {
+  const body = ((await c.req.json().catch(() => ({}))) ?? {}) as Record<string, unknown>;
+  const str = (v: unknown) => (typeof v === "string" ? v.slice(0, 12000) : undefined);
+  const over = {
+    controller: str(body.controller),
+    phone: str(body.phone),
+    privacyEmail: str(body.privacyEmail),
+    contactEmail: str(body.contactEmail),
+    clause: str(body.clause),
+  };
+  const company = publicFormCompany(over);
+  const rodo = publicFormRodo(company, over.clause);
+  // Retest runda 2 (R2): stan ZAPISANEGO ustawienia (pasek ostrzeżeń w panelu), niezależnie od szkicu w podglądzie.
+  const saved = over.controller === undefined ? company : publicFormCompany();
+  const companies = db
+    .select({ id: schema.companies.id, name: schema.companies.name, fullName: schema.companies.fullName, nip: schema.companies.nip, active: schema.companies.active })
+    .from(schema.companies)
+    .orderBy(asc(schema.companies.name))
+    .all();
+  const warnings = db
+    .select({ at: schema.activityLog.createdAt, kind: schema.activityLog.field, summary: schema.activityLog.summary })
+    .from(schema.activityLog)
+    .where(eq(schema.activityLog.entityType, "public_form"))
+    .orderBy(desc(schema.activityLog.id))
+    .limit(10)
+    .all();
+  return c.json({
+    success: true,
+    data: {
+      companies,
+      controller: {
+        requested: (over.controller ?? getCompanyConfig().values.publicFormControllerCompany).trim(),
+        matched: company.controllerMatched,
+        name: company.controllerName,
+        id: company.controllerId,
+        status: company.controllerStatus,
+        warning: company.controllerWarning,
+        legalName: company.legalName,
+        address: company.address,
+        nip: company.nip,
+        krs: company.krs,
+      },
+      savedController: { status: saved.controllerStatus, warning: saved.controllerWarning, id: saved.controllerId },
+      // Retest runda 2 (R6): bez telefonu i e-maila klient przy odmowie z limitu nie ma żadnej drogi kontaktu.
+      contactWarning:
+        !company.phone && !company.contactEmail
+          ? "Nie ustawiono telefonu ani e-maila biura — klient, którego formularz chwilowo odrzuci (limit), nie zobaczy żadnego kontaktu. Uzupełnij „Telefon biura w formularzu” albo „E-mail biura dla klientów”."
+          : null,
+      header: { name: company.displayName, phone: company.phone || null, email: company.contactEmail || null },
+      rodo,
+      load: publicIntakeLoad(),
+      warnings,
+    },
+  });
 });
 
 // ---------------------------------------------------------------------------

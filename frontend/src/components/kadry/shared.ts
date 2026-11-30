@@ -4,6 +4,8 @@
 // i siatka godzin — trzy kopie tych samych funkcji rozjeżdżały się w zapisie
 // liczb (przecinek vs kropka) i w zaokrągleniach.
 
+import { numberFromText } from "../../lib/ambiguousAmount";
+
 const pln = new Intl.NumberFormat("pl-PL", {
   style: "currency",
   currency: "PLN",
@@ -31,27 +33,12 @@ export type NumVal = number | string | null | undefined;
 export const numToField = (v: NumVal) =>
   v == null ? "" : String(v).replace(".", ",");
 
-/**
- * Liczba PO normalizacji: opcjonalny minus, cyfry, opcjonalna część dziesiętna.
- * Lustro `DECIMAL_RE` z backendu (src/routes/hr.ts) — front nie ma prawa uznać
- * za liczbę czegoś, czego backend by odrzucił.
+/*
+ * Normalizacja tekstu liczby (spacje/NBSP jako separator tysięcy, przecinek dziesiętny, „zł” na brzegach,
+ * „1.500,00” jako tysiące) żyje w `lib/ambiguousAmount.ts` razem z regułą R6 — jedna definicja, ta sama co
+ * backend (`decimalFromText` w src/lib/money.ts), sprawdzana wspólną tabelą w scripts/test-amount-rule.ts.
+ * Front nie ma prawa uznać za liczbę czegoś, czego backend by odrzucił.
  */
-const DECIMAL_RE = /^-?\d+(\.\d+)?$/;
-
-/**
- * Tekst z pola → kanoniczny zapis liczby. Usuwa separatory tysięcy (spacja
- * zwykła, NBSP, wąska NBSP) i dopisek waluty, zamienia przecinek dziesiętny
- * na kropkę. NICZEGO nie zgaduje: co po normalizacji nie jest liczbą, zostaje
- * niepoprawne.
- */
-const normalizeNumText = (v: string): string =>
-  v
-    // `\s` w JS obejmuje TAKŻE NBSP (U+00A0) i wąską spację (U+202F) — a to
-    // one przyjeżdżają z Excela jako separator tysięcy.
-    .replace(/\s/g, "")
-    .replace(/zł/gi, "")
-    .replace(",", ".");
-
 /** Komunikat pod komórką/polem z niepoprawną liczbą — jedno brzmienie w całym module. */
 export const NUM_FIELD_ERROR = "Nieprawidłowa liczba";
 
@@ -64,7 +51,7 @@ export const NUM_FIELD_ERROR = "Nieprawidłowa liczba";
  */
 export const isNumFieldValid = (v: string): boolean => {
   const t = v.trim();
-  return t === "" || DECIMAL_RE.test(normalizeNumText(t));
+  return t === "" || numberFromText(t) != null;
 };
 
 /**
@@ -77,10 +64,7 @@ export const isNumFieldValid = (v: string): boolean => {
  * zapisem — samo `null` nie odróżnia pustego pola od błędu.
  */
 export const fieldToNum = (v: string): number | null => {
-  const t = v.trim();
-  if (t === "") return null;
-  const n = normalizeNumText(t);
-  return DECIMAL_RE.test(n) ? Number(n) : null;
+  return numberFromText(v);
 };
 
 // --- dopasowanie po nazwisku (wklejki z arkusza) ---

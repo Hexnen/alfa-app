@@ -113,6 +113,7 @@ import {
   type Quote,
   type QuoteInput,
 } from "@/lib/api";
+import { filterNumber } from "@/lib/numberField";
 
 const MONTH_NAMES = [
   "Styczeń",
@@ -143,11 +144,11 @@ const MONTH_NAMES = [
 /** Wartość w selekcie oznaczająca „wiersze bez przypisania” (wykonawca, obiekt). */
 const NONE = "none";
 
-/** Kwota z pola tekstowego — przecinek jak kropka, śmieci traktujemy jak brak filtra. */
-function parseAmount(raw: string): number | undefined {
-  const n = parseFloat(raw.replace(",", "."));
-  return Number.isFinite(n) ? n : undefined;
-}
+/**
+ * Kwota z pola FILTRA — wspólny parser `filterNumber`: przecinek i spacje („1 234,56”, dawniej 1), śmieci = brak
+ * filtra. Bez R6 — filtr niczego nie zapisuje (kwoty-reguła 2026-11-30).
+ */
+const parseAmount = (raw: string): number | undefined => filterNumber(raw);
 
 /** Data z bazy na liczbę do porównań; brak lub śmieć = wartość pusta (NULLS LAST). */
 function parseDate(raw: string | null | undefined): number | null {

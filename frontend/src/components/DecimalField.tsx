@@ -28,6 +28,8 @@ interface DecimalFieldProps {
   variant?: "app" | "plain";
   "data-testid"?: string;
   "aria-label"?: string;
+  /** Podpowiedź po najechaniu (np. czemu pole jest zablokowane). */
+  title?: string;
 }
 
 export function DecimalField({

@@ -1,6 +1,7 @@
 // Wydruk wyceny usług serwisowych w brandzie Alfa Group — układ wg wzoru
 // "20260610 wycena" (Obiekt/Adres/Data + tabela pozycji + Razem netto).
 import type { Quote, QuoteItem } from "./api";
+import { fieldToNum } from "@/components/kadry/shared";
 
 const esc = (s: string | null | undefined) =>
   (s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
@@ -13,10 +14,8 @@ const pln = new Intl.NumberFormat("pl-PL", {
   currency: "PLN",
 });
 
-const num = (v: string) => {
-  const n = parseFloat((v || "").replace(",", "."));
-  return Number.isFinite(n) ? n : 0;
-};
+/** Tekst pozycji → liczba wspólnym parserem („1 234,56” to 1234,56, nie 1 — kwoty-reguła 2026-11-30); śmieci → 0. */
+const num = (v: string) => fieldToNum(v || "") ?? 0;
 
 export function printQuote(q: Quote) {
   const items: QuoteItem[] = q.items.filter(

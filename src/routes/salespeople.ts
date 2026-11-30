@@ -3,6 +3,7 @@ import { db, schema } from "../db/index.js";
 import { and, asc, eq, ne, or, sql } from "drizzle-orm";
 import type { ApiResponse } from "../types/index.js";
 import type { NewSalesperson } from "../db/schema.js";
+import { ambiguousAmountError, decimalFromText } from "../lib/money.js";
 
 const app = new Hono();
 
@@ -21,14 +22,17 @@ const app = new Hono();
 /** Wartownik dla kwoty, której nie da się sparsować — odróżnia śmieć od pustego pola. */
 const INVALID = Symbol("invalid-amount");
 
-/** Kwota z formularza: brak / pusty string → null (nieuzupełnione), śmieć → INVALID. */
+/**
+ * Liczba z formularza: brak / pusty string → null (nieuzupełnione), śmieć → INVALID. Wspólny parser
+ * (`decimalFromText`, kwoty-reguła 2026-11-30): „1 234,56” to 1234,56 (dawniej śmieć), „0x10” — śmieć (dawniej 16).
+ * Służy kwocie (koszt) i procentowi (prowizja) — R6 dokłada wołający tylko przy kwocie.
+ */
 function parseAmount(raw: unknown): number | null | typeof INVALID {
   if (raw === undefined || raw === null) return null;
   if (typeof raw === "number") return Number.isFinite(raw) ? raw : INVALID;
   if (typeof raw !== "string") return INVALID;
-  const trimmed = raw.trim();
-  if (trimmed === "") return null;
-  const n = Number(trimmed.replace(",", "."));
+  if (raw.trim() === "") return null;
+  const n = decimalFromText(raw);
   return Number.isFinite(n) ? n : INVALID;
 }
 
@@ -88,6 +92,8 @@ function parseBody(body: Record<string, unknown>): {
 
   // Kwoty rozdzielamy na „nieuzupełnione" (null) i „wpisane" — null to nie zero,
   // bo handlowiec bez wpisanego kosztu nie jest handlowcem darmowym.
+  const ambiguousCost = ambiguousAmountError(body.monthlyCost, "Koszt miesięczny");
+  if (ambiguousCost) return { error: ambiguousCost };
   const monthlyCost = parseAmount(body.monthlyCost);
   if (monthlyCost === INVALID) return { error: "Koszt miesięczny musi być liczbą" };
   if (monthlyCost !== null && monthlyCost < 0) {

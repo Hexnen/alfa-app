@@ -49,6 +49,14 @@ export function numberFieldError(text: string | null | undefined, rules: Decimal
   return r.ok ? null : r.error;
 }
 
+/**
+ * Komunikat pola z etykietą: „Wartość umowy: niejednoznaczne „1.500” — …” (mała litera po dwukropku — K7, retest
+ * 2026-11-30; dawniej „Wartość umowy: Niejednoznaczne …”). Brzmienie jak komunikaty backendu.
+ */
+export function labeledFieldError(label: string, message: string): string {
+  return `${label}: ${message.charAt(0).toLocaleLowerCase("pl")}${message.slice(1)}`;
+}
+
 /** Wartość pola do payloadu: liczba albo `undefined` (puste lub niepoprawne — sprawdź `numberFieldError` przed wysyłką). */
 export function numberFieldValue(text: string | null | undefined): number | undefined {
   return fieldToNum(text ?? "") ?? undefined;
@@ -66,4 +74,22 @@ export function numberToField(v: number | null | undefined): string {
 export function numericTextToField(v: string | null | undefined): string {
   const t = (v ?? "").trim();
   return /^-?\d+(\.\d+)?$/.test(t) ? numberToField(Number(t)) : v ?? "";
+}
+
+/**
+ * Wartość pola wg reguł: liczba / `null` (puste, gdy `empty: "null"`) albo `undefined`, gdy wpis jest błędny
+ * (komunikat: `numberFieldError`). Dla pól, które zapisują liczbę na bieżąco (arkusz wygranej, karta szansy,
+ * kartoteki) — błędny wpis nie zmienia wartości, zamiast stać się cichym zerem albo ucięciem z `parseFloat`.
+ */
+export function parseDecimalFieldValue(text: string | null | undefined, rules: DecimalRules): number | null | undefined {
+  const r = parseDecimalField(text ?? "", rules);
+  return r.ok ? r.value : undefined;
+}
+
+/**
+ * Filtr listy „od–do” (nie zapis): przecinek i spacje jak w polach, bez R6 („1.500” w filtrze czyta się jak 1,5 —
+ * filtr niczego nie zapisuje). Puste albo śmieci → `undefined` = bez ograniczenia (jak dotąd przy `parseFloat` → NaN).
+ */
+export function filterNumber(text: string | null | undefined): number | undefined {
+  return fieldToNum(text ?? "") ?? undefined;
 }

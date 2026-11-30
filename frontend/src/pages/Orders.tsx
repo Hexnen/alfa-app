@@ -54,6 +54,7 @@ import {
   Building2,
   User,
   ExternalLink,
+  Link2,
   ArrowDown,
   ArrowUp,
   ChevronsUpDown,
@@ -67,6 +68,7 @@ import type {
   SalespersonCatalogEntry,
 } from "@/lib/api";
 import {
+  getOrder,
   getOrders,
   getContractorCatalog,
   getSalespeopleCatalog,
@@ -394,6 +396,36 @@ export function Orders() {
     setEditingOrder(null);
   };
 
+  /*
+   * Retest P1/P7: karta zlecenia ma „Edytuj” — przechodzi tu ze stanem `{ editOrderId }` i otwieramy edycję od razu
+   * (świeże zlecenie z API, żeby `updatedAt` było aktualne). Stan czyścimy, by odświeżenie nie otwierało go ponownie.
+   */
+  const editOrderId = (location.state as { editOrderId?: number } | null)?.editOrderId;
+  useEffect(() => {
+    if (!editOrderId || !editable) return;
+    navigate(location.pathname, { replace: true, state: null });
+    getOrder(editOrderId)
+      .then((res) => {
+        if (res.data) {
+          setEditingOrder(res.data);
+          setIsFormOpen(true);
+        }
+      })
+      .catch(() => undefined);
+  }, [editOrderId, editable, navigate, location.pathname]);
+
+  // Retest P6: link do formularza DLA KLIENTA (publiczny) — do skopiowania i wysłania klientowi.
+  const [linkCopied, setLinkCopied] = useState<string | null>(null);
+  const copyClientFormLink = async () => {
+    const url = `${window.location.origin}/formularz/zlecenie`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setLinkCopied(`Skopiowano: ${url}`);
+    } catch {
+      setLinkCopied(`Skopiuj ręcznie: ${url}`);
+    }
+  };
+
   const getStatusBadge = (status: string) => {
     const statusInfo = orderStatuses.find((s) => s.value === status);
     if (!statusInfo || statusInfo.value === "all") {
@@ -421,13 +453,28 @@ export function Orders() {
       {activeTab === "formularz" ? (
         editable ? (
           <div className="space-y-4">
-            <div className="flex justify-end">
+            {/*
+              Retest P6: przycisk od lipca 2026 otwierał pełną ankietę z kwotami (dawny /formularz/zlecenie). Po przebudowie
+              ten adres to formularz DLA KLIENTA — więc pełny ekran prowadzi do formularza wewnętrznego (za logowaniem,
+              z kwotami, bez limitów antyspamowych), a link dla klienta jest osobno, do skopiowania.
+            */}
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              {linkCopied && (
+                <span className="text-xs text-slate-500" data-testid="orders-client-form-link-note">
+                  {linkCopied}
+                </span>
+              )}
+              <Button variant="outline" onClick={copyClientFormLink} data-testid="orders-client-form-link">
+                <Link2 className="w-4 h-4 mr-2" />
+                Formularz dla klienta — skopiuj link
+              </Button>
               <Button
                 variant="outline"
-                onClick={() => window.open("/formularz/zlecenie", "_blank")}
+                onClick={() => window.open("/orders/formularz/pelny-ekran", "_blank")}
+                data-testid="orders-fullscreen-form"
               >
                 <ExternalLink className="w-4 h-4 mr-2" />
-                Otwórz samodzielny formularz
+                Otwórz formularz na pełnym ekranie
               </Button>
             </div>
             <OrderIntakeForm onCreated={fetchOrders} />
@@ -660,6 +707,26 @@ export function Orders() {
                         {order.orderNumber}
                       </span>
                     </div>
+                    {/* Formularz publiczny 2026-11-30: zgłoszenie klienta ze strony — kwoty uzupełnia biuro. */}
+                    {/* Retest P7: „do uzupełnienia” tylko, dopóki biuro nie wpisało kwot; potem samo „Od klienta”. */}
+                    {order.publicIntake && (
+                      <span
+                        className={cn(
+                          "mt-1 inline-block rounded px-1.5 py-0.5 text-[11px] font-medium",
+                          order.monthlyAmount == null && order.rentalAmount == null
+                            ? "bg-amber-100 text-amber-800"
+                            : "bg-slate-100 text-slate-600"
+                        )}
+                        data-testid="zlecenia-public-intake"
+                        title={
+                          order.monthlyAmount == null && order.rentalAmount == null
+                            ? "Zgłoszenie klienta z formularza na stronie — kwoty i warunki uzupełnia biuro"
+                            : "Zgłoszenie klienta z formularza na stronie — kwoty uzupełnione przez biuro"
+                        }
+                      >
+                        {order.monthlyAmount == null && order.rentalAmount == null ? "Od klienta — do uzupełnienia" : "Od klienta"}
+                      </span>
+                    )}
                   </TableCell>
                   <TableCell>{getStatusBadge(order.status)}</TableCell>
                   <TableCell>
@@ -698,7 +765,7 @@ export function Orders() {
                         </span>
                       </div>
                       <div className="text-xs text-slate-500">
-                        NIP: {order.payerNip}
+                        {order.payerNip ? `NIP: ${order.payerNip}` : "osoba prywatna"}
                       </div>
                     </div>
                   </TableCell>

@@ -81,6 +81,7 @@ import { fmtRelative, fmtTimestamp, pillClass } from "@/lib/calendar-labels";
 import { priceAgeLabel, priceAgeLevel } from "@/lib/price-age";
 import { tip } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
+import { filterNumber } from "@/lib/numberField";
 
 const alertError = (err: unknown, fallback: string) =>
   window.alert(err instanceof Error ? err.message : fallback);
@@ -156,11 +157,11 @@ type FreshMode = "all" | "7" | "30" | "90";
 /** Wartość w selekcie oznaczająca „bez wpisanej wartości” (kategoria, producent). */
 const NONE = "__none__";
 
-/** Liczba z pola tekstowego — przecinek jak kropka, śmieci traktujemy jak brak filtra. */
-function parseAmount(raw: string): number | undefined {
-  const n = parseFloat(raw.replace(",", "."));
-  return Number.isFinite(n) ? n : undefined;
-}
+/**
+ * Liczba z pola FILTRA — wspólny parser `filterNumber`: przecinek i spacje („1 234,56”, dawniej 1), śmieci = brak
+ * filtra. Bez R6 — filtr niczego nie zapisuje (kwoty-reguła 2026-11-30).
+ */
+const parseAmount = (raw: string): number | undefined => filterNumber(raw);
 
 /** Data z bazy na liczbę do porównań; brak lub śmieć = wartość pusta (NULLS LAST). */
 function parseDate(raw: string | null | undefined): number | null {

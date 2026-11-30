@@ -12,6 +12,7 @@ import offersRoutes from "../src/routes/offers.js";
 import objectsRoutes from "../src/routes/objects.js";
 import analyticsRoutes from "../src/routes/analytics.js";
 import publicRoutes from "../src/routes/public.js";
+import { issueFormToken } from "../src/lib/public-intake-guard.js";
 import leadProjectsRoutes from "../src/routes/lead-projects.js";
 import { tabPermissionGuard } from "../src/middleware/auth.js";
 import { validateNIP } from "../src/utils/nip.js";
@@ -269,6 +270,13 @@ async function main() {
       ["monthlyGi: 1e12", { monthlyGi: 1e12 }],
       ["monthlyRental: \"x\"", { monthlyRental: "x" }],
       ["monthlyCost: -5", { monthlyCost: -5 }],
+      // Kwoty-reguła 2026-11-30 (R6): „1.500” w kwocie — 1500 czy 1,50? Dawniej cicho 1,5 zł.
+      ["monthlyZdw: \"1.500\" (R6)", { monthlyZdw: "1.500" }],
+      ["setupCost: \"12.000\" (R6)", { setupCost: "12.000" }],
+      // K2 (retest 2026-11-30): waluta zdejmowana PRZED regułą — „1.500 zł” było cichą 1,5.
+      ["monthlyCost: \"1.500 zł\" (R6, K2)", { monthlyCost: "1.500 zł" }],
+      ["monthlyZdw: \"zł 12.000\" (R6, K2)", { monthlyZdw: "zł 12.000" }],
+      ["monthlyRental: \"0x10\"", { monthlyRental: "0x10" }],
     ];
     for (const [label, body] of bad) {
       const r = await call("PUT", `/objects/${o.id}`, body);
@@ -277,6 +285,12 @@ async function main() {
     const post = await call("POST", "/objects", { name: `${PREFIX} I8 nowy`, installationType: "new", contractorId: ctr.id, monthlyZdw: -100 });
     ok("I8: POST {monthlyZdw: -100} → 400", post.status === 400 && post.code === "INVALID_AMOUNT", post);
     ok("I8: obiekt po odrzuconych zapisach bez zmian (ZDW 200)", objRow(o.id).monthlyZdw === 200, objRow(o.id).monthlyZdw);
+    {
+      const amb = await call("PUT", `/objects/${o.id}`, { monthlyZdw: "1.500" });
+      ok("R6: komunikat wskazuje pole i obie możliwości", /Abonament ZDW: niejednoznaczne „1\.500” — wpisz 1500 albo 1,50/.test(amb.error ?? ""), amb);
+      const spaced = await call("PUT", `/objects/${o.id}`, { monthlyCost: "1 234,56" });
+      ok("R6: koszt „1 234,56” → 200 i 1234,56 (spacja tysięcy, przecinek)", spaced.status === 200 && objRow(o.id).monthlyCost === 1234.56, [spaced.status, spaced.error, objRow(o.id).monthlyCost]);
+    }
     const good = await call("PUT", `/objects/${o.id}`, { monthlyZdw: "300.50", monthlyRental: 40, monthlyCost: "" });
     const row = objRow(o.id);
     ok("I8: legalna ścieżka — kwota tekstem liczbowym → liczba 300.5, dzierżawa 40", good.status === 200 && row.monthlyZdw === 300.5 && row.monthlyRental === 40 && row.monthlyCost === null, [good.status, good.error, row.monthlyZdw, row.monthlyRental]);
@@ -406,15 +420,25 @@ async function main() {
       monthlyAmount: 300,
       contactPerson: "Jan Test",
       contactPhone: "600100200",
+      // Formularz publiczny 2026-11-30: znacznik antyspamowy („sprzed minuty”) i potwierdzenie klauzuli RODO.
+      formToken: issueFormToken(Date.now() - 60_000),
+      rodoConsent: true,
       ...extra,
     });
-    const gi = await call("POST", "/public/order-intake", body({ objectServices: [{ service: "gi", startDate: today }, { service: "kamery", startDate: today, cameraCount: 2 }] }));
-    ok("I10: usługa GI w zgłoszeniu publicznym → 400 PUBLIC_SERVICE_NOT_ALLOWED", gi.status === 400 && gi.code === "PUBLIC_SERVICE_NOT_ALLOWED", gi);
-    const old = await call("POST", "/public/order-intake", body({ objectServices: [{ service: "kamery", startDate: "2020-01-01", cameraCount: 2 }] }));
-    ok("I10: start okresu 2020-01-01 → 400 PUBLIC_DATE_OUT_OF_RANGE", old.status === 400 && old.code === "PUBLIC_DATE_OUT_OF_RANGE", old);
+    /*
+     * Formularz publiczny 2026-11-30 (D3): `objectServices` z body to pole WEWNĘTRZNE — publiczny endpoint je
+     * ignoruje i buduje okresy wyłącznie z odpowiedzi (kamery, wideorecepcja). Intencja I10 („anonim nie zakłada
+     * GI/OFI i nie cofa startu”) zostaje: GI z body nie trafia do obiektu, start sprzed 30 dni → 400.
+     */
+    const gi = await call("POST", "/public/order-intake", body({ isCameraInstallation: true, cameraCount: 2, serviceStartDate: today, objectServices: [{ service: "gi", startDate: today }, { service: "kamery", startDate: today, cameraCount: 2 }] }));
+    const giOrder = gi.data?.orderNumber ? db.select().from(schema.orders).where(eq(schema.orders.orderNumber, gi.data.orderNumber)).get() : undefined;
+    const giPeriods = giOrder?.objectId ? db.select().from(schema.objectServices).where(eq(schema.objectServices.objectId, giOrder.objectId)).all() : [];
+    ok("I10: usługa GI w okresach z body → zignorowana (201, obiekt bez okresu GI, tylko kamery)", gi.status === 201 && giPeriods.length === 1 && giPeriods[0].service === "kamery", { gi, giPeriods });
+    const old = await call("POST", "/public/order-intake", body({ isCameraInstallation: true, cameraCount: 2, serviceStartDate: "2020-01-01" }));
+    ok("I10: start usługi 2020-01-01 → 400 (zakres dat)", old.status === 400, old);
     const oldHead = await call("POST", "/public/order-intake", body({ serviceStartDate: isoPlusDays(today, -60), isCameraInstallation: true, cameraCount: 2 }));
     ok("I10: serviceStartDate 60 dni wstecz → 400", oldHead.status === 400 && oldHead.code === "PUBLIC_DATE_OUT_OF_RANGE", oldHead);
-    const okRes = await call("POST", "/public/order-intake", body({ serviceStartDate: isoPlusDays(today, -7), objectServices: [{ service: "kamery", startDate: isoPlusDays(today, -7), cameraCount: 2 }, { service: "wideorecepcja", startDate: today }] }));
+    const okRes = await call("POST", "/public/order-intake", body({ serviceStartDate: isoPlusDays(today, -7), isCameraInstallation: true, cameraCount: 2, videoReception: true }));
     ok("I10: legalna ścieżka — kamery tydzień wstecz + wideorecepcja → 201", okRes.status === 201, okRes);
   }
 

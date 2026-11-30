@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  commaDecimalCoords,
   isDirectInput,
   parseCoords,
   resolveMapsLink,
@@ -41,6 +42,11 @@ export interface LocationPickerProps {
   initialAddress?: string;
   /** "light" fits the slate/indigo internal card, "dark" the blue public form. */
   variant?: "light" | "dark";
+  /**
+   * Retest 2026-11-30 runda 2 (R3): rozpoznawaj też współrzędne z przecinkiem dziesiętnym („52,2297 21,0122”).
+   * Tylko formularz publiczny — domyślnie wyłączone (formularze wewnętrzne bez zmian zachowania).
+   */
+  acceptCommaDecimals?: boolean;
 }
 
 export function LocationPicker({
@@ -49,7 +55,10 @@ export function LocationPicker({
   onAddress,
   initialAddress,
   variant = "light",
+  acceptCommaDecimals = false,
 }: LocationPickerProps) {
+  /** „52,2297 21,0122” → „52.2297, 21.0122” (tylko z `acceptCommaDecimals`). */
+  const norm = (v: string) => (acceptCommaDecimals && commaDecimalCoords(v)) || v;
   const mapElRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<any>(null);
   const markerRef = useRef<any>(null);
@@ -301,7 +310,7 @@ export function LocationPicker({
     if (debounceRef.current) window.clearTimeout(debounceRef.current);
     pickFirstRef.current = false;
     // Coordinates or a link → no address lookup; the „Ustaw" action places it.
-    if (isDirectInput(q) || q.trim().length < 3) {
+    if (isDirectInput(norm(q)) || q.trim().length < 3) {
       setResults([]);
       setSearchOpen(false);
       return;
@@ -332,7 +341,7 @@ export function LocationPicker({
       // Enter = „weź to, co podpowiadasz”: zaznaczona podpowiedź, a bez
       // zaznaczenia pierwsza; lista jeszcze w drodze → pierwsza, gdy dojdzie.
       if (activeIdx >= 0 && results[activeIdx]) pickResult(results[activeIdx]);
-      else if (isDirectInput(search)) applyPaste();
+      else if (isDirectInput(norm(search))) applyPaste();
       else if (results.length > 0 && !searching) pickResult(results[0]);
       else if (search.trim().length >= 3) {
         if (debounceRef.current) window.clearTimeout(debounceRef.current);
@@ -348,7 +357,7 @@ export function LocationPicker({
     // `resolveMapsLink` sam wybiera drogę: współrzędne wprost z tekstu (@lat,lng,
     // q=, „lat, lng”) albo — dla krótkich linków — rozwinięcie po stronie serwera.
     // Spinner zapalamy tylko w tym drugim przypadku, bo parser jest natychmiastowy.
-    const value = search.trim();
+    const value = norm(search.trim());
     const needsServer = parseCoords(value) == null;
     setPasteError(null);
     if (needsServer) setResolving(true);
@@ -393,7 +402,7 @@ export function LocationPicker({
   };
 
   // Coordinates / link pasted → show the „Ustaw" action instead of geocoding.
-  const directMode = isDirectInput(search);
+  const directMode = isDirectInput(norm(search));
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>

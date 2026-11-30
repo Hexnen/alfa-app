@@ -63,9 +63,30 @@ export interface VersionUpdate {
  */
 export const UPDATES_CURRENT: VersionUpdate[] = [
   {
-    version: "1.26.3",
+    version: "1.26.3–1.27.0",
     date: "2026-11-30",
+    title: "Powiadomienia o zleceniach i formularz dla klienta",
     entries: [
+      {
+        text: "Każde nowe zlecenie może przychodzić mailem na jedną wskazaną skrzynkę, bez zaglądania na listę zleceń",
+        type: "feat",
+        module: "ogolne",
+      },
+      {
+        text: "Ustawienia poczty są ułożone po kolei, z testowym zleceniem do sprawdzenia, jak wygląda mail",
+        type: "tweak",
+        module: "ogolne",
+      },
+      {
+        text: "Formularz zlecenia dla klienta pyta tylko o to, co klient wie; kwoty uzupełnia biuro",
+        type: "feat",
+        module: "kadry",
+      },
+      {
+        text: "Zapis kwoty typu „1.500” prosi o doprecyzowanie w całej aplikacji, zamiast po cichu zapisać 1,50 zł",
+        type: "fix",
+        module: "ogolne",
+      },
       {
         text: "Kwoty z przecinkiem w ankiecie zlecenia zapisują się poprawnie, a zapis „1.500” prosi o doprecyzowanie, zamiast po cichu zmieniać kwotę",
         type: "fix",

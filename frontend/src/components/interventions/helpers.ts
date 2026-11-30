@@ -5,32 +5,40 @@
  * modułów mieszających komponenty z funkcjami).
  */
 
+import { numberFieldError, numberToField, parseDecimalFieldValue, type DecimalRules } from "@/lib/numberField";
+
 /** Brak danych w tabeli — ta sama kreska, co w kartotece obiektu. */
 export const DASH = "—";
 
 export const errMsg = (e: unknown, fallback: string) =>
   e instanceof Error && e.message ? e.message : fallback;
 
-/** Kwota z pola tekstowego: pusto = null („nieuzupełnione”), przecinek jak kropka. */
-export function parseAmountField(raw: string): number | null | "INVALID" {
-  const s = raw.trim();
-  if (!s) return null;
-  const n = Number(s.replace(",", "."));
-  if (!Number.isFinite(n) || n < 0) return "INVALID";
-  return n;
+/*
+ * Liczby z pól tekstowych — wspólny parser (`lib/numberField`, kwoty-reguła 2026-11-30): przecinek albo kropka,
+ * spacje jako separator tysięcy („1 234,56” — dawniej błąd), „zł” pomijane; „0x10”/„1e3” to błąd (dawniej 16/1000).
+ * KWOTA (domyślnie) odrzuca też niejednoznaczne „1.500” (R6); ilość (`quantity`, godziny postoju) — nie.
+ */
+const fieldRules = (quantity: boolean): DecimalRules => ({ min: 0, empty: "null", amount: !quantity });
+
+/** Kwota (albo ilość z `quantity`) z pola tekstowego: pusto = null („nieuzupełnione”). */
+export function parseAmountField(raw: string, opts: { quantity?: boolean } = {}): number | null | "INVALID" {
+  const v = parseDecimalFieldValue(raw, fieldRules(!!opts.quantity));
+  return v === undefined ? "INVALID" : v;
+}
+
+/** Komunikat błędu pola kwoty („Niejednoznaczne „1.500” — wpisz 1500 albo 1,50”) albo `null`. */
+export function amountFieldError(raw: string, opts: { quantity?: boolean } = {}): string | null {
+  return numberFieldError(raw, fieldRules(!!opts.quantity));
 }
 
 /** Liczba całkowita ≥ 0 z pola tekstowego (darmowe podjazdy). */
 export function parseIntField(raw: string): number | null | "INVALID" {
-  const s = raw.trim();
-  if (!s) return null;
-  const n = Number(s.replace(",", "."));
-  if (!Number.isFinite(n) || n < 0 || !Number.isInteger(n)) return "INVALID";
-  return n;
+  const v = parseDecimalFieldValue(raw, { min: 0, integer: true, empty: "null" });
+  return v === undefined ? "INVALID" : v;
 }
 
-/** Wartość liczbowa do pola formularza — null zostaje pustym polem, nie zerem. */
-export const numField = (v: number | null | undefined): string => (v == null ? "" : String(v));
+/** Wartość liczbowa do pola formularza (polski zapis „1,5”) — null zostaje pustym polem, nie zerem. */
+export const numField = (v: number | null | undefined): string => numberToField(v);
 
 /** `2026-09-09T18:30` → „09.09.2026, 18:30”. Bez sekund, bo backend ich nie trzyma. */
 export function fmtHappenedAt(iso: string): string {

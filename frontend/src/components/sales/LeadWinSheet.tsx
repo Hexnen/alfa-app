@@ -91,6 +91,16 @@ import { ServiceChangesTable } from "./ServiceChangesTable";
 import { isDirectInput, resolveMapsLink, reverseGeocode } from "@/lib/maps-url";
 import { useBackToClose, useUnloadGuard } from "@/lib/useSheetGuards";
 import { firstOfNextMonth } from "@/lib/leadReadiness";
+import { DecimalField } from "@/components/DecimalField";
+import {
+  AMOUNT_RULES,
+  COUNT_RULES,
+  MONTHS_RULES,
+  numberFieldError,
+  numberToField,
+  parseDecimalFieldValue,
+  type DecimalRules,
+} from "@/lib/numberField";
 
 type Key = keyof LeadWinValues;
 
@@ -179,10 +189,20 @@ const ADDRESS_MSG = "Wpisz adres obiektu — ulica i numer albo miejscowość";
 /** Próg kwoty abonamentu (S-3): poniżej 1 grosza = brak kwoty. */
 const amountOk = (v: unknown): boolean => Number(v) >= 0.01;
 
-const numOrNull = (v: string): number | null => {
-  const n = parseFloat(v.replace(",", "."));
-  return Number.isFinite(n) ? n : null;
+/*
+ * Pola liczbowe arkusza trzymają TEKST wpisu (kwoty-reguła 2026-11-30): wcześniej każdy znak szedł przez
+ * `parseFloat`, więc przecinka nie dało się wpisać („1,” → 1), „1 234,56” dawało 1, a wklejone „1.500” — cicho 1,5 zł
+ * abonamentu w zleceniu. Parser i reguły są wspólne z formularzem zlecenia (`lib/numberField`): kwoty z R6
+ * („1.500” = błąd pola), sztuki i miesiące — liczby całkowite. Śmieci to błąd przy polu, nie cicha wartość.
+ */
+const NUM_RULES: Partial<Record<Key, DecimalRules>> = {
+  monthlyAmount: AMOUNT_RULES,
+  monthlyGi: AMOUNT_RULES,
+  monthlyOfi: AMOUNT_RULES,
+  cameraCount: COUNT_RULES,
+  contractLengthMonths: MONTHS_RULES,
 };
+const numRules = (k: Key): DecimalRules => NUM_RULES[k] ?? { min: 0, empty: "null" };
 
 /** Typowe długości umowy — szybki wybór w arkuszu (nie wartość domyślna). */
 const CONTRACT_MONTH_CHIPS = [12, 24, 36] as const;
@@ -277,6 +297,8 @@ export function LeadWinSheet({
   /** H6: braki z prefillu (bramka wygranej liczona przez serwer przed pierwszą próbą). */
   const [prefillMissing, setPrefillMissing] = useState<string[]>([]);
   const [attempted, setAttempted] = useState(false);
+  /** Tekst wpisany w pola liczbowe (klucz → wpis) — do wysyłki idzie liczba, ale błędny wpis zostaje widoczny. */
+  const [numText, setNumText] = useState<Partial<Record<Key, string>>>({});
   const [result, setResult] = useState<LeadWinResult | null>(null);
   const [openGroups, setOpenGroups] = useState<Record<string, boolean>>({});
   /** Pola kluczowe z wartością z oferty są „zatwierdzone” — ✎ odsłania input. */
@@ -332,6 +354,7 @@ export function LeadWinSheet({
             }
           }
           setValues(next);
+          if (!keepEdits) setNumText({});
           // Tabelka „było → będzie”: świeże wyliczenie serwera, ręczne poprawki zostają.
           if (data.changes) {
             const after = { ...data.changes.after };
@@ -405,6 +428,8 @@ export function LeadWinSheet({
 
   const set = <K extends Key>(key: K, value: LeadWinValues[K]) => {
     setValues((v) => (v ? { ...v, [key]: value } : v));
+    // Wartość ustawiona wprost (chip, „bez abonamentu”, pole) zastępuje szkic tekstu pola — `num` dopisuje go po `set`.
+    setNumText((d) => (key in d ? Object.fromEntries(Object.entries(d).filter(([x]) => x !== key)) : d));
     setTouched((t) => (t.has(key) ? t : new Set(t).add(key)));
     setServerMissing((m) => m.filter((x) => x !== key));
     // S2-1/S2-7: wpisana kwota ≥ 0,01 zł odznacza „bez abonamentu” — koniec sprzeczności „bez abonamentu + 500”.
@@ -581,6 +606,16 @@ export function LeadWinSheet({
     };
   }, [pinUrl]);
 
+  /** Błędy wpisów w polach liczbowych (tylko tam, gdzie jest szkic tekstu). */
+  const numErrors = useMemo(() => {
+    const out: Partial<Record<Key, string>> = {};
+    for (const [k, t] of Object.entries(numText) as [Key, string][]) {
+      const e = numberFieldError(t, numRules(k));
+      if (e) out[k] = e;
+    }
+    return out;
+  }, [numText]);
+
   const isMissing = (k: Key) => missing.has(k);
   const src = (k: Key): WinSource | undefined => (touched.has(k) ? undefined : prefill?.sources[k]);
 
@@ -592,6 +627,20 @@ export function LeadWinSheet({
     if (earliestDate && values.serviceStartDate && values.serviceStartDate < earliestDate) {
       setServerMissing((m) => (m.includes("serviceStartDate") ? m : [...m, "serviceStartDate"]));
       setError(`Data zmiany najwcześniej ${formatDate(earliestDate)} — starszą zmianę wprowadza biuro w kartotece obiektu.`);
+      return;
+    }
+    // Pole z błędnym wpisem (np. „1.500” w tabelce „było → będzie”) — nic nie wysyłamy, zanim się go nie poprawi.
+    const invalidEl = bodyRef.current?.querySelector<HTMLElement>("input[aria-invalid='true']");
+    if (invalidEl && Object.keys(numErrors).length === 0) {
+      setError("Popraw pole zaznaczone na czerwono — wpis nie jest poprawną liczbą.");
+      invalidEl.scrollIntoView({ block: "center", behavior: "smooth" });
+      invalidEl.focus({ preventScroll: true });
+      return;
+    }
+    const badNum = Object.keys(numErrors) as Key[];
+    if (badNum.length > 0) {
+      setError(`Popraw liczby w polach: ${badNum.map((k) => FIELD_LABEL[k] ?? k).join(", ")}.`);
+      document.getElementById(`win-${badNum[0]}`)?.focus();
       return;
     }
     if (missing.size > 0) {
@@ -805,19 +854,35 @@ export function LeadWinSheet({
     </WinField>
   );
 
+  /** Tekst pola: szkic, jeśli błędny albo zgodny z wartością; inaczej wartość (zmieniona z zewnątrz — prefill, chip). */
+  const numFieldText = (k: Key): string => {
+    const v = values?.[k];
+    const draft = numText[k];
+    if (draft !== undefined && (numErrors[k] || parseDecimalFieldValue(draft, numRules(k)) === (v ?? null))) return draft;
+    return typeof v === "number" ? numberToField(v) : v == null ? "" : String(v);
+  };
+
   const num = (
     k: Key,
     opts: { decimal?: boolean; suffix?: string; label?: string; hint?: ReactNode; disabled?: boolean; placeholder?: string } = {}
   ) => (
     <WinField {...fp(k)} label={opts.label} hint={opts.hint}>
-      <Input
+      <DecimalField
         id={`win-${k}`}
-        inputMode={opts.decimal ? "decimal" : "numeric"}
+        integer={!opts.decimal}
+        rules={numRules(k)}
+        error={attempted ? numErrors[k] : undefined}
+        errorClassName="text-[11px] font-medium text-destructive"
         disabled={opts.disabled}
         placeholder={opts.placeholder}
-        className={cn(FIELD_H, "tabular-nums", isMissing(k) && "border-destructive ring-1 ring-destructive/40", opts.disabled && "bg-muted/50")}
-        value={values && values[k] != null ? String(values[k]) : ""}
-        onChange={(e) => set(k, numOrNull(e.target.value) as never)}
+        className={cn(FIELD_H, isMissing(k) && "border-destructive ring-1 ring-destructive/40", opts.disabled && "bg-muted/50")}
+        value={numFieldText(k)}
+        data-testid={`win-num-${k}`}
+        onChange={(t) => {
+          const v = parseDecimalFieldValue(t, numRules(k));
+          if (v !== undefined) set(k, v as never);
+          setNumText((d) => ({ ...d, [k]: t }));
+        }}
       />
     </WinField>
   );

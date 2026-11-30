@@ -32,6 +32,7 @@ import contactsRoutes from "../src/routes/contacts.js";
 import ordersRoutes from "../src/routes/orders.js";
 import offersRoutes from "../src/routes/offers.js";
 import publicRoutes from "../src/routes/public.js";
+import { issueFormToken } from "../src/lib/public-intake-guard.js";
 import { tabPermissionGuard } from "../src/middleware/auth.js";
 import { validateNIP } from "../src/utils/nip.js";
 import { syncObjectServiceFlags } from "../src/lib/object-services.js";
@@ -572,6 +573,9 @@ try {
     // Wstrzyknięcie: pola, których publiczny formularz nie ma prawa ustawić.
     leadId: publicLeadId,
     salespersonId: salesperson.id,
+    // Formularz publiczny 2026-11-30: znacznik antyspamowy („sprzed minuty”) i potwierdzenie klauzuli RODO.
+    formToken: issueFormToken(Date.now() - 60_000),
+    rodoConsent: true,
   });
   ok("publiczny formularz → 200/201", publicRes.status === 200 || publicRes.status === 201, publicRes);
   const publicOrder = db
@@ -959,7 +963,25 @@ try {
     ok("R4: dryRun niczego nie zapisał (etap, oferty, zlecenie)",
       leadRow(r3.id).stage === "negocjacje" && leadRow(r3.id).orderId == null && ordersOfLead(r3.id).length === 0 && extStatus(vtA.id) === "sent" && extStatus(vtB.id) === "sent",
       { lead: leadRow(r3.id), a: extStatus(vtA.id), b: extStatus(vtB.id) });
-    const r3win = await S("POST", `/leads/${r3.id}/win`, winBody(r3a));
+    // Kwoty-reguła 2026-11-30 (R6): kwota arkusza wygranej jako STRING — „1.500” = 400 wskazujące pole (`missing`),
+    // „1 000,00” (spacja + przecinek) = 1000, jak liczba JSON.
+    {
+      const amb = (await S("POST", `/leads/${r3.id}/win`, { ...winBody(r3a, { monthlyAmount: "1.500" }), dryRun: true })) as Res & {
+        code?: string;
+        missing?: string[];
+      };
+      ok("R6: wygrana z abonamentem „1.500” → 400 z polem monthlyAmount i „wpisz 1500 albo 1,50”",
+        amb.status === 400 && amb.code === "WIN_MISSING" && (amb.missing ?? []).includes("monthlyAmount") && /Abonament: niejednoznaczne „1\.500” — wpisz 1500 albo 1,50/.test(amb.error ?? ""),
+        amb);
+      const junk = (await S("POST", `/leads/${r3.id}/win`, { ...winBody(r3a, { monthlyAmount: "abc" }), dryRun: true })) as Res & { missing?: string[] };
+      ok("R6: wygrana z abonamentem „abc” → 400 z polem", junk.status === 400 && (junk.missing ?? []).includes("monthlyAmount"), junk);
+      const ambGi = (await S("POST", `/leads/${r3.id}/win`, { ...winBody(r3a, { monthlyGi: "12.000" }), dryRun: true })) as Res & { missing?: string[] };
+      ok("R6: wygrana z abonamentem GI „12.000” → 400 z polem monthlyGi", ambGi.status === 400 && (ambGi.missing ?? []).includes("monthlyGi"), ambGi);
+      const spaced = await S("POST", `/leads/${r3.id}/win`, { ...winBody(r3a, { monthlyAmount: "1 000,00" }), dryRun: true });
+      ok("R6: wygrana z abonamentem „1 000,00” → 200 (dryRun)", spaced.status === 200, spaced);
+      ok("R6: odmowy niczego nie zapisały", leadRow(r3.id).orderId == null && ordersOfLead(r3.id).length === 0, leadRow(r3.id));
+    }
+    const r3win = await S("POST", `/leads/${r3.id}/win`, winBody(r3a, { monthlyAmount: "1 000,00" }));
     ok("R3: wygrana z wybraną ofertą A → 201", r3win.status === 201, r3win);
     ok("R3: zaakceptowana WYBRANA (A), pozostała (B) odrzucona", extStatus(vtA.id) === "accepted" && extStatus(vtB.id) === "rejected", { a: extStatus(vtA.id), b: extStatus(vtB.id) });
     const r3order = leadRow(r3.id).orderId != null ? db.select().from(schema.orders).where(eq(schema.orders.id, leadRow(r3.id).orderId!)).get() : undefined;

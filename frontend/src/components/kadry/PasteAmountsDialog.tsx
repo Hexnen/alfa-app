@@ -22,28 +22,33 @@ import { cn } from "@/lib/utils";
 import { AlertTriangle, Check } from "lucide-react";
 import { bulkSaveHrPayroll, type HrPayrollRow } from "@/lib/api";
 import { money, nameKey, normName, TABLE_SELECT_CLS } from "./shared";
+import { ambiguousAmountError, numberFromText } from "@/lib/ambiguousAmount";
 
-/** Kwota z arkusza: „3 583,34 zł", „3583.34", „(200)" → liczba albo null. */
-function parseMoney(raw: string): number | null {
-  let t = raw
-    .replace(/[\s\u00a0\u202f]/g, "")
-    .replace(/zł|PLN/gi, "")
-    .replace(",", ".");
-  // Nawias to księgowy zapis liczby UJEMNEJ (Excel formatuje tak korekty na
-  // minus). Komentarz wyżej obiecywał to od początku, ale `Number("(200)")`
-  // zwracało NaN i wiersz lądował w statusie „kwota nieliczbowa”.
-  let negative = false;
+/**
+ * Kwota z arkusza: „3 583,34 zł", „3583.34", „1 500 PLN", „(200)" → tekst liczby po zdjęciu zapisu księgowego
+ * (waluta PLN/zł na brzegu, nawias = liczba UJEMNA — tak Excel formatuje korekty na minus) i znak.
+ * Reguła R6 i parser liczą się na TYM tekście (K3, docs/RETEST-2026-11-30.md): wcześniej R6 patrzyła na surowy
+ * wpis, więc „(1.500)” i „1.500 PLN” omijały regułę i zapisywały się jako −1,5 / 1,5.
+ */
+function unwrapPasted(raw: string): { text: string; negative: boolean } {
+  const edges = (v: string) => v.trim().replace(/^(?:zł|pln)|(?:zł|pln)$/gi, "").trim();
+  let t = edges(raw);
   const paren = /^\((.*)\)$/.exec(t);
-  if (paren) {
-    negative = true;
-    t = paren[1];
-  }
-  if (t === "") return null;
-  // `Number` przepuszcza „0x10" i „1e3" — w kwocie z arkusza to nie są kwoty.
-  if (!/^-?\d+(\.\d+)?$/.test(t)) return null;
-  const n = Number(t);
-  if (!Number.isFinite(n)) return null;
-  return negative ? -n : n;
+  if (!paren) return { text: t, negative: false };
+  t = edges(paren[1]);
+  // „(-200)” — podwójny minus nie jest zapisem księgowym; niech zostanie śmieciem, nie zgadujemy.
+  return { text: t.startsWith("-") ? "nan" : t, negative: true };
+}
+
+/** Kwota z arkusza → liczba (`null` = brak/śmieć) albo podpowiedź R6 dla „1.500”. */
+function parseMoney(raw: string): { amount: number | null; note?: string } {
+  const { text, negative } = unwrapPasted(raw);
+  if (text === "") return { amount: null };
+  const note = ambiguousAmountError(negative ? `-${text}` : text);
+  if (note) return { amount: null, note };
+  // `numberFromText` (ta sama definicja co pola Kadr i backend) odrzuca „0x10”, „1e3”, „12h”.
+  const n = numberFromText(text);
+  return { amount: n == null ? null : negative ? -n : n };
 }
 
 type Status = "ok" | "ambiguous" | "unknown" | "empty" | "nan" | "duplicate";
@@ -54,6 +59,8 @@ interface ParsedLine {
   name: string;
   company: string | null;
   amount: number | null;
+  /** R6: „1.500” w kwocie — 1500 czy 1,50? Wiersz nieliczbowy z podpowiedzią zamiast cichego 1,5. */
+  amountNote?: string;
   status: Status;
   /** Kandydaci przy niejednoznaczności (kilka umów tej samej osoby). */
   candidates: HrPayrollRow[];
@@ -107,7 +114,7 @@ export function PasteAmountsDialog({
       const name = parts[0] ?? "";
       const amountRaw = parts.length > 1 ? parts[parts.length - 1] : "";
       const company = parts.length > 2 ? parts[1] : null;
-      const amount = parseMoney(amountRaw);
+      const { amount, note: amountNote } = parseMoney(amountRaw);
       let status: Status = "ok";
       if (parts.length < 2 || amountRaw === "") status = "empty";
       else if (amount == null) status = "nan";
@@ -132,6 +139,7 @@ export function PasteAmountsDialog({
         name,
         company,
         amount,
+        amountNote,
         status,
         candidates,
         contractId: picked,
@@ -296,7 +304,9 @@ export function PasteAmountsDialog({
                         )}
                       </td>
                       <td className="px-3 py-1.5 text-right tabular-nums">
-                        {l.amount != null ? money(l.amount) : "—"}
+                        {l.amount != null ? money(l.amount) : l.amountNote ? (
+                          <span className="text-xs text-destructive" data-testid="paste-amount-ambiguous">{l.amountNote}</span>
+                        ) : "—"}
                       </td>
                       <td className="px-3 py-1.5">
                         {/* Duplikat ma WSKAZANĄ umowę, więc bez tej gałęzi

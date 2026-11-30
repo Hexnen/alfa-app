@@ -817,7 +817,7 @@ export function createOrderInTransactionSync(
       objectId,
       "created",
       source === "public"
-        ? "Utworzono z publicznego formularza ZDW (do weryfikacji)"
+        ? "Utworzono ze zgłoszenia klienta z formularza na stronie (do weryfikacji — kwoty i warunki uzupełnia biuro)"
         : "Utworzono z zlecenia montażu",
       objectData
     );
@@ -1125,6 +1125,62 @@ export function createOrderInTransactionSync(
 }
 
 /**
+ * Zgłoszenie OSOBY PRYWATNEJ z formularza na stronie (docs/FORMULARZ-PUBLICZNY-2026-11-30.md).
+ *
+ * Kartoteka kontrahentów wymaga NIP-u (`contractors.nip` NOT NULL UNIQUE), a szanse obsługują tylko firmy
+ * (decyzja 2026-11-26) — więc zgłoszenie bez NIP-u NIE zakłada kontrahenta ani obiektu. Powstaje samo zlecenie
+ * (`payer_nip = ''`, bez `payer_contractor_id`/`object_id`, okresy usług tylko na zleceniu), które biuro
+ * obsługuje ręcznie: oddzwania, ustala formę umowy i dopiero wtedy zakłada kartotekę. Bez migracji.
+ */
+export function createPublicPrivatePersonOrder(body: OrderInput): { ok: true; orderId: number; orderNumber: string } {
+  const periods = orderObjectServices(body);
+  const insert = sqlite.prepare(`
+    INSERT INTO orders (
+      order_number, requester_name, requester_phone, requester_email,
+      payer_name, payer_nip, payer_invoice_email, payer_contractor_id,
+      object_name, object_kind, object_address, object_city, object_location_url, object_id,
+      contact_person, contact_phone, contact_email,
+      is_camera_installation, camera_count, intervention_group, video_reception,
+      object_services, status, service_start_date, installation_start_date, notes, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, '', ?, NULL, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?, ?, datetime('now'), datetime('now'))
+  `);
+  for (let attempt = 0; attempt < 10; attempt++) {
+    const orderNumber = generateOrderNumber();
+    try {
+      const r = insert.run(
+        orderNumber,
+        body.requesterName,
+        body.requesterPhone,
+        body.requesterEmail,
+        body.payerName,
+        body.payerInvoiceEmail || null,
+        body.objectName,
+        body.objectKind ?? null,
+        body.objectAddress || null,
+        body.objectCity || null,
+        body.objectLocationUrl || null,
+        body.contactPerson,
+        body.contactPhone,
+        body.contactEmail || null,
+        body.isCameraInstallation ? 1 : 0,
+        body.cameraCount ?? null,
+        body.interventionGroup ? 1 : 0,
+        body.videoReception || periods.some((p) => p.service === "wideorecepcja") ? 1 : 0,
+        periods.length > 0 ? JSON.stringify(periods) : null,
+        body.serviceStartDate || null,
+        body.installationStartDate || null,
+        body.notes || null
+      );
+      return { ok: true, orderId: Number(r.lastInsertRowid), orderNumber };
+    } catch (err) {
+      if (attempt < 9 && (err as { code?: string }).code === "SQLITE_CONSTRAINT_UNIQUE") continue;
+      throw err;
+    }
+  }
+  throw new Error("Nie udało się nadać unikalnego numeru zlecenia — spróbuj ponownie");
+}
+
+/**
  * Core order-creation logic shared by the authenticated CRM route and the
  * public order-intake endpoint. Performs the same atomic transaction:
  *   1. create or reuse a contractor (by NIP),
@@ -1136,7 +1192,15 @@ export function createOrderInTransactionSync(
  */
 export async function createOrderFromInput(
   body: OrderInput,
-  options: { source?: "internal" | "public"; user?: ActivityUser } = {}
+  options: {
+    source?: "internal" | "public";
+    user?: ActivityUser;
+    /**
+     * Retest 2026-11-30 runda 2 (R10): dodatkowe zapisy W TEJ SAMEJ transakcji co zlecenie (formularz publiczny:
+     * oznaczenie zgłoszenia, dowód zgody RODO, skrót znacznika). Wyjątek = ROLLBACK całości.
+     */
+    afterCreate?: (orderId: number, objectId: number | null) => void;
+  } = {}
 ): Promise<CreateOrderResult> {
   let core: CreateOrderCoreResult;
   sqlite.exec("BEGIN TRANSACTION");
@@ -1146,6 +1210,7 @@ export async function createOrderFromInput(
       sqlite.exec("ROLLBACK");
       return core;
     }
+    options.afterCreate?.(core.orderId, core.objectId ?? null);
     sqlite.exec("COMMIT");
   } catch (error) {
     // Rollback on any error

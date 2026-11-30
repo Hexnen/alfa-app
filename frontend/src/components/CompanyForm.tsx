@@ -13,6 +13,7 @@ import {
 import { Badge } from "./ui/badge";
 import { NIPField } from "./NIPField";
 import { COMPANY_FALLBACK_VALUES, type Company, type CompanyData, type CompanyInput } from "@/lib/api";
+import { parseDecimalFieldValue } from "@/lib/numberField";
 
 /** Narzuty składek pracodawcy obowiązujące globalnie (Administracja → Firma). */
 export interface EmployerMarkupGlobals {
@@ -97,11 +98,9 @@ export function CompanyForm({
 
   /** "" → null (dziedzicz globalne); liczba musi mieścić się w 1–3. */
   const parseMarkup = (raw: string): number | null | "error" => {
-    const t = raw.trim().replace(",", ".");
-    if (!t) return null;
-    const n = parseFloat(t);
-    if (!Number.isFinite(n) || n < 1 || n > 3) return "error";
-    return n;
+    // Mnożnik (nie kwota) — wspólny parser bez R6: „1,65” i „1.65” to to samo, „1,6x” to błąd (dawniej `parseFloat` → 1,6).
+    const n = parseDecimalFieldValue(raw, { min: 1, max: 3, empty: "null" });
+    return n === undefined ? "error" : n;
   };
 
   const handleSubmit = async (e: React.FormEvent) => {

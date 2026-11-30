@@ -21,7 +21,7 @@ import { db, schema } from "../db/index.js";
 import type { User } from "../db/schema.js";
 import { getUser } from "../middleware/auth.js";
 import { contentDisposition } from "../lib/calendar-attachments.js";
-import { resolveBaseUrl } from "../lib/order-mail.js";
+import { resolveBaseUrl } from "../lib/app-url.js";
 import { knownShops } from "../lib/shop-import/index.js";
 import { appVersion, isCalibrated, queuedCountFor } from "./plugin.js";
 import { PACKAGE_FILES, extensionDir, pluginBuild } from "../lib/plugin-package.js";

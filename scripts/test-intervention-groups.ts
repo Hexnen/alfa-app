@@ -326,6 +326,16 @@ try {
   );
   ok("POST /terms: nazwy obiektu, kontrahenta i firmy w JSON-ie", t1.objectName === objA.name && t1.contractorName === contractor.name && t1.companyName === c1.name, t1);
 
+  // Kwoty-reguła 2026-11-30 (R6): kwota-string „1.500” → 400 z polem (dawniej cicho 1,5 zł); „1 200,50” — spacja tysięcy działa.
+  const ambTerm = await send<TermJson>(asEditor, "POST", "/terms", { objectId: objB.id, companyId: c1.id, startDate: "2026-03-01", calloutFee: "1.500" });
+  ok("R6: POST /terms kwota podjazdu „1.500” → 400 „wpisz 1500 albo 1,50”", ambTerm.status === 400 && /Kwota podjazdu: niejednoznaczne „1\.500” — wpisz 1500 albo 1,50/.test(ambTerm.json.error ?? ""), ambTerm.json);
+  const ambSub = await send<TermJson>(asEditor, "POST", "/terms", { objectId: objB.id, companyId: c1.id, startDate: "2026-03-01", subscriptionFee: "12.000" });
+  ok("R6: POST /terms abonament „12.000” → 400", ambSub.status === 400 && /Abonament miesięczny/.test(ambSub.json.error ?? ""), ambSub.json);
+  const t1Body = { objectId: objA.id, companyId: c1.id, startDate: "2026-01-01", calloutFee: "200", freeCallouts: 2, hourlyStandbyFee: 60, notes: "umowa na obiekt" };
+  const spacedTerm = await send<TermJson>(asEditor, "PUT", `/terms/${t1.id}`, { ...t1Body, subscriptionFee: "1 200,50" });
+  ok("R6: PUT /terms abonament „1 200,50” → 200 i 1200,5", spacedTerm.status === 200 && spacedTerm.json.data?.subscriptionFee === 1200.5, spacedTerm.json);
+  await send<TermJson>(asEditor, "PUT", `/terms/${t1.id}`, { ...t1Body, subscriptionFee: "500,50" });
+
   const badEnd = await send<TermJson>(asEditor, "POST", "/terms", { objectId: objB.id, companyId: c1.id, startDate: "2026-03-01", endDate: "2026-02-01" });
   ok("POST /terms z endDate < startDate → 400", badEnd.status === 400 && /wcześniejsza/.test(badEnd.json.error ?? ""), badEnd.json);
   const badFee = await send<TermJson>(asEditor, "POST", "/terms", { objectId: objB.id, companyId: c1.id, startDate: "2026-03-01", calloutFee: "abc" });
@@ -385,6 +395,11 @@ try {
   const i1 = (await send<InterventionJson>(asEditor, "POST", "/interventions", { objectId: objA.id, happenedAt: "2026-05-04T10:00", reason: "Alarm SSWiN", reportedBy: "Operator CMA" })).json.data!;
   const i2 = (await send<InterventionJson>(asEditor, "POST", "/interventions", { objectId: objA.id, happenedAt: "2026-05-10T12:00", reason: "Otwarte drzwi" })).json.data!;
   const i3r = await send<InterventionJson>(asEditor, "POST", "/interventions", { objectId: objA.id, happenedAt: "2026-05-20T08:30", reason: "Sabotaż czujki", standbyHours: "1,5" });
+  // Godziny postoju to ILOŚĆ — bez R6: „1.500” godz. to 1,5 (nie błąd); kwoty-reguła 2026-11-30.
+  {
+    const hrs = await send<InterventionJson>(asEditor, "PUT", `/interventions/${i3r.json.data!.id}`, { objectId: objA.id, happenedAt: "2026-05-20T08:30", reason: "Sabotaż czujki", standbyHours: "1.500" });
+    ok("R6: godziny postoju „1.500” → 200 i 1,5 (ilość, bez reguły kwot)", hrs.status === 200 && hrs.json.data?.standbyHours === 1.5, hrs.json);
+  }
   const i3 = i3r.json.data!;
   ok("POST /interventions → 201 z rozwiązanymi warunkami i firmą", i3r.status === 201 && i3.termId === t1.id && i3.companyId === c1.id, i3r.json);
 

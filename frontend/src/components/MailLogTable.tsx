@@ -19,7 +19,7 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
-import { fmtDateTime } from "@/components/admin-assistant/helpers";
+import { fmtDbDateTime } from "@/lib/dbTime";
 import { cn } from "@/lib/utils";
 import type { MailLogEntry, MailVariant } from "@/lib/api";
 
@@ -30,6 +30,7 @@ const MAIL_VARIANT_LABEL: Record<MailVariant, string> = {
   // Warianty modułu CMA → Grupy interwencyjne (jeden dziennik dla całej aplikacji).
   rfq: "Zapytanie o ofertę",
   termination: "Wypowiedzenie",
+  notify: "Powiadomienie o zleceniu",
 };
 
 interface Props {
@@ -90,7 +91,7 @@ export function MailLogTable({ items, compact, emptyText, testid }: Props) {
               <Fragment key={it.id}>
                 <TableRow>
                   <TableCell className="whitespace-nowrap tabular-nums">
-                    {it.createdAt ? fmtDateTime(it.createdAt) : "—"}
+                    {it.createdAt ? fmtDbDateTime(it.createdAt) : "—"}
                   </TableCell>
                   <TableCell className="whitespace-nowrap">
                     {MAIL_VARIANT_LABEL[it.variant] ?? it.variant}

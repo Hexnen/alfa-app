@@ -36,6 +36,10 @@ const TechnikApp = lazy(() =>
 
 // Publiczne, niezalogowane trasy — klient otwiera je z linku w mailu i nie ma
 // powodu ściągać przy tym CRM-a.
+// Retest P6: formularz wewnętrzny na pełnym ekranie (za logowaniem, bez menu bocznego).
+const OrderIntakeFullscreen = lazy(() =>
+  import("./pages/OrderIntakeFullscreen").then((m) => ({ default: m.OrderIntakeFullscreen })),
+);
 const PublicOrderForm = lazy(() =>
   import("./pages/PublicOrderForm").then((m) => ({ default: m.PublicOrderForm })),
 );
@@ -216,6 +220,8 @@ function App() {
         <Routes>
           {/* Public, unauthenticated intake form (external Alfa branding) */}
           <Route path="/formularz/zlecenie" element={<PublicOrderForm />} />
+          {/* Formularz WEWNĘTRZNY na pełnym ekranie — logowanie i uprawnienia sprawdza sam komponent. */}
+          <Route path="/orders/formularz/pelny-ekran" element={<OrderIntakeFullscreen />} />
           {/* Public, unauthenticated client-facing offer (link + print/PDF) */}
           <Route path="/oferta/:token" element={<PublicOffer />} />
           {/* Publiczny podgląd zlecenia z linku „Udostępnij” — tylko odczyt, bez konta */}

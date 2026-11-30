@@ -41,7 +41,8 @@ import {
   type InterventionTermInput,
 } from "@/lib/api";
 import { ObjectPicker } from "./ObjectPicker";
-import { errMsg, numField, parseAmountField, parseIntField, todayIso } from "./helpers";
+import { labeledFieldError } from "@/lib/numberField";
+import { amountFieldError, errMsg, numField, parseAmountField, parseIntField, todayIso } from "./helpers";
 
 interface Props {
   open: boolean;
@@ -138,7 +139,14 @@ export function InterventionTermDialog({ open, onClose, term, fixedObject, onSav
     };
     const free = parseIntField(freeCallouts);
     if (Object.values(amounts).includes("INVALID")) {
-      setError("Kwoty muszą być liczbami nieujemnymi (przecinek albo kropka).");
+      const bad = (
+        [
+          ["Kwota podjazdu", calloutFee],
+          ["Abonament miesięczny", subscriptionFee],
+          ["Stawka za godzinę postoju", hourlyStandbyFee],
+        ] as const
+      ).find(([, raw]) => amountFieldError(raw));
+      setError(bad ? labeledFieldError(bad[0], amountFieldError(bad[1]) ?? "") : "Kwoty muszą być liczbami nieujemnymi (przecinek albo kropka).");
       return;
     }
     if (free === "INVALID") {

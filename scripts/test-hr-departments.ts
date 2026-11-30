@@ -9,8 +9,10 @@
  * Sprawdza:
  *  1. CRUD działów: zakładanie, duplikat nazwy, edycja częściowa, etykieta z nazwą firmy.
  *  2. Niezmiennik puli: zaznaczenie `is_cma_pool` zdejmuje flagę z pozostałych działów.
- *  3. Rozłączność przypisania: wpis godzin nie może wskazywać obiektu i działu naraz,
- *     a przepięcie obiekt → dział zeruje `object_id`.
+ *  3. Przypisanie obiekt ↔ dział (od v1.17.0, c330f8c — dawna „rozłączność” zastąpiona celowo, patrz
+ *     komentarz przy `hrHours.objectId` w schemacie): obiekt NALEŻY do działu obiektowego (OFI), więc
+ *     obiekt + dział OFI to poprawny wpis (oba id zapisane), obiekt + dział bez obiektów → 400 z regułą OFI,
+ *     obiekt bez działu dostaje dział OFI, a przepięcie obiekt → dział bez obiektów zeruje `object_id`.
  *  4. Carry-over przenosi parę (pracownik, dział) i nie dubluje przy drugim wywołaniu.
  *  5. MIANOWNIK ALOKACJI — godziny działowe zostają w `entry.total`, więc pracownik
  *     z połową godzin na dziale oddaje obiektowi dokładnie połowę swojego kosztu.
@@ -37,9 +39,11 @@
  *
  * Nie ma tu frameworka testowego — to konwencja z pozostałych scripts/test-*.ts.
  */
+import { Hono } from "hono";
 import { and, eq, like } from "drizzle-orm";
 import { db, schema } from "../src/db/index.js";
 import hrApp from "../src/routes/hr.js";
+import { acquireLock, HR_LOCK_SCOPES } from "../src/lib/hr-locks.js";
 import {
   clearPersonnelCostCache,
   computeObjectPersonnelCost,
@@ -100,12 +104,43 @@ function restoreCompanyName() {
   companyNameStashed = false;
 }
 
-/** Wywołanie trasy `/hr/*` z pominięciem middleware — jak w pozostałych testach. */
+/*
+ * Trasy godzin czytają zakres zapisu z zalogowanego konta (`hoursWriteScope` → `isAdmin(user)`), więc goły
+ * `hrApp.request` kończył się 500 („reading 'role'”) i test padał przed sekcją rozłączności. Podstawiamy konto
+ * admina testu (jak `requireAuth` w produkcji) — strażnik zakładek nadal pominięty, jak dotąd.
+ */
+let testUser: typeof schema.users.$inferSelect | null = null;
+let wrapped: Hono | null = null;
+function testApp(): Hono {
+  if (wrapped) return wrapped;
+  testUser = db
+    .insert(schema.users)
+    .values({ email: `${PREFIX.toLowerCase()}admin@example.invalid`, passwordHash: "x", displayName: `${PREFIX}admin`, role: "admin" })
+    .returning()
+    .get();
+  const app = new Hono();
+  app.use("*", async (c, next) => {
+    c.set("user" as never, testUser as never);
+    // Zapis Kadr wymaga rezerwacji listy (423 bez niej) — test bierze całość listy miesiąca, jak „Edycja” w UI.
+    if (c.req.method !== "GET" && (c.req.header("content-type") ?? "").includes("json")) {
+      const b = (await c.req.json().catch(() => null)) as { year?: unknown; month?: unknown } | null;
+      if (b && typeof b.year === "number" && typeof b.month === "number") {
+        for (const scope of HR_LOCK_SCOPES) acquireLock({ user: testUser!, scope, year: b.year, month: b.month, clientId: null });
+      }
+    }
+    return next();
+  });
+  app.route("/", hrApp);
+  wrapped = app;
+  return app;
+}
+
+/** Wywołanie trasy `/hr/*` z pominięciem strażnika zakładek — jak w pozostałych testach (z kontem admina). */
 async function call(
   path: string,
   init?: { method?: string; body?: unknown }
 ): Promise<{ status: number; body: any }> {
-  const res = await hrApp.request(path, {
+  const res = await testApp().request(path, {
     method: init?.method ?? "GET",
     headers: init?.body ? { "content-type": "application/json" } : undefined,
     body: init?.body ? JSON.stringify(init.body) : undefined,
@@ -121,6 +156,13 @@ async function call(
 
 function cleanup() {
   restoreCompanyName();
+  if (testUser) {
+    db.delete(schema.hrEditLocks).where(eq(schema.hrEditLocks.userId, testUser.id)).run();
+    db.delete(schema.activityLog).where(eq(schema.activityLog.userId, testUser.id)).run();
+    db.delete(schema.users).where(eq(schema.users.id, testUser.id)).run();
+    testUser = null;
+    wrapped = null;
+  }
   const empIds = db
     .select({ id: schema.hrEmployees.id })
     .from(schema.hrEmployees)
@@ -223,7 +265,7 @@ async function main() {
     { poolCount, a: poolA.body?.data?.isCmaPool, b: poolB.body?.data?.isCmaPool }
   );
 
-  console.log("\n— rozłączność przypisania —");
+  console.log("\n— przypisanie obiekt ↔ dział (reguła OFI) —");
 
   const [contractor] = db
     .insert(schema.contractors)
@@ -271,7 +313,22 @@ async function main() {
       workedHours: 100,
     },
   });
-  ok("POST /hours z obiektem I działem naraz → 400", bothIds.status === 400, bothIds);
+  const OFI_RULE = /tylko w dziale obiektowym \(OFI\)/;
+  ok(
+    "POST /hours z obiektem i działem BEZ obiektów (Handlowy) → 400 z reguły OFI",
+    bothIds.status === 400 && OFI_RULE.test(String(bothIds.body?.error)),
+    bothIds
+  );
+  // Dział obiektowy kopii (`has_objects`). Wpis z samym obiektem dostaje go automatycznie tylko przy JEDNYM
+  // takim dziale — tak jest w bazie firmy (OFI); inaczej poniższe asercje padną z czytelnym powodem.
+  const ofiIds = db
+    .select({ id: schema.hrDepartments.id })
+    .from(schema.hrDepartments)
+    .where(eq(schema.hrDepartments.hasObjects, true))
+    .all()
+    .map((r) => r.id);
+  ok("w kopii jest dokładnie jeden dział obiektowy (OFI)", ofiIds.length === 1, ofiIds);
+  const ofiId = ofiIds[0];
 
   const onObject = await call("/hours", {
     method: "POST",
@@ -285,20 +342,39 @@ async function main() {
   });
   ok("POST /hours na obiekcie przechodzi", onObject.status === 201 || onObject.status === 200, onObject);
   const hoursRow = onObject.body?.data;
+  ok(
+    "wpis z samym obiektem dostaje dział obiektowy (OFI)",
+    hoursRow?.departmentId === ofiId && hoursRow?.objectId === posSolo.id,
+    hoursRow
+  );
 
   // PUT zastępuje CAŁY wiersz (front wysyła komplet pól), więc ciała są pełne.
   // Gdyby brakowało pracownika albo miesiąca, 400 przyszłoby z innego powodu
-  // i asercja o rozłączności przechodziłaby, nie sprawdzając niczego.
+  // i asercja o regule OFI przechodziłaby, nie sprawdzając niczego.
   const hoursBase = { employeeId: empSwitch.id, year: m1.year, month: m1.month, workedHours: 100 };
+
+  // Oba id naraz przy dziale OFI to POPRAWNY wpis (dawna „rozłączność” nie obowiązuje od v1.17.0) —
+  // dane, które nie wpadają w regułę OFI, mają przejść i zapisać OBA id.
+  const bothOk = await call(`/hours/${hoursRow.id}`, {
+    method: "PUT",
+    body: { ...hoursBase, objectId: posSolo.id, departmentId: ofiId },
+  });
+  const afterBoth = db.select().from(schema.hrHours).where(eq(schema.hrHours.id, hoursRow.id)).get();
+  ok(
+    "PUT /hours z obiektem i działem OFI → 200, zapisane oba id",
+    bothOk.status === 200 && afterBoth?.objectId === posSolo.id && afterBoth?.departmentId === ofiId,
+    { status: bothOk.status, error: bothOk.body?.error, row: afterBoth }
+  );
 
   const badPut = await call(`/hours/${hoursRow.id}`, {
     method: "PUT",
     body: { ...hoursBase, objectId: posSolo.id, departmentId: depHandlowy.id },
   });
+  const afterBad = db.select().from(schema.hrHours).where(eq(schema.hrHours.id, hoursRow.id)).get();
   ok(
-    "PUT /hours z obydwoma id → 400 (i to z powodu rozłączności, nie braku pól)",
-    badPut.status === 400 && /obiekt albo dział/.test(String(badPut.body?.error)),
-    badPut
+    "PUT /hours z obiektem i działem bez obiektów → 400 z reguły OFI (nie z braku pól), wiersz nietknięty",
+    badPut.status === 400 && OFI_RULE.test(String(badPut.body?.error)) && afterBad?.departmentId === ofiId,
+    { status: badPut.status, error: badPut.body?.error, row: afterBad }
   );
 
   const toDept = await call(`/hours/${hoursRow.id}`, {
@@ -315,6 +391,42 @@ async function main() {
     toDept.status === 200 && afterSwitch?.departmentId === depHandlowy.id && afterSwitch?.objectId === null,
     { status: toDept.status, error: toDept.body?.error, row: afterSwitch }
   );
+
+  // Kwoty-reguła 2026-11-30 (R6): potrącenia/dodatki to KWOTY — string „1.500” = 400 z polem; godziny „7.500” = 7,5
+  // (ilość, bez reguły); „1 200,50” (spacja tysięcy jak z pola Kadr) — poprawne.
+  {
+    const dept = { ...hoursBase, objectId: null, departmentId: depHandlowy.id };
+    const amb = await call(`/hours/${hoursRow.id}`, { method: "PUT", body: { ...dept, deductions: "1.500" } });
+    ok(
+      "R6: PUT /hours potrącenia „1.500” → 400 „wpisz 1500 albo 1,50”",
+      amb.status === 400 && /Potrącenia: niejednoznaczne „1\.500” — wpisz 1500 albo 1,50/.test(String(amb.body?.error)),
+      amb
+    );
+    const hrsOk = await call(`/hours/${hoursRow.id}`, { method: "PUT", body: { ...dept, workedHours: "7.500", bonuses: "1 200,50" } });
+    const r6row = db.select().from(schema.hrHours).where(eq(schema.hrHours.id, hoursRow.id)).get();
+    ok(
+      "R6: godziny „7.500” → 7,5 (ilość), dodatki „1 200,50” → 1200,5",
+      hrsOk.status === 200 && r6row?.workedHours === 7.5 && r6row?.bonuses === 1200.5,
+      { status: hrsOk.status, error: hrsOk.body?.error, row: r6row }
+    );
+    // K2/K1/K5 (retest 2026-11-30): waluta i minus nie omijają reguły; „1.500,00” (kropki tysięcy + przecinek) = 1500.
+    for (const amb of ["1.500 zł", "zł 1.500", "-1.500"]) {
+      const res = await call(`/hours/${hoursRow.id}`, { method: "PUT", body: { ...dept, deductions: amb } });
+      ok(
+        `R6: PUT /hours potrącenia „${amb}” → 400 (nie cicha 1,5)`,
+        res.status === 400 && /^Potrącenia: niejednoznaczne/.test(String(res.body?.error)),
+        res
+      );
+    }
+    const k5 = await call(`/hours/${hoursRow.id}`, { method: "PUT", body: { ...dept, bonuses: "1.500,00", deductions: "-1 500,5 zł" } });
+    const k5row = db.select().from(schema.hrHours).where(eq(schema.hrHours.id, hoursRow.id)).get();
+    ok(
+      "K5: dodatki „1.500,00” → 1500, potrącenia „-1 500,5 zł” → −1500,5",
+      k5.status === 200 && k5row?.bonuses === 1500 && k5row?.deductions === -1500.5,
+      { status: k5.status, error: k5.body?.error, row: k5row }
+    );
+    await call(`/hours/${hoursRow.id}`, { method: "PUT", body: dept });
+  }
 
   console.log("\n— carry-over —");
 
@@ -399,6 +511,31 @@ async function main() {
   };
 
   const empSolo = mkEmployee("Solo", 3000);
+
+  // K4 (retest 2026-11-30): wklejka kwot `PUT /payroll/bulk` — string „1.500” był cichą 1,5 (brak R6), a „1.500 zł”
+  // omijało regułę także w pozostałych trasach (K2). Wartość kontrolna „3 000,00” = kwota już zapisana (3000),
+  // więc kolejne asercje kosztu się nie zmieniają.
+  {
+    const soloContract = db
+      .select({ id: schema.hrContracts.id })
+      .from(schema.hrContracts)
+      .where(eq(schema.hrContracts.employeeId, empSolo.id))
+      .get()!;
+    const bulk = (mainAmount: unknown) =>
+      call("/payroll/bulk", { method: "PUT", body: { year: m1.year, month: m1.month, rows: [{ contractId: soloContract.id, mainAmount }] } });
+    const mainOf = () =>
+      db.select().from(schema.hrPayroll).where(eq(schema.hrPayroll.contractId, soloContract.id)).get()?.mainAmount;
+    for (const amb of ["1.500", "1.500 zł", "-1.500"]) {
+      const res = await bulk(amb);
+      ok(
+        `K4/R6: PUT /payroll/bulk kwota „${amb}” → 400 z polem, kwota nietknięta`,
+        res.status === 400 && /^Kwota główna: niejednoznaczne/.test(String(res.body?.error)) && mainOf() === 3000,
+        { status: res.status, error: res.body?.error, main: mainOf() }
+      );
+    }
+    const fine = await bulk("3 000,00");
+    ok("PUT /payroll/bulk „3 000,00” → 200, 3000", fine.status === 200 && mainOf() === 3000, { status: fine.status, error: fine.body?.error, main: mainOf() });
+  }
   db.insert(schema.hrHours)
     .values({
       employeeId: empSolo.id,

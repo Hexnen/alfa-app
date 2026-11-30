@@ -45,6 +45,7 @@ import {
 } from "@/components/warehouse/warehouseShared";
 import { fmtRelative, fmtTimestamp, pillClass } from "@/lib/calendar-labels";
 import { cn } from "@/lib/utils";
+import { filterNumber } from "@/lib/numberField";
 
 const alertError = (err: unknown, fallback: string) =>
   window.alert(err instanceof Error ? err.message : fallback);
@@ -87,11 +88,11 @@ type StatusMode = "active" | "archived" | "all";
 /** Wartość w selekcie oznaczająca „usługi bez wpisanego systemu”. */
 const NO_SYSTEM = "__none__";
 
-/** Kwota z pola tekstowego — przecinek jak kropka, śmieci traktujemy jak brak filtra. */
-function parseAmount(raw: string): number | undefined {
-  const n = parseFloat(raw.replace(",", "."));
-  return Number.isFinite(n) ? n : undefined;
-}
+/**
+ * Kwota z pola FILTRA — wspólny parser `filterNumber`: przecinek i spacje („1 234,56”, dawniej 1), śmieci = brak
+ * filtra. Bez R6 — filtr niczego nie zapisuje (kwoty-reguła 2026-11-30).
+ */
+const parseAmount = (raw: string): number | undefined => filterNumber(raw);
 
 /** Data z bazy na liczbę do porównań; brak lub śmieć = wartość pusta (NULLS LAST). */
 function parseDate(raw: string | null | undefined): number | null {

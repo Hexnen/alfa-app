@@ -30,6 +30,7 @@ import ordersRoutes from "../src/routes/orders.js";
 import objectsRoutes from "../src/routes/objects.js";
 import contractorsRoutes from "../src/routes/contractors.js";
 import publicRoutes from "../src/routes/public.js";
+import { issueFormToken } from "../src/lib/public-intake-guard.js";
 import { tabPermissionGuard } from "../src/middleware/auth.js";
 import { validateNIP } from "../src/utils/nip.js";
 import { syncObjectServiceFlags, todayIso } from "../src/lib/object-services.js";
@@ -100,6 +101,11 @@ const uAdm = makeUser("ADM", {}, "admin");
 const FORM = clientFor(uForm);
 const ADM = clientFor(uAdm);
 const PUB = clientFor(null);
+/**
+ * Formularz publiczny 2026-11-30 (docs/FORMULARZ-PUBLICZNY-2026-11-30.md): zgłoszenie publiczne wymaga znacznika
+ * z `GET /public/order-intake/start` (tu: podpisany „sprzed minuty”) i potwierdzenia klauzuli RODO.
+ */
+const pubGuard = () => ({ formToken: issueFormToken(Date.now() - 60_000), rodoConsent: true, website: "" });
 
 const contractor = (label: string) =>
   db.insert(schema.contractors).values({ name: `${P} ${label}`, nip: nip(), phone: "322000000", email: "b@x.invalid" }).returning().get();
@@ -311,6 +317,7 @@ const hasMoney = (row: Record<string, unknown> | undefined) => !!row && MONEY_KE
     isCameraInstallation: true, cameraCount: 2, serviceStartDate: TODAY,
     // próby podpięcia się pod kartotekę — mają wylądować w koszu
     objectId: o.id, payerContractorId: c.id, createObject: false, createContractor: false, status: "completed",
+    ...pubGuard(),
   });
   ok("F4a: publiczny → 201", res.status === 201, res);
   const text = JSON.stringify(res);
@@ -448,20 +455,34 @@ const hasMoney = (row: Record<string, unknown> | undefined) => !!row && MONEY_KE
     payerName: `${P} A1 ${label}`, payerNip: nip(), payerInvoiceEmail: "faktury@a1.invalid",
     objectName: `${P} A1 obiekt ${label}`, objectAddress: "ul. Polna 1", objectCity: "Opole", objectLocationUrl: "https://www.google.com/maps?q=50.6,17.9",
     contactPerson: "K", contactPhone: "600333444", serviceStartDate: TODAY,
+    ...pubGuard(),
+    ...extra,
+  });
+  /*
+   * Formularz publiczny 2026-11-30 (decyzja D3): kwoty, umowa i dzierżawa to pola WEWNĘTRZNE — publiczny endpoint
+   * je ignoruje, więc reguły parsera kwot (A1, R6) sprawdzamy teraz na formularzu wewnętrznym (`POST /orders`),
+   * który je przyjmuje. Te same wejścia, te same oczekiwania.
+   */
+  const intA1 = (label: string, extra: Record<string, unknown>) => ({
+    requesterName: "Jan", requesterPhone: "601000111", requesterEmail: "jan@x.invalid",
+    payerName: `${P} A1 wewn ${label}`, payerNip: nip(), payerInvoiceEmail: "fv@a1.invalid",
+    objectName: `${P} A1 wewn obiekt ${label}`, objectAddress: "ul. Polna 1", objectCity: "Opole",
+    contactPerson: "K", contactPhone: "600333444", status: "new", serviceStartDate: TODAY,
+    createContractor: true, createObject: true, objectInstallationType: "new",
     ...extra,
   });
   const ordersBefore = db.select({ id: schema.orders.id }).from(schema.orders).all().length;
-  const bad = await PUB("POST", "/public/order-intake", pubBase("abc", { monthlyAmount: "abc" }));
-  ok("A1a: publiczny — abonament „abc” → 400 z nazwą pola", bad.status === 400 && /Abonament/.test(bad.error ?? ""), bad);
-  const badThousands = await PUB("POST", "/public/order-intake", pubBase("kropka", { monthlyAmount: "1.234,56" }));
-  ok("A1b: publiczny — „1.234,56” (niejednoznaczne) → 400, nie 1,234", badThousands.status === 400, badThousands);
+  const bad = await FORM("POST", "/orders", intA1("abc", { monthlyAmount: "abc" }));
+  ok("A1a: abonament „abc” → 400 z nazwą pola", bad.status === 400 && /Abonament/.test(bad.error ?? ""), bad);
+  const badThousands = await FORM("POST", "/orders", intA1("kropka", { monthlyAmount: "1.234,56" }));
+  ok("A1b: „1.234,56” (niejednoznaczne) → 400, nie 1,234", badThousands.status === 400, badThousands);
   // Parser kwot — ujednolicenie (R6): string „1.500” w kwocie to 1500 czy 1,50? → 400 z nazwą pola i obiema
   // możliwościami, zamiast cichego 1,5 zł. Liczba JSON 1.5 i „1.50” dalej przechodzą (A1e niżej, R6b).
-  const ambig = await PUB("POST", "/public/order-intake", pubBase("r6", { monthlyAmount: "1.500" }));
-  ok("R6a: publiczny — abonament „1.500” → 400 z polem i „1500 albo 1,50”",
+  const ambig = await FORM("POST", "/orders", intA1("r6", { monthlyAmount: "1.500" }));
+  ok("R6a: abonament „1.500” → 400 z polem i „1500 albo 1,50”",
     ambig.status === 400 && /Abonament/.test(ambig.error ?? "") && /1500 albo 1,50/.test(ambig.error ?? ""), ambig);
-  const ambigRent = await PUB("POST", "/public/order-intake", pubBase("r6r", { rentalAmount: "12.000" }));
-  ok("R6a: publiczny — dzierżawa „12.000” → 400", ambigRent.status === 400 && /Dzierżawa/.test(ambigRent.error ?? ""), ambigRent);
+  const ambigRent = await FORM("POST", "/orders", intA1("r6r", { rentalAmount: "12.000" }));
+  ok("R6a: dzierżawa „12.000” → 400", ambigRent.status === 400 && /Dzierżawa/.test(ambigRent.error ?? ""), ambigRent);
   const badCams = await PUB("POST", "/public/order-intake", pubBase("kamery", { cameraCount: "2,5", isCameraInstallation: true }));
   ok("A1c: publiczny — kamery „2,5” → 400 (liczba całkowita)", badCams.status === 400 && /całkowit/.test(badCams.error ?? ""), badCams);
   // R8 (retest ankiety 2026-11-28): publiczny formularz celowo odrzuca start > 30 dni wstecz — komunikat z datą
@@ -472,19 +493,23 @@ const hasMoney = (row: Record<string, unknown> | undefined) => !!row && MONEY_KE
   ok("R8: publiczny — start 40 dni wstecz → 400 „najwcześniej dd.mm.rrrr (maks. 30 dni wstecz)”",
     old40.status === 400 && /najwcześniej \d{2}\.\d{2}\.\d{4} \(maks\. 30 dni wstecz\)/.test(old40.error ?? "") && !/\d{4}-\d{2}-\d{2}/.test(old40.error ?? ""), old40);
   ok("A1d: po odrzuceniach nie powstało żadne zlecenie", db.select({ id: schema.orders.id }).from(schema.orders).all().length === ordersBefore);
+  const goodInt = await FORM("POST", "/orders", intA1("dobre", { monthlyAmount: "1,5", rentalAmount: "1 234,56", contractLengthMonths: "36" }));
+  const goodIntRow = goodInt.data?.id ? db.select().from(schema.orders).where(eq(schema.orders.id, goodInt.data.id)).get() : undefined;
+  ok("A1e: „1,5” → 1.5, „1 234,56” → 1234.56 (bez zmiany rzędu wielkości)", goodInt.status === 201 && goodIntRow?.monthlyAmount === 1.5 && goodIntRow?.rentalAmount === 1234.56, { st: goodInt.status, e: goodInt.error, m: goodIntRow?.monthlyAmount, r: goodIntRow?.rentalAmount });
+  const okDot = await FORM("POST", "/orders", intA1("r6ok", { monthlyAmount: "1.50", rentalAmount: 1.5 }));
+  const okDotRow = okDot.data?.id ? db.select().from(schema.orders).where(eq(schema.orders.id, okDot.data.id)).get() : undefined;
+  ok("R6b: „1.50” (string) i 1.5 (liczba JSON) przechodzą bez zmian", okDot.status === 201 && okDotRow?.monthlyAmount === 1.5 && okDotRow?.rentalAmount === 1.5, { st: okDot.status, e: okDot.error, m: okDotRow?.monthlyAmount, r: okDotRow?.rentalAmount });
+  // Publiczny: kwoty z body (nawet śmieci) są ignorowane — zgłoszenie powstaje bez kwot (uzupełnia biuro).
   const good = await PUB(
     "POST",
     "/public/order-intake",
     pubBase("dobre", {
-      monthlyAmount: "1,5", rentalAmount: "1 234,56", contractLengthMonths: "36",
-      contractorAddress: "ul. Wykazowa 7", contractorCity: "Opole", contractorPostalCode: "45-001", contractorEmail: "faktury@a1.invalid",
+      monthlyAmount: "abc", rentalAmount: "1 234,56", contractLengthMonths: "36",
+      contractorAddress: "ul. Wykazowa 7", contractorCity: "Opole", contractorPostalCode: "45-001", contractorEmail: "inny@a1.invalid",
     })
   );
   const goodRow = db.select().from(schema.orders).where(eq(schema.orders.orderNumber, good.data?.orderNumber ?? "")).get();
-  ok("A1e: publiczny — „1,5” → 1.5, „1 234,56” → 1234.56 (bez zmiany rzędu wielkości)", good.status === 201 && goodRow?.monthlyAmount === 1.5 && goodRow?.rentalAmount === 1234.56, { st: good.status, e: good.error, m: goodRow?.monthlyAmount, r: goodRow?.rentalAmount });
-  const okDot = await PUB("POST", "/public/order-intake", pubBase("r6ok", { monthlyAmount: "1.50", rentalAmount: 1.5 }));
-  const okDotRow = db.select().from(schema.orders).where(eq(schema.orders.orderNumber, okDot.data?.orderNumber ?? "")).get();
-  ok("R6b: publiczny — „1.50” (string) i 1.5 (liczba JSON) przechodzą bez zmian", okDot.status === 201 && okDotRow?.monthlyAmount === 1.5 && okDotRow?.rentalAmount === 1.5, { st: okDot.status, e: okDot.error, m: okDotRow?.monthlyAmount, r: okDotRow?.rentalAmount });
+  ok("D3: publiczny — kwoty, umowa i dzierżawa z body ignorowane (201, w zleceniu puste)", good.status === 201 && goodRow?.monthlyAmount == null && goodRow?.rentalAmount == null && goodRow?.contractLengthMonths == null, { st: good.status, e: good.error, m: goodRow?.monthlyAmount, r: goodRow?.rentalAmount });
   const goodCtr = goodRow?.payerContractorId ? db.select().from(schema.contractors).where(eq(schema.contractors.id, goodRow.payerContractorId)).get() : undefined;
   ok("A8a: publiczny — nowy kontrahent z adresem z wykazu i mailem do faktur", goodCtr?.address === "ul. Wykazowa 7" && goodCtr?.postalCode === "45-001" && goodCtr?.city === "Opole" && goodCtr?.email === "faktury@a1.invalid", goodCtr);
 

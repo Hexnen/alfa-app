@@ -56,6 +56,7 @@ import { EmployeePicker } from "./kadry/EmployeePicker";
 // Okres obowiązywania umowy (migracja 0112) — formatowanie wspólne z kartoteką.
 import { datePl, shiftIsoDate } from "./kadry/contract-period";
 import { cn } from "@/lib/utils";
+import { ambiguousAmountError } from "@/lib/ambiguousAmount";
 
 const SELECT_CLS =
   "flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm";
@@ -114,12 +115,15 @@ function NumField({
   onChange,
   hint,
   prev,
+  amount,
 }: {
   id: string;
   label: string;
   value: string;
   onChange: (v: string) => void;
   hint?: string;
+  /** Pole KWOTOWE (zł) — „1.500” to błąd pola (R6, kwoty-reguła 2026-11-30); godziny bez tej flagi. */
+  amount?: boolean;
   /**
    * Wartość z POPRZEDNIEGO MIESIĄCA, gotowa do wyświetlenia („168"). W pustym
    * polu jest podpowiedzią (placeholder), pod polem — punktem odniesienia,
@@ -131,7 +135,8 @@ function NumField({
   // razu (czerwona ramka + komunikat), a `hasInvalidNums` niżej nie pozwala
   // wysłać takiego formularza: `fieldToNum` zwróciłby `null`, czyli po cichu
   // wyczyściłby kwotę.
-  const invalid = !isNumFieldValid(value);
+  const message = !isNumFieldValid(value) ? NUM_FIELD_ERROR : amount ? ambiguousAmountError(value) : null;
+  const invalid = message != null;
   return (
     <div className="space-y-2">
       <Label
@@ -160,7 +165,7 @@ function NumField({
       )}
       {invalid && (
         <p id={`${id}-error`} className="text-xs text-destructive">
-          {NUM_FIELD_ERROR}
+          {message}
         </p>
       )}
     </div>
@@ -176,7 +181,26 @@ function NumField({
  * pustego pola, i dla śmiecia: bez niej „12h” zapisywałoby się jako brak kwoty.
  */
 const hasInvalidNums = (fields: Record<string, string>): boolean =>
-  Object.values(fields).some((v) => !isNumFieldValid(v));
+  Object.entries(fields).some(
+    ([k, v]) => !isNumFieldValid(v) || (KADRY_AMOUNT_KEYS.has(k) && ambiguousAmountError(v) != null),
+  );
+
+/**
+ * Pola formularzy Kadr, które są KWOTAMI w zł (R6 — „1.500” to błąd). Godziny, etat i nadpisania godzin — nie.
+ * Lustro list kwot w `src/routes/hr.ts` (`parseNumericFields(..., amountKeys)`).
+ */
+const KADRY_AMOUNT_KEYS = new Set([
+  "deductions",
+  "bonuses",
+  "mainAmount",
+  "bonusRate",
+  "rateAdjustment",
+  "bonusAmountOverride",
+  "rate",
+  "amount",
+  "rorBase",
+  "cashOverride",
+]);
 
 /** Komunikat pod przyciskiem „Zapisz”, gdy formularz ma niepoprawną liczbę. */
 const INVALID_NUMS_ERROR =
@@ -666,6 +690,7 @@ export function HrHoursForm({
               id="hrh-ded"
               label="Potrącenia netto (zł)"
               value={fields.deductions}
+              amount
               onChange={set("deductions")}
               hint="Kwota potrąceń NETTO — pomniejsza premię/potrącenie w wynagrodzeniu"
             />
@@ -673,6 +698,7 @@ export function HrHoursForm({
               id="hrh-bon"
               label="Dodatki / premie netto (zł)"
               value={fields.bonuses}
+              amount
               onChange={set("bonuses")}
               hint="Kwota premii NETTO — powiększa premię/potrącenie w wynagrodzeniu"
             />
@@ -1380,6 +1406,7 @@ export function HrPayrollForm({
               id="hrp-main"
               label="Kwota główna netto (zł)"
               value={fields.mainAmount}
+              amount
               onChange={set("mainAmount")}
               hint="Kwota wypłaty głównej NETTO (na rękę) od księgowości — z niej liczy się stawka netto (kwota ÷ faktyczne godziny). Kadry nie operują kwotami brutto."
             />
@@ -1387,6 +1414,7 @@ export function HrPayrollForm({
               id="hrp-rate"
               label="Stawka dodatku netto (zł/h)"
               value={fields.bonusRate}
+              amount
               onChange={set("bonusRate")}
               hint="Stawka netto za godziny dodatku; pusta → używana stawka netto z wypłaty głównej"
             />
@@ -1394,6 +1422,7 @@ export function HrPayrollForm({
               id="hrp-adj"
               label="Wyrównanie stawki (zł/h)"
               value={fields.rateAdjustment}
+              amount
               onChange={set("rateAdjustment")}
               hint="Dopłata do stawki: kwota wyrównania = wyrównanie × fakt godziny"
             />
@@ -1438,6 +1467,7 @@ export function HrPayrollForm({
                 id="hrp-bonus"
                 label="Kwota dodatku (zł)"
                 value={fields.bonusAmountOverride}
+                amount
                 onChange={set("bonusAmountOverride")}
                 hint="Nadpisuje kwotę dodatku (godziny dodatku × stawka)"
               />
@@ -1666,6 +1696,7 @@ export function HrOfficeForm({
               id="hro-rate"
               label="Stawka netto (zł/h)"
               value={fields.rate}
+              amount
               onChange={set("rate")}
               hint="Stawka godzinowa NETTO — używana z godzinami do księgowej"
             />
@@ -1673,12 +1704,14 @@ export function HrOfficeForm({
               id="hro-ded"
               label="Potrącenia (zł)"
               value={fields.deductions}
+              amount
               onChange={set("deductions")}
             />
             <NumField
               id="hro-bon"
               label="Dodatki netto (zł)"
               value={fields.bonuses}
+              amount
               onChange={set("bonuses")}
             />
           </div>
@@ -1688,6 +1721,7 @@ export function HrOfficeForm({
               id="hro-amount"
               label="Kwota netto (zł)"
               value={fields.amount}
+              amount
               onChange={set("amount")}
               hint="Pełna kwota wypłaty NETTO; pusta → liczona jako godziny do księgowej × stawka netto"
             />
@@ -1695,6 +1729,7 @@ export function HrOfficeForm({
               id="hro-ror"
               label="Podstawa ROR netto (zł)"
               value={fields.rorBase}
+              amount
               onChange={set("rorBase")}
               hint="Część kwoty netto idąca przelewem na rachunek (podaje księgowość)"
             />
@@ -1702,6 +1737,7 @@ export function HrOfficeForm({
               id="hro-cash"
               label="Delegacje / gotówka netto (zł)"
               value={fields.cashOverride}
+              amount
               onChange={set("cashOverride")}
               hint="Pusta → liczona jako kwota netto − podstawa ROR (gdy dodatnia)"
             />

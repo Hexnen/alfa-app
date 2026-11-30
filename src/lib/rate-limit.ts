@@ -132,6 +132,17 @@ export function createRateLimiter({
  * omijalny (patrz nagłówek pliku). Bez obu nagłówków zostaje adres z gniazda.
  */
 export function clientIp(c: Context): string {
+  /*
+   * Formularz publiczny 2026-11-30 (H2 z retestu ankiety): gdy przed Traefikiem stoi JESZCZE JEDNO proxy
+   * (np. Cloudflare), ostatni człon XFF to adres tego proxy — wszyscy klienci dzieliliby jeden klucz limitu.
+   * Wtedy w env ustawia się nagłówek, który to proxy nadpisuje adresem klienta (`CLIENT_IP_HEADER=cf-connecting-ip`).
+   * Bez zmiennej zachowanie jak dotąd. Nagłówkowi ufamy tylko, gdy ruch NIE może ominąć tego proxy.
+   */
+  const custom = process.env.CLIENT_IP_HEADER?.trim().toLowerCase();
+  if (custom) {
+    const v = c.req.header(custom)?.split(",")[0]?.trim();
+    if (v) return v;
+  }
   const forwarded = c.req.header("x-forwarded-for");
   if (forwarded) {
     const parts = forwarded.split(",").map((s) => s.trim()).filter(Boolean);

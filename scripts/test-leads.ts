@@ -136,7 +136,7 @@ function makeUser(suffix: string, permissions: PermissionMap): User {
     .get();
 }
 
-type Res = { status: number; success?: boolean; data?: unknown; error?: string };
+type Res = { status: number; success?: boolean; data?: unknown; error?: string; code?: string; field?: string };
 
 /** Klient HTTP dla usera: kontekst jak po requireAuth + prawdziwy strażnik zakładek. */
 function clientFor(user: User) {
@@ -257,6 +257,33 @@ try {
   ok("POST bez tytułu → 400", nameless.status === 400, nameless);
   const badRef = await S("POST", "/leads", { title: `${PREFIX} Zły ref`, salespersonId: 999_999 });
   ok("POST z nieistniejącym handlowcem → 400", badRef.status === 400, badRef);
+
+  // Kwoty-reguła 2026-11-30 (R6): kwota szacunkowa jako string — „1.500” = 400 wskazujące pole, przecinek i spacje działają.
+  {
+    const amb = await S("PUT", `/leads/${otherId}`, { estimatedMonthly: "1.500" });
+    ok(
+      "R6: PUT abonament (szacunek) „1.500” → 400 AMBIGUOUS_AMOUNT z polem",
+      amb.status === 400 && amb.code === "AMBIGUOUS_AMOUNT" && amb.field === "estimatedMonthly" && /wpisz 1500 albo 1,50/.test(amb.error ?? ""),
+      amb
+    );
+    const ambSetup = await S("PUT", `/leads/${otherId}`, { estimatedSetup: "12.000" });
+    ok("R6: PUT wdrożenie (szacunek) „12.000” → 400 z polem", ambSetup.status === 400 && ambSetup.field === "estimatedSetup", ambSetup);
+    // K2 (retest 2026-11-30): „1.500 zł” omijało regułę (cicha 1,5).
+    const ambZl = await S("PUT", `/leads/${otherId}`, { estimatedMonthly: "1.500 zł" });
+    ok("R6/K2: PUT abonament „1.500 zł” → 400 z polem", ambZl.status === 400 && ambZl.field === "estimatedMonthly", ambZl);
+    const junk = await S("PUT", `/leads/${otherId}`, { estimatedMonthly: "abc" });
+    ok("R6: PUT abonament „abc” → 400", junk.status === 400, junk);
+    const good = await S("PUT", `/leads/${otherId}`, { estimatedMonthly: "1 234,56", estimatedSetup: "1,5" });
+    ok(
+      "R6: PUT „1 234,56” / „1,5” → 200 (1234,56 / 1,5)",
+      good.status === 200 && leadOf(good).estimatedMonthly === 1234.56 && leadOf(good).estimatedSetup === 1.5,
+      good
+    );
+    const dot = await S("PUT", `/leads/${otherId}`, { estimatedMonthly: "1.50" });
+    ok("R6: PUT „1.50” → 200 (1,5 — dwie cyfry po kropce nie są niejednoznaczne)", dot.status === 200 && leadOf(dot).estimatedMonthly === 1.5, dot);
+    const back = await S("PUT", `/leads/${otherId}`, { estimatedMonthly: 800, estimatedSetup: null });
+    ok("R6: przywrócenie kwot szansy → 200", back.status === 200 && leadOf(back).estimatedMonthly === 800, back);
+  }
 
   const updated = await S("PUT", `/leads/${leadId}`, { probability: 60, city: "Gliwice" });
   ok("PUT /leads/:id → 200", updated.status === 200, updated);

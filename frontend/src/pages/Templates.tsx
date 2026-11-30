@@ -32,6 +32,7 @@ import {
   type CameraModelType,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { filterNumber } from "@/lib/numberField";
 
 const typeLabels: Record<CameraModelType, string> = {
   bullet: "Tubowa",
@@ -72,11 +73,11 @@ const NO_MANUFACTURER = "__none__";
 /** Filtr aktywności szablonu. */
 type StatusMode = "all" | "active" | "inactive";
 
-/** Liczba z pola tekstowego — przecinek jak kropka, śmieci traktujemy jak brak filtra. */
-function parseAmount(raw: string): number | undefined {
-  const n = parseFloat(raw.replace(",", "."));
-  return Number.isFinite(n) ? n : undefined;
-}
+/**
+ * Liczba z pola FILTRA (zasięg w metrach — nie kwota) — wspólny parser `filterNumber`: przecinek i spacje, śmieci =
+ * brak filtra (kwoty-reguła 2026-11-30; dawniej `parseFloat` czytał prefiks „30m” → 30, a „1 000” → 1).
+ */
+const parseAmount = (raw: string): number | undefined => filterNumber(raw);
 
 /**
  * Rozdzielczość („4MP”) i zasięg IR („30m”) trzymamy jako wolny tekst, ale

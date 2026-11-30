@@ -1159,6 +1159,35 @@ try {
       logs.some((l) => l.action === "deleted" && l.objectId === objA.id),
     logs.map((l) => [l.action, l.field, l.objectId])
   );
+
+  // -------------------------------------------------------------------------
+  // Kwoty-reguła 2026-11-30 (R6): „Wartość umowy” jako string „1.500” → 400 (1500 czy 1,50?), nie cicha 1,5.
+  // -------------------------------------------------------------------------
+  {
+    const reg = async (method: "POST" | "PUT" | "DELETE", path: string, body?: unknown) => {
+      const res = await asAdmin.request(path, {
+        method,
+        ...(body === undefined ? {} : { body: JSON.stringify(body), headers: { "Content-Type": "application/json" } }),
+      });
+      return { status: res.status, json: (await res.json().catch(() => ({}))) as { error?: string; data?: { id: number; value: number | null } } };
+    };
+    const base = { objectId: objA.id, contractNumber: `${PREFIX}R6`, startDate: "2026-01-01" };
+    const amb = await reg("POST", "/contracts", { ...base, value: "1.500" });
+    ok(
+      "R6: POST /contracts value „1.500” → 400 z polem i obiema możliwościami",
+      amb.status === 400 && /Wartość umowy.*niejednoznaczne „1\.500” — wpisz 1500 albo 1,50/.test(amb.json.error ?? ""),
+      amb
+    );
+    const good = await reg("POST", "/contracts", { ...base, value: "1 234,56" });
+    ok("R6: POST /contracts value „1 234,56” → 201 i 1234,56", good.status === 201 && good.json.data?.value === 1234.56, good);
+    if (good.json.data?.id) {
+      const put = await reg("PUT", `/contracts/${good.json.data.id}`, { ...base, value: "12.000" });
+      ok("R6: PUT /contracts value „12.000” → 400", put.status === 400, put);
+      const num = await reg("PUT", `/contracts/${good.json.data.id}`, { ...base, value: 1.5 });
+      ok("R6: PUT /contracts value liczbą JSON 1.5 → 200 (reguła tylko dla stringów)", num.status === 200 && num.json.data?.value === 1.5, num);
+      await reg("DELETE", `/contracts/${good.json.data.id}`);
+    }
+  }
 } finally {
   const n = cleanup();
   console.log(`(posprzątano ${n} draftów testowych)`);

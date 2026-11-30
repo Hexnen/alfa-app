@@ -94,6 +94,21 @@ export function parseCoords(raw: string): LatLng | null {
 }
 
 /**
+ * Retest 2026-11-30 runda 2 (R3): współrzędne z PRZECINKIEM dziesiętnym („52,2297 21,0122”, „52,2297; 21,0122”) →
+ * „52.2297, 21.0122” (postać, którą rozumie `parseCoords`). `null`, gdy to nie taki zapis albo poza zakresem.
+ * Lustro `coordsFromText` z src/lib/maps-url.ts. Używa tylko formularz publiczny (`LocationPicker acceptCommaDecimals`) —
+ * formularze wewnętrzne bez zmian zachowania.
+ */
+export function commaDecimalCoords(raw: string): string | null {
+  const m = /^(-?\d{1,3}(?:,\d+)?)\s*[;\s]\s*(-?\d{1,3}(?:,\d+)?)$/.exec((raw ?? "").trim());
+  if (!m) return null;
+  const lat = Number(m[1].replace(",", "."));
+  const lng = Number(m[2].replace(",", "."));
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+  return `${lat}, ${lng}`;
+}
+
+/**
  * True when the raw text is something we can place directly — coordinates or an
  * http(s) link (Google Maps) — rather than a free-text address to geocode.
  */

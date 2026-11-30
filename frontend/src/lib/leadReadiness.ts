@@ -10,6 +10,7 @@
  *   w tabelce — zapis i tak przelicza serwer.
  */
 import {
+  apiErrorBody,
   apiErrorCode,
   apiErrorMissingItems,
   apiErrorTargetStage,
@@ -125,6 +126,11 @@ export function leadFieldErrorOf(err: unknown): { field: string; message: string
   const msg = err instanceof Error ? err.message : "";
   const code = apiErrorCode(err);
   if (code && LEAD_FIELD_BY_CODE[code]) return { field: LEAD_FIELD_BY_CODE[code], message: msg };
+  // Kwota „1.500” (R6) — backend podaje klucz pola (`estimatedMonthly`, `estimatedSetup`).
+  if (code === "AMBIGUOUS_AMOUNT") {
+    const field = apiErrorBody(err)?.field;
+    if (typeof field === "string") return { field, message: msg };
+  }
   const tooLong = /^Pole (\w+) jest za długie \(maks\. (\d+) znaków\)/.exec(msg);
   if (tooLong) {
     const [, key, max] = tooLong;

@@ -33,6 +33,7 @@ import { usePerms } from "@/auth/permissions";
 import { ReadOnlyBanner } from "@/components/ReadOnlyBanner";
 import { RichText } from "@/components/RichText";
 import { OrderApplyToObject } from "@/components/OrderApplyToObject";
+import { OrderNotifyStatus } from "@/components/OrderNotifyStatus";
 import { camerasCount } from "@/lib/calendar-labels";
 
 const orderStatusLabels: Record<string, string> = {
@@ -110,6 +111,61 @@ export function OrderDetails() {
           {orderStatusLabels[order.status]}
         </Badge>
       </div>
+
+      {/* Formularz publiczny 2026-11-30: zgłoszenie klienta ze strony — kwoty i warunki uzupełnia biuro. */}
+      {/*
+        Retest P1/P7: pasek mówi dokładnie, co zrobić — i znika do „Od klienta”, gdy biuro uzupełniło kwoty.
+        Osoba prywatna: kartoteka kontrahentów wymaga NIP-u, więc zlecenie zostaje bez kontrahenta i obiektu.
+      */}
+      {order.publicIntake && (() => {
+        const missing = order.monthlyAmount == null && order.rentalAmount == null;
+        const person = order.publicIntake === "osoba" && !order.payerNip;
+        return (
+          <div
+            className={
+              "rounded-md border px-4 py-2 text-sm " +
+              (missing ? "border-amber-300 bg-amber-50 text-amber-900" : "border-slate-200 bg-slate-50 text-slate-700")
+            }
+            data-testid="zlecenie-public-intake"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <strong>Zgłoszenie klienta z formularza na stronie{person ? " — osoba prywatna" : ""}</strong>
+                {missing ? (
+                  <>
+                    . Klient nie podaje kwot ani warunków — kliknij „Edytuj” i uzupełnij abonament, długość umowy,
+                    dzierżawę i wystawcę faktury, potem ustaw status
+                    {person
+                      ? ". Osoba prywatna nie trafia do kartoteki kontrahentów (wymaga NIP-u): w edycji zostaw „Osoba prywatna (bez NIP-u)”, a jeśli to jednak firma — wybierz „Firma — uzupełnij NIP”."
+                      : "."}
+                  </>
+                ) : (
+                  <> — kwoty uzupełnione przez biuro{person ? " (zlecenie bez kontrahenta i obiektu w kartotece)" : ""}.</>
+                )}
+                {order.publicIntakePossibleDuplicateOf ? (
+                  <div className="mt-1" data-testid="zlecenie-possible-duplicate">
+                    Możliwy duplikat zgłoszenia <strong>{order.publicIntakePossibleDuplicateOf}</strong> (to samo miejsce od
+                    tego samego klienta w ciągu doby, inna treść) — sprawdź przed obsługą.
+                  </div>
+                ) : null}
+              </div>
+              {editable && (
+                <Button
+                  size="sm"
+                  variant={missing ? "default" : "outline"}
+                  data-testid="zlecenie-public-intake-edit"
+                  onClick={() => navigate("/orders", { state: { editOrderId: order.id } })}
+                >
+                  Edytuj
+                </Button>
+              )}
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Powiadomienie o nowym zleceniu na adres z Administracja → Poczta (wysłane / nie wysłano — ponów). */}
+      <OrderNotifyStatus orderId={order.id} canRetry={editable} />
 
       {/* Pochodzenie z lejka handlowego — pasek nad treścią, nie karta na dole:
           to kontekst całego dokumentu („skąd to zlecenie"), a nie jego pole. */}
@@ -417,7 +473,7 @@ export function OrderDetails() {
                 </div>
                 <div>
                   <dt className="text-sm text-muted-foreground">NIP</dt>
-                  <dd className="font-medium">{order.payerNip}</dd>
+                  <dd className="font-medium">{order.payerNip || "— (osoba prywatna)"}</dd>
                 </div>
                 {order.payerInvoiceEmail && (
                   <div>
@@ -473,6 +529,13 @@ export function OrderDetails() {
             </CardHeader>
             <CardContent>
               <div className="space-y-3">
+                {/* Zgłoszenie od klienta bez kwot: „do ustalenia” zamiast pustej karty (nic nie udaje ustalonej ceny). */}
+                {order.publicIntake && order.monthlyAmount == null && order.rentalAmount == null && (
+                  <div data-testid="zlecenie-finanse-do-ustalenia">
+                    <dt className="text-sm text-muted-foreground">Abonament i warunki</dt>
+                    <dd className="font-medium text-amber-700">do ustalenia przez biuro</dd>
+                  </div>
+                )}
                 {order.monthlyAmount && (
                   <div>
                     <dt className="text-sm text-muted-foreground">Kwota miesięczna</dt>

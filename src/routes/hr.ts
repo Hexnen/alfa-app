@@ -95,6 +95,7 @@ import hrLive, { hrLivePublisher } from "./hr-live.js";
 // Wymiar czasu pracy z art. 130 k.p. i słownik dni wolnych (src/routes/hr-norms.ts,
 // wyliczenie w src/lib/hr-norms.ts) — montowane na końcu pliku.
 import hrNorms from "./hr-norms.js";
+import { ambiguousAmountError, decimalFromText } from "../lib/money.js";
 
 const app = new Hono();
 
@@ -245,6 +246,8 @@ type DbOrTx = typeof db | Tx;
 // zamyka obie strony: to, co nie wygląda jak liczba, jest null i o dalszym losie
 // (400 czy „brak wartości") decyduje wywołujący przez `isBlank()`.
 const DECIMAL_RE = /^-?\d+(\.\d+)?$/;
+/** Pola wypłaty w zł (R6) — nadpisania godzin to ilości. */
+const PAYROLL_AMOUNT_KEYS = ["mainAmount", "bonusRate", "rateAdjustment", "bonusAmountOverride"] as const;
 function toNum(v: unknown): number | null {
   if (typeof v === "number" && Number.isFinite(v)) return v;
   if (typeof v === "string") {
@@ -268,11 +271,18 @@ function optionalNum(
   body: Record<string, unknown>,
   key: string,
   label: string,
+  amount = false,
 ): { value: number | null; error?: string } {
   const raw = body[key];
   if (isBlank(raw)) return { value: null };
-  const n = toNum(raw);
-  if (n == null) return { value: null, error: `${label}: nieprawidłowa liczba` };
+  // Kwoty-reguła 2026-11-30: string jak z pola Kadr (`fieldToNum` na froncie) — spacje/NBSP jako separator
+  // tysięcy i „zł” („3 200,00” — dawniej 400). KWOTA (`amount`) odrzuca niejednoznaczne „1.500” (R6).
+  if (amount) {
+    const ambiguous = ambiguousAmountError(raw, label);
+    if (ambiguous) return { value: null, error: ambiguous };
+  }
+  const n = typeof raw === "string" ? decimalFromText(raw) : toNum(raw);
+  if (n == null || !Number.isFinite(n)) return { value: null, error: `${label}: nieprawidłowa liczba` };
   return { value: n };
 }
 
@@ -284,10 +294,12 @@ function optionalNum(
 function parseNumericFields<K extends string>(
   body: Record<string, unknown>,
   labels: Record<K, string>,
+  /** Pola KWOTOWE (zł) — R6; godziny i normy bez reguły. */
+  amountKeys: readonly string[] = [],
 ): { data?: Record<K, number | null>; error?: string } {
   const data = {} as Record<K, number | null>;
   for (const key of Object.keys(labels) as K[]) {
-    const { value, error } = optionalNum(body, key, labels[key]);
+    const { value, error } = optionalNum(body, key, labels[key], amountKeys.includes(key));
     if (error) return { error };
     data[key] = value;
   }
@@ -1828,7 +1840,7 @@ function parseHours(body: Record<string, unknown>): {
   // Pola liczbowe opcjonalne: puste → null, „12h" → 400 z nazwą pola — ta sama
   // zasada, co dla `departmentId` i `sortOrder`; wcześniej te pola zerowały się
   // po cichu i zapis wracał 201.
-  const nums = parseNumericFields(body, HOURS_LABELS);
+  const nums = parseNumericFields(body, HOURS_LABELS, ["deductions", "bonuses"]);
   if (nums.error || !nums.data) return { error: nums.error };
   // Godziny nie bywają ujemne — `-8` to literówka, a zapisana zaniżałaby sumę
   // miesiąca i (przy UoP) fakt godzin do wypłaty. Kwoty (potrącenia/dodatki)
@@ -3331,7 +3343,7 @@ app.put("/payroll", async (c) => {
     maxHoursOverride: "Godziny maks. (nadpisanie)",
     actualHoursOverride: "Godziny faktyczne (nadpisanie)",
     bonusAmountOverride: "Kwota dodatku (nadpisanie)",
-  });
+  }, PAYROLL_AMOUNT_KEYS);
   if (nums.error || !nums.data) {
     return c.json<ApiResponse<null>>({ success: false, error: nums.error }, 400);
   }
@@ -3454,7 +3466,8 @@ app.put("/payroll/bulk", async (c) => {
       );
     }
     seen.add(contractId);
-    const { value, error } = optionalNum(row, "mainAmount", "Kwota główna");
+    // K4 (retest 2026-11-30): kwota — R6 jak w pojedynczym zapisie wypłaty (string „1.500” → 400, nie 1,5).
+    const { value, error } = optionalNum(row, "mainAmount", "Kwota główna", true);
     if (error) return c.json<ApiResponse<null>>({ success: false, error }, 400);
     parsed.push({ contractId, mainAmount: value });
   }
@@ -3568,7 +3581,7 @@ app.post("/payroll/preview", async (c) => {
     maxHoursOverride: "Godziny maks. (nadpisanie)",
     actualHoursOverride: "Godziny faktyczne (nadpisanie)",
     bonusAmountOverride: "Kwota dodatku (nadpisanie)",
-  });
+  }, PAYROLL_AMOUNT_KEYS);
   if (nums.error || !nums.data) {
     return c.json<ApiResponse<null>>({ success: false, error: nums.error }, 400);
   }
@@ -3610,7 +3623,7 @@ function parseOffice(body: Record<string, unknown>): {
     rorBase: "Podstawa ROR",
     cashOverride: "Gotówka (nadpisanie)",
   } as const;
-  const nums = parseNumericFields(body, labels);
+  const nums = parseNumericFields(body, labels, ["deductions", "bonuses", "rate", "amount", "rorBase", "cashOverride"]);
   if (nums.error || !nums.data) return { error: nums.error };
   // Wszystko tu jest godzinami albo kwotami do WYPŁATY — ujemna „podstawa ROR"
   // czy ujemna kwota nie ma interpretacji (potrącenia są kolumną samą w sobie,

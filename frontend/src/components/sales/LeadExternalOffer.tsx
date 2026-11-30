@@ -32,6 +32,7 @@ import {
 import { pillClass, type PillTone } from "@/lib/calendar-labels";
 import { cn, formatDate } from "@/lib/utils";
 import { fmtZl as fmtZlShared } from "@/components/sales/LeadHeader";
+import { ambiguousAmountError, parseDecimalFieldValue } from "@/lib/numberField";
 
 const STATUS_META: Record<LeadExternalOfferStatus, { label: string; tone: PillTone }> = {
   sent: { label: "Wysłana", tone: "sky" },
@@ -49,12 +50,16 @@ function todayIso(): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
-/** „1 234,50” → 1234.5; puste → null; śmieci → NaN (walidacja w formularzu). */
-function parseNum(raw: string): number | null {
-  const t = raw.trim().replace(/\s/g, "").replace(",", ".");
-  if (!t) return null;
-  return /^\d+(\.\d+)?$/.test(t) ? Number(t) : NaN;
+/**
+ * „1 234,50” → 1234.5; puste → null; śmieci → NaN (walidacja w formularzu). Wspólny parser pól liczbowych
+ * (`lib/numberField`); kwoty (`amount`) odrzucają niejednoznaczne „1.500” (R6) — wtedy `NaN` + komunikat z `amountMsg`.
+ */
+function parseNum(raw: string, amount = false): number | null {
+  const v = parseDecimalFieldValue(raw, { min: 0, empty: "null", amount });
+  return v === undefined ? NaN : v;
 }
+/** Komunikat błędu kwoty: R6 („wpisz 1500 albo 1,50”) albo ogólny. */
+const amountMsg = (raw: string) => ambiguousAmountError(raw) ?? "Nieprawidłowa kwota";
 
 const numText = (v: number | null | undefined) => (v == null ? "" : String(v).replace(".", ","));
 
@@ -349,11 +354,11 @@ export function LeadExternalOfferDialog({
     if (!number) e.number = "Wpisz numer oferty z V-Tools";
     if (!/^\d{4}-\d{2}-\d{2}$/.test(f.offerDate)) e.offerDate = "Podaj datę oferty";
     else if (f.offerDate > todayIso()) e.offerDate = "Data nie może być z przyszłości";
-    const monthly = parseNum(f.monthlyNet);
+    const monthly = parseNum(f.monthlyNet, true);
     if (monthly === null) e.monthlyNet = "Wpisz abonament (0, gdy bez abonamentu)";
-    else if (Number.isNaN(monthly)) e.monthlyNet = "Nieprawidłowa kwota";
-    const setup = parseNum(f.setupNet);
-    if (setup !== null && Number.isNaN(setup)) e.setupNet = "Nieprawidłowa kwota";
+    else if (Number.isNaN(monthly)) e.monthlyNet = amountMsg(f.monthlyNet);
+    const setup = parseNum(f.setupNet, true);
+    if (setup !== null && Number.isNaN(setup)) e.setupNet = amountMsg(f.setupNet);
     if (!e.monthlyNet && !e.setupNet && !((monthly ?? 0) > 0) && !((setup ?? 0) > 0)) {
       e.monthlyNet = "Podaj abonament albo kwotę wdrożenia";
     }

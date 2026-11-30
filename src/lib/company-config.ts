@@ -8,6 +8,7 @@
  * gdy wpis w bazie jest uszkodzony. Panel admina: /admin/firma (src/routes/admin-company.ts).
  */
 import { getSetting } from "./settings.js";
+import { ambiguousAmountError, decimalFromText } from "./money.js";
 
 // ---------------------------------------------------------------------------
 // Słowniki
@@ -179,6 +180,31 @@ export interface CompanySettingsValues {
    * i dalej liczą się w lejku. Ścieżka przejściowa — docelowo wyłączona, gdy ofertowanie w CRM ruszy w całości.
    */
   vtoolsOffersEnabled: boolean;
+  /*
+   * FORMULARZ ZGŁOSZEŃ NA STRONIE (`/formularz/zlecenie`, docs/FORMULARZ-PUBLICZNY-2026-11-30.md).
+   * Klauzula informacyjna RODO i dane w nagłówku formularza. Bez migracji — klucze `company.public_form_*`.
+   */
+  /**
+   * Spółka-administrator danych z formularza: id spółki z kartoteki Spółek (`companies.id` jako tekst; retest runda 2
+   * — R2: stary zapis skrótem `companies.name` zamieniany na id przy odczycie, src/lib/public-form-rodo.ts).
+   * Z niej bierzemy pełną nazwę, adres, NIP i KRS do klauzuli i nagłówka. Pusta = pierwsza aktywna spółka z NIP-em.
+   */
+  publicFormControllerCompany: string;
+  /** Telefon biura pokazywany w formularzu („zadzwoń”) i w klauzuli. Pusty = bez numeru. */
+  publicFormPhone: string;
+  /** E-mail w sprawach danych osobowych (klauzula RODO). Pusty = punkt bez adresu e-mail. */
+  publicFormPrivacyEmail: string;
+  /**
+   * Retest P3: e-mail biura dla klientów — pokazywany, gdy formularz odmawia z limitu („napisz: …”), obok telefonu.
+   * Pusty = e-mail w sprawach danych osobowych.
+   */
+  publicFormContactEmail: string;
+  /**
+   * Własna treść klauzuli informacyjnej. Pusta = treść domyślna (`DEFAULT_RODO_CLAUSE`,
+   * src/lib/public-form-rodo.ts). Znaczniki {administrator}, {adres}, {nip}, {krs}, {email}, {telefon}
+   * podstawiamy danymi spółki i ustawień.
+   */
+  publicFormRodoClause: string;
 }
 
 export type CompanySettingField = keyof CompanySettingsValues;
@@ -209,6 +235,11 @@ export const COMPANY_DEFAULTS: CompanySettingsValues = {
   autofillFields: DEFAULT_AUTOFILL_FIELDS,
   autofillOnEventDone: true,
   vtoolsOffersEnabled: true,
+  publicFormControllerCompany: "",
+  publicFormPhone: "",
+  publicFormPrivacyEmail: "",
+  publicFormContactEmail: "",
+  publicFormRodoClause: "",
 };
 
 export type CompanyFieldType =
@@ -242,9 +273,9 @@ export interface CompanyFieldDef<T> {
 
 const toNumber = (v: unknown): unknown => {
   if (typeof v === "string") {
-    const t = v.trim().replace(/\s/g, "").replace(",", ".");
-    if (t === "") return null;
-    const n = Number(t);
+    if (v.trim() === "") return null;
+    // Wspólny parser (kwoty-reguła 2026-11-30): „0x10”, „1e3”, „Infinity” to już nie liczba (dawniej `Number`).
+    const n = decimalFromText(v);
     return Number.isFinite(n) ? n : v;
   }
   return v;
@@ -267,21 +298,49 @@ function stringField(dbKey: string, label: string, maxLen = 200): CompanyFieldDe
   };
 }
 
+/*
+ * Retest P12: telefon i e-mail formularza na stronie trafiają do klauzuli RODO i nagłówka — walidacja jak w zleceniach
+ * (src/lib/validate.ts: cyfry/spacje/+/-/nawiasy, min. 3 cyfry; e-mail z „@” i domeną). Pusty = brak (dozwolony).
+ */
+const PHONE_RE = /^[+\d\s().-]+$/;
+const EMAIL_RE = /^[^\s@<>"]+@[^\s@<>"]+\.[^\s@<>"]+$/;
+function contactField(dbKey: string, label: string, kind: "phone" | "email", maxLen: number): CompanyFieldDef<string> {
+  const base = stringField(dbKey, label, maxLen);
+  return {
+    ...base,
+    validate: (v) => {
+      const err = base.validate(v);
+      if (err || v === "") return err;
+      const t = v as string;
+      // Retest runda 2 (R12): numer wewnętrzny („wew. 5”) jak w formularzu klienta (P11) — sprawdzamy sam numer.
+      const num = kind === "phone" ? t.replace(/^(.*\d)[\s,;]*(?:wew\.?|wewn\.?|w\.|ext\.?)\s*\d{1,6}\s*$/i, "$1") : t;
+      if (kind === "phone" && (!PHONE_RE.test(num) || (num.match(/\d/g) ?? []).length < 3)) {
+        return `${label}: wpisz numer telefonu (cyfry, spacje, +, -, nawiasy; numer wewnętrzny jako „wew. 12”)`;
+      }
+      if (kind === "email" && !EMAIL_RE.test(t)) return `${label}: wpisz poprawny adres e-mail (np. biuro@firma.pl)`;
+      return null;
+    },
+  };
+}
+
 function numberField(
   dbKey: string,
   label: string,
-  opts: { min: number; max: number; unit?: string }
+  opts: { min: number; max: number; unit?: string; amount?: boolean }
 ): CompanyFieldDef<number> {
   return {
     dbKey,
     label,
     type: "number",
     validate: (v) => {
+      // Stawka w zł (`amount`) przysłana jako „1.500” — R6, ten sam komunikat co reszta kwot.
+      const ambiguous = opts.amount ? ambiguousAmountError(v, label) : null;
+      if (ambiguous) return ambiguous;
       if (typeof v !== "number" || !Number.isFinite(v)) return `${label}: oczekiwano liczby`;
       if (v < opts.min || v > opts.max) return `${label}: dozwolony zakres ${opts.min}–${opts.max}`;
       return null;
     },
-    coerce: toNumber,
+    coerce: (v) => (opts.amount && ambiguousAmountError(v, label) ? v : toNumber(v)),
     parse: (raw) => {
       const n = Number(raw.trim().replace(",", "."));
       return Number.isFinite(n) && n >= opts.min && n <= opts.max ? n : undefined;
@@ -427,9 +486,9 @@ export const COMPANY_FIELDS: { [K in CompanySettingField]: CompanyFieldDef<Compa
   officeLat: coordField("company.office_lat", "Szerokość geograficzna biura", "latitude", 90),
   officeLng: coordField("company.office_lng", "Długość geograficzna biura", "longitude", 180),
   workDayHours: numberField("company.work_day_hours", "Norma dnia roboczego", { min: 0, max: 24, unit: "godz./dzień" }),
-  rateHour: numberField("company.rate_hour", "Stawka za roboczogodzinę", { min: 0, max: 100000, unit: "zł/RBH" }),
-  hourlyCost: numberField("company.hourly_cost", "Koszt roboczogodziny", { min: 0, max: 100000, unit: "zł/h" }),
-  rateKm: numberField("company.rate_km", "Stawka za kilometr", { min: 0, max: 1000, unit: "zł/km" }),
+  rateHour: numberField("company.rate_hour", "Stawka za roboczogodzinę", { min: 0, max: 100000, unit: "zł/RBH", amount: true }),
+  hourlyCost: numberField("company.hourly_cost", "Koszt roboczogodziny", { min: 0, max: 100000, unit: "zł/h", amount: true }),
+  rateKm: numberField("company.rate_km", "Stawka za kilometr", { min: 0, max: 1000, unit: "zł/km", amount: true }),
   kmRoundTrip: booleanField("company.km_round_trip", "Dystans w obie strony"),
   kmSource: kmSourceField,
   materialMarkup: numberField("company.material_markup", "Narzut na materiały", { min: -100, max: 1000, unit: "%" }),
@@ -456,6 +515,11 @@ export const COMPANY_FIELDS: { [K in CompanySettingField]: CompanyFieldDef<Compa
     "Podliczanie po oznaczeniu wydarzenia jako wykonane"
   ),
   vtoolsOffersEnabled: booleanField("company.vtools_offers_enabled", "Oferty z V-Tools na szansach"),
+  publicFormControllerCompany: stringField("company.public_form_controller", "Formularz na stronie — spółka-administrator danych", 80),
+  publicFormPhone: contactField("company.public_form_phone", "Formularz na stronie — telefon biura", "phone", 40),
+  publicFormPrivacyEmail: contactField("company.public_form_privacy_email", "Formularz na stronie — e-mail w sprawach danych", "email", 254),
+  publicFormContactEmail: contactField("company.public_form_contact_email", "Formularz na stronie — e-mail biura dla klientów", "email", 254),
+  publicFormRodoClause: stringField("company.public_form_rodo_clause", "Formularz na stronie — klauzula RODO", 12000),
 };
 
 export const COMPANY_FIELD_NAMES = Object.keys(COMPANY_FIELDS) as CompanySettingField[];

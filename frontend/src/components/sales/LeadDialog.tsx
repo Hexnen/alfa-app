@@ -89,6 +89,8 @@ import {
   LOST_REASON_LABELS,
 } from "@/lib/sales-labels";
 import { pillClass } from "@/lib/calendar-labels";
+import { DecimalField } from "@/components/DecimalField";
+import { AMOUNT_RULES, labeledFieldError, numberFieldError, numberToField, parseDecimalFieldValue } from "@/lib/numberField";
 import { cn, joinAddress } from "@/lib/utils";
 import {
   LEAD_KIND_LABELS,
@@ -102,18 +104,22 @@ export type LeadDialogMode = "create" | "edit";
 
 const SOURCES: LeadSource[] = ["polecenie", "www", "formularz", "telefon", "targi", "inne"];
 
-const numOrNull = (v: string): number | null => {
-  const n = parseFloat(v.replace(",", "."));
-  return Number.isFinite(n) ? n : null;
-};
+/*
+ * Kwoty szacunkowe szansy (abonament, wdrożenie) — wspólny parser pól liczbowych (`lib/numberField`): przecinek
+ * i spacje jak w Excelu, „1.500” to błąd pola (R6, wartości przechodzą do zlecenia), śmieci — błąd, nie cicha 1.
+ */
+const LEAD_MONTHLY_RULES = AMOUNT_RULES;
+/** Wdrożenie to kwota jednorazowa — bez sufitu „miesięcznego” 1 mln (backend też go nie ma). */
+const LEAD_SETUP_RULES = { ...AMOUNT_RULES, max: undefined };
 
 const Req = () => <span className="text-red-500">*</span>;
 
 const intOrNull = (v: string): number | null => {
   const t = v.trim();
   if (!t) return null;
-  const n = Number(t);
-  return Number.isInteger(n) ? n : NaN;
+  // Wspólny parser (przecinek, spacje) — „0x10”, „1e3” to już nie liczba; ułamek → NaN jak dotąd.
+  const n = parseDecimalFieldValue(t, { empty: "null" });
+  return n != null && Number.isInteger(n) ? n : NaN;
 };
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -208,8 +214,8 @@ export function LeadDialog({
   const [city, setCity] = useState(lead?.city ?? "");
   const [mapsUrl, setMapsUrl] = useState(lead?.mapsUrl ?? "");
   const [services, setServices] = useState<LeadService[]>(lead?.services ?? []);
-  const [monthly, setMonthly] = useState(lead?.estimatedMonthly != null ? String(lead.estimatedMonthly) : "");
-  const [setup, setSetup] = useState(lead?.estimatedSetup != null ? String(lead.estimatedSetup) : "");
+  const [monthly, setMonthly] = useState(numberToField(lead?.estimatedMonthly));
+  const [setup, setSetup] = useState(numberToField(lead?.estimatedSetup));
   const [closeDate, setCloseDate] = useState(lead?.expectedCloseDate ?? "");
   const [salespersonId, setSalespersonId] = useState<number | null>(
     mode === "edit" && lead ? lead.salespersonId : ownSid
@@ -467,11 +473,13 @@ export function LeadDialog({
     city: "lead-city",
     invoiceEmail: "lead-invoice-email",
     notes: "lead-notes",
+    estimatedMonthly: "lead-monthly",
+    estimatedSetup: "lead-setup",
   };
   const showFieldError = (field: string, message: string) => {
     // Tytuł domyślny bierze się z nazwy klienta — handlowiec nie widział pola „Tytuł”.
     const f = field === "title" && !title.trim() ? "prospectName" : field;
-    if (["title", "address", "city", "notes"].includes(f)) setMoreOpen(true);
+    if (["title", "address", "city", "notes", "estimatedSetup"].includes(f)) setMoreOpen(true);
     if (f === "invoiceEmail") setOrderOpen(true);
     if (["prospectAddress", "prospectPostalCode", "prospectCity"].includes(f)) setHqEdit(true);
     setFieldErr({ field: f, message: f === "prospectName" && field === "title" ? message.replace(/^Tytuł szansy/, "Nazwa klienta (z niej powstaje tytuł szansy)") : message });
@@ -530,6 +538,17 @@ export function LeadDialog({
       showFieldError("prospectEmail", "E-mail ma zły format — np. jan.kowalski@firma.pl.");
       return;
     }
+    // Kwoty: błąd przy polu („1.500”, „abc”) — nic nie idzie do serwera.
+    for (const [field, label, text, rules] of [
+      ["estimatedMonthly", "Abonament", monthly, LEAD_MONTHLY_RULES],
+      ["estimatedSetup", "Wdrożenie", setup, LEAD_SETUP_RULES],
+    ] as const) {
+      const e = wonFrozen ? null : numberFieldError(text, rules);   // zamrożone pola nie idą w payloadzie
+      if (e) {
+        showFieldError(field, labeledFieldError(label, e));
+        return;
+      }
+    }
     const problem = validate();
     if (problem) {
       setError(problem);
@@ -572,8 +591,8 @@ export function LeadDialog({
       lat: coords?.lat ?? null,
       lng: coords?.lng ?? null,
       services,
-      estimatedMonthly: numOrNull(monthly),
-      estimatedSetup: numOrNull(setup),
+      estimatedMonthly: parseDecimalFieldValue(monthly, LEAD_MONTHLY_RULES) ?? null,
+      estimatedSetup: parseDecimalFieldValue(setup, LEAD_SETUP_RULES) ?? null,
       expectedCloseDate: closeDate || null,
       notes: notes.trim() || null,
       // Faza 2
@@ -1061,15 +1080,20 @@ export function LeadDialog({
             </div>
             <div className="space-y-1.5">
               <Label htmlFor="lead-monthly">Abonament (zł/mies.)</Label>
-              <Input
+              <DecimalField
                 id="lead-monthly"
                 data-testid="lead-form-monthly"
-                inputMode="decimal"
-                className="tabular-nums"
+                rules={LEAD_MONTHLY_RULES}
+                error={fieldErr?.field === "estimatedMonthly" ? fieldErr.message : undefined}
+                errorClassName="text-xs text-destructive"
                 value={monthly}
                 disabled={wonFrozen}
                 title={frozenHint}
-                onChange={(e) => setMonthly(e.target.value)}
+                onChange={(t) => {
+                  setMonthly(t);
+                  // Poprawiany wpis — komunikat z próby zapisu ustępuje własnemu komunikatowi pola.
+                  if (fieldErr?.field === "estimatedMonthly") setFieldErr(null);
+                }}
               />
             </div>
           </div>
@@ -1362,15 +1386,20 @@ export function LeadDialog({
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="lead-setup">Wdrożenie (zł)</Label>
-                <Input
+                <DecimalField
                   id="lead-setup"
                   data-testid="lead-form-setup"
-                  inputMode="decimal"
-                  className="tabular-nums"
+                  rules={LEAD_MONTHLY_RULES}
+                  error={fieldErr?.field === "estimatedSetup" ? fieldErr.message : undefined}
+                  errorClassName="text-xs text-destructive"
                   value={setup}
                   disabled={wonFrozen}
                   title={frozenHint}
-                  onChange={(e) => setSetup(e.target.value)}
+                  onChange={(t) => {
+                  setSetup(t);
+                  // Poprawiany wpis — komunikat z próby zapisu ustępuje własnemu komunikatowi pola.
+                  if (fieldErr?.field === "estimatedSetup") setFieldErr(null);
+                }}
                 />
               </div>
               <div className="space-y-1.5">

@@ -91,6 +91,14 @@ import {
   formatCurrency,
 } from "@/lib/utils";
 import { CMA_SERVICE_KEYS, OBJECT_KINDS, SERVICE_BY_KEY } from "@/lib/serviceRegistry";
+import { DecimalField } from "@/components/DecimalField";
+import {
+  AMOUNT_RULES,
+  numberFieldError,
+  numberToField,
+  parseDecimalFieldValue,
+  type DecimalRules,
+} from "@/lib/numberField";
 
 /**
  * Ton paska i kafelka nagłówka. Bierzemy gotowy zestaw z kalendarza
@@ -151,9 +159,35 @@ const parseCoord = (v: string): number | null => {
  */
 const parseCost = (v: string): number | null => {
   if (v.trim() === "") return null;
-  const n = parseFloat(v.replace(",", "."));
-  return Number.isFinite(n) ? n : null;
+  return parseDecimalFieldValue(v, { empty: "null" }) ?? null;
 };
+
+/*
+ * Kwoty obiektu (abonamenty, dzierżawa, koszty) — pola TEKSTOWE ze wspólnym parserem (`lib/numberField`,
+ * kwoty-reguła 2026-11-30). Wcześniej `type="number"` + `parseFloat`: Chromium z polskim locale połykał przecinek,
+ * „1 234,56” dawało 1, a „1.500” — cicho 1,5 zł. Teraz „1.500” i śmieci to błąd przy polu, a zapis czeka.
+ */
+type MoneyKey = "monthlyZdw" | "monthlyOfi" | "monthlyGi" | "monthlyRental" | "monthlyCost" | "setupCost";
+const MONEY_KEYS: MoneyKey[] = ["monthlyZdw", "monthlyOfi", "monthlyGi", "monthlyRental", "monthlyCost", "setupCost"];
+const MONEY_RULES: Record<MoneyKey, DecimalRules> = {
+  monthlyZdw: AMOUNT_RULES,
+  monthlyOfi: AMOUNT_RULES,
+  monthlyGi: AMOUNT_RULES,
+  monthlyRental: AMOUNT_RULES,
+  monthlyCost: AMOUNT_RULES,
+  // Backend: MAX_SETUP_COST (src/routes/objects.ts).
+  setupCost: { ...AMOUNT_RULES, max: 100_000_000 },
+};
+const MONEY_LABEL: Record<MoneyKey, string> = {
+  monthlyZdw: "Abonament ZDW",
+  monthlyOfi: "Abonament OFI",
+  monthlyGi: "Abonament GI",
+  monthlyRental: "Dzierżawa sprzętu",
+  monthlyCost: "Koszt miesięczny",
+  setupCost: "Koszt instalacji / wdrożenia",
+};
+const moneyTextOf = (st: ObjectFormState): Record<MoneyKey, string> =>
+  Object.fromEntries(MONEY_KEYS.map((k) => [k, numberToField(st[k] as number | null | undefined)])) as Record<MoneyKey, string>;
 
 /** Pusty string → null, żeby data i link umiały się WYCZYŚCIĆ w bazie. */
 const orNull = (v: string | null | undefined): string | null => {
@@ -293,6 +327,7 @@ export function ObjectForm({
       wasOpen.current = true;
       const fresh = initialState(object, preselectedContractorId);
       setFormData(fresh);
+      setMoneyText(moneyTextOf(fresh));
       baseline.current = JSON.stringify(fresh);
       setError(null);
       setGeoNote(null);
@@ -305,6 +340,25 @@ export function ObjectForm({
   }, [open, object, preselectedContractorId]);
 
   const dirty = JSON.stringify(formData) !== baseline.current;
+
+  /** Tekst pól kwot (kwota w `formData` zmienia się tylko przy poprawnym wpisie). */
+  const [moneyText, setMoneyText] = useState<Record<MoneyKey, string>>(() => moneyTextOf(formData));
+  /*
+   * Pole kwoty wskazane przy próbie zapisu (K7, retest 2026-11-30): komunikat stoi POD polem (także gdy pole nie
+   * straciło fokusu — zapis Enterem), a baner tylko wskazuje pole, zamiast powtarzać ten sam tekst drugi raz.
+   */
+  const [moneyErrKey, setMoneyErrKey] = useState<MoneyKey | null>(null);
+  const moneyFieldError = (k: MoneyKey) =>
+    moneyErrKey === k ? numberFieldError(moneyText[k], MONEY_RULES[k]) : undefined;
+  const setMoney = (k: MoneyKey, text: string) => {
+    setMoneyText((m) => ({ ...m, [k]: text }));
+    if (moneyErrKey === k) {
+      setMoneyErrKey(null);
+      setError(null);
+    }
+    const v = parseDecimalFieldValue(text, MONEY_RULES[k]);
+    if (v !== undefined) setFormData((prev) => ({ ...prev, [k]: v }));
+  };
 
   const handleChange = (
     e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>
@@ -496,6 +550,15 @@ export function ObjectForm({
     if (!servicesValid) {
       setError("Popraw daty w okresach usług — czerwone wiersze w sekcji „Usługi”.");
       return;
+    }
+    for (const k of MONEY_KEYS) {
+      const err = numberFieldError(moneyText[k], MONEY_RULES[k]);
+      if (err) {
+        setMoneyErrKey(k);
+        setError(`Popraw pole „${MONEY_LABEL[k]}” — opis błędu pod polem.`);
+        document.getElementById(k)?.focus();
+        return;
+      }
     }
     if (mapsUrlSuspicious) {
       setError(
@@ -1032,15 +1095,13 @@ export function ObjectForm({
                     <Label htmlFor="monthlyZdw">Abonament ZDW (zł netto/mies.)</Label>
                     {/* `?? ""` zamiast `|| ""` — 0 zł to wpisana kwota („obiekt bez
                         abonamentu”), a `|| ""` zamieniałby ją w puste pole. */}
-                    <Input
+                    <DecimalField
                       id="monthlyZdw"
-                      name="monthlyZdw"
                       data-testid="object-monthly-zdw"
-                      type="number"
-                      step="0.01"
-                      className="tabular-nums"
-                      value={formData.monthlyZdw ?? ""}
-                      onChange={handleChange}
+                      rules={MONEY_RULES.monthlyZdw}
+                      error={moneyFieldError("monthlyZdw")}
+                      value={moneyText.monthlyZdw}
+                      onChange={(t) => setMoney("monthlyZdw", t)}
                     />
                     {/* Pola NIE BLOKUJEMY, gdy usługi nie ma na liście: kolejność
                         wypełniania formularza bywa dowolna, a twarde wyłączenie
@@ -1055,15 +1116,13 @@ export function ObjectForm({
                   <div className="space-y-1.5">
                     {/* Druga linia abonamentu — ochrona fizyczna. */}
                     <Label htmlFor="monthlyOfi">Abonament OFI (zł netto/mies.)</Label>
-                    <Input
+                    <DecimalField
                       id="monthlyOfi"
-                      name="monthlyOfi"
                       data-testid="object-monthly-ofi"
-                      type="number"
-                      step="0.01"
-                      className="tabular-nums"
-                      value={formData.monthlyOfi ?? ""}
-                      onChange={handleChange}
+                      rules={MONEY_RULES.monthlyOfi}
+                      error={moneyFieldError("monthlyOfi")}
+                      value={moneyText.monthlyOfi}
+                      onChange={(t) => setMoney("monthlyOfi", t)}
                     />
                     {!activeFlags.hasOfi && formData.monthlyOfi !== null && formData.monthlyOfi !== undefined ? (
                       <p className="text-xs text-amber-600 dark:text-amber-500">
@@ -1075,15 +1134,13 @@ export function ObjectForm({
                     {/* Trzecia linia abonamentu (Faza 2) — grupa interwencyjna, liczona
                         niezależnie od ZDW i OFI. */}
                     <Label htmlFor="monthlyGi">Abonament GI (zł netto/mies.)</Label>
-                    <Input
+                    <DecimalField
                       id="monthlyGi"
-                      name="monthlyGi"
                       data-testid="object-monthly-gi"
-                      type="number"
-                      step="0.01"
-                      className="tabular-nums"
-                      value={formData.monthlyGi ?? ""}
-                      onChange={handleChange}
+                      rules={MONEY_RULES.monthlyGi}
+                      error={moneyFieldError("monthlyGi")}
+                      value={moneyText.monthlyGi}
+                      onChange={(t) => setMoney("monthlyGi", t)}
                     />
                     {!activeFlags.hasGi && formData.monthlyGi !== null && formData.monthlyGi !== undefined ? (
                       <p className="text-xs text-amber-600 dark:text-amber-500">
@@ -1096,34 +1153,26 @@ export function ObjectForm({
                         sprzętu, nie usługa. Przychód obiektu to suma wszystkich
                         trzech pozycji; w Analityce dzierżawa liczy się do ZDV. */}
                     <Label htmlFor="monthlyRental">Dzierżawa sprzętu (zł netto/mies.)</Label>
-                    <Input
+                    <DecimalField
                       id="monthlyRental"
-                      name="monthlyRental"
                       data-testid="object-monthly-rental"
-                      type="number"
-                      step="0.01"
-                      min="0"
-                      className="tabular-nums"
-                      value={formData.monthlyRental ?? ""}
-                      onChange={handleChange}
+                      rules={MONEY_RULES.monthlyRental}
+                      error={moneyFieldError("monthlyRental")}
+                      value={moneyText.monthlyRental}
+                      onChange={(t) => setMoney("monthlyRental", t)}
                     />
                   </div>
                   <div className="space-y-1.5">
                     <Label htmlFor="monthlyCost">Koszt miesięczny — pozostały (zł netto)</Label>
                     {/* `?? ""` zamiast `|| ""` — 0 zł to świadomy wpis („obiekt nic
                         nie kosztuje”), a `|| ""` zamieniałby go w puste pole. */}
-                    <Input
+                    <DecimalField
                       id="monthlyCost"
-                      name="monthlyCost"
                       data-testid="object-monthly-cost"
-                      type="number"
-                      step="0.01"
-                      min="0"
-                      className="tabular-nums"
-                      value={formData.monthlyCost ?? ""}
-                      onChange={(e) =>
-                        setFormData((prev) => ({ ...prev, monthlyCost: parseCost(e.target.value) }))
-                      }
+                      rules={MONEY_RULES.monthlyCost}
+                      error={moneyFieldError("monthlyCost")}
+                      value={moneyText.monthlyCost}
+                      onChange={(t) => setMoney("monthlyCost", t)}
                     />
                     {/* To pole to koszt POZA wynagrodzeniami. Pensje załogi dolicza
                         Analityka z Kadr (godziny × wypłaty) i sumuje z tą kwotą —
@@ -1134,18 +1183,13 @@ export function ObjectForm({
                   </div>
                   <div className="space-y-1.5">
                     <Label htmlFor="setupCost">Koszt instalacji / wdrożenia (zł netto, jednorazowo)</Label>
-                    <Input
+                    <DecimalField
                       id="setupCost"
-                      name="setupCost"
                       data-testid="object-setup-cost"
-                      type="number"
-                      step="0.01"
-                      min="0"
-                      className="tabular-nums"
-                      value={formData.setupCost ?? ""}
-                      onChange={(e) =>
-                        setFormData((prev) => ({ ...prev, setupCost: parseCost(e.target.value) }))
-                      }
+                      rules={MONEY_RULES.setupCost}
+                      error={moneyFieldError("setupCost")}
+                      value={moneyText.setupCost}
+                      onChange={(t) => setMoney("setupCost", t)}
                     />
                   </div>
                 </div>
