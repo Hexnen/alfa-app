@@ -129,7 +129,8 @@ function cycle(tag: string, dbPath: string, expected: { towary: number; uslugi: 
       s1.packageItems - s0.packageItems === pozycjeN,
     { s0, s1 }
   );
-  ok(`[${tag}] --apply: wpis activity_log na każdy pakiet`, s1.activity - s0.activity === expected.pakiety, { s0, s1 });
+  // + jeden wpis z mapą zasianych pozycji (bugfixy po 1.26.2: trwały identyfikator dla listy „do przejrzenia”).
+  ok(`[${tag}] --apply: wpis activity_log na każdy pakiet + mapa zasianych pozycji`, s1.activity - s0.activity === expected.pakiety + 1, { s0, s1 });
   ok(`[${tag}] --apply: bez stanów i dokumentów magazynowych`, s1.stock === s0.stock && s1.docs === s0.docs, { s0, s1 });
   const backups = backupsIn(dbPath);
   ok(`[${tag}] --apply: kopia bazy założona i wypisana`, backups.length === b0 + 1 && ap.stdout.includes(backups[backups.length - 1] ?? "∅"), backups);

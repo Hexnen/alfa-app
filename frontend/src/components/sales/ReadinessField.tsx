@@ -200,7 +200,7 @@ export function ReadinessField({ item, lead, mode, invalid, onPatch, onSaved, on
       />
     );
   } else if (key === "objectPin") {
-    editor = (
+    const pin = (
       <PinEditor
         lead={lead}
         where={where}
@@ -210,6 +210,28 @@ export function ReadinessField({ item, lead, mode, invalid, onPatch, onSaved, on
         onCommit={(p) => void commit(p)}
       />
     );
+    // T7 (test 2026-11-28): „Pinezka na mapie ALBO adres obiektu” — adres da się wpisać w tym samym miejscu.
+    editor =
+      where === "obiekt" ? (
+        pin
+      ) : (
+        <div className="space-y-2" data-testid="readiness-pin-or-address">
+          {pin}
+          <div className="space-y-1">
+            <p className="text-[11px] text-muted-foreground">albo wpisz adres obiektu:</p>
+            <AddressEditor
+              initialCity={lead.city ?? ""}
+              linked={linkedAddress ?? null}
+              mode={mode}
+              invalid={invalid}
+              busy={busy}
+              onCommit={(address, city) =>
+                void commit(address ? { kind: "lead", data: { address, ...(city ? { city } : {}) } } : null)
+              }
+            />
+          </div>
+        </div>
+      );
   } else if (key === "objectAddress") {
     editor = (
       <AddressEditor
@@ -702,7 +724,7 @@ function NewContactEditor({
         </Button>
       )}
       <p className="text-[11px] text-muted-foreground sm:col-span-3">
-        Zlecenie potrzebuje osoby z telefonem i e-mailem — wystarczy samo imię („Pan Marek”).
+        Teraz wystarczy imię („Pan Marek”) i telefon albo e-mail. Do zlecenia potrzebne będą oba — e-mail dopiszesz później.
       </p>
     </div>
   );

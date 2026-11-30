@@ -532,6 +532,23 @@ function stageChecks(inp: ReadinessInput, stage: LeadStage, hints: ReadinessItem
           hint: "Domyślnie osoba kontaktowa szansy",
         })
       );
+      /*
+       * T8 (test 2026-11-28): lista „do zlecenia” = to, czego zażąda arkusz wygranej (`winGate`).
+       * Adres NOWEGO obiektu (decyzja 2026-11-27: pinezka wystarcza do wizji, zlecenie potrzebuje adresu)
+       * i e-mail osoby zlecającej (`WIN_REQUIRED`, prefill: osoba → klient → e-mail z szansy).
+       */
+      if (!inp.object) {
+        push(
+          /[\p{L}\p{N}]/u.test(l.address ?? ""),
+          item("wygrany", "objectAddress", "Adres obiektu (ulica i numer albo miejscowość)", "szansa", "address", {
+            hint: "Do wizji wystarczyła pinezka — zlecenie potrzebuje adresu",
+          })
+        );
+      }
+      push(
+        !blank(person?.email) || !blank(inp.contractor?.email) || !blank(l.prospectEmail),
+        item("wygrany", "requesterEmail", "E-mail osoby zlecającej", "kontakt", "email", { contactId: person?.id ?? null })
+      );
       push(!blank(l.serviceStartDate), item("wygrany", "serviceStartDate", "Termin startu usługi", "szansa", "serviceStartDate"));
       if (services.includes("kamery")) {
         const cams = l.cameraCount ?? (inp.offer && inp.offer.cameras > 0 ? inp.offer.cameras : null);

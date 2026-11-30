@@ -15,7 +15,7 @@
  * dopisywania (`readiness.maxStage`). Telefon: arkusz od dołu na pełną
  * wysokość, przyklejona stopka z akcją, pola 44 px.
  */
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowRightLeft, Check, Loader2, Lock, Trophy } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -41,7 +41,11 @@ export interface LeadGateSheetProps {
   target: LeadStage;
   /** Braki z odpowiedzi 400; null = weź `readiness.missing` (gdy cel = następny etap). */
   items: ReadinessItem[] | null;
-  onClose: () => void;
+  /**
+   * Zamknięcie bez przejścia. `changed` = arkusz zdążył coś zapisać (pole zapisane od razu,
+   * częściowy zapis po odmowie bramki) — rodzic ma przeładować kartę, inaczej pokazuje stan sprzed.
+   */
+  onClose: (changed?: boolean) => void;
   /** Po przeniesieniu (albo zapisie bez przeniesienia — `moved=false`). */
   onDone: (lead: Lead | null, moved: boolean) => void;
   /** Cel „wygrany” — po uzupełnieniu otwiera arkusz wygranej (jedne drzwi). */
@@ -58,6 +62,9 @@ export function LeadGateSheet({ open, leadId, initialLead, target, items: initia
   const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** Pkt 1 (domknięcie 2026-11-28): czy coś już trafiło do bazy — zamknięcie ma wtedy odświeżyć kartę. */
+  const savedRef = useRef(false);
+  const close = () => onClose(savedRef.current);
 
   // Kanban i lista mają tylko skrót szansy — kontakty i obiekt dociągamy.
   useEffect(() => {
@@ -103,7 +110,7 @@ export function LeadGateSheet({ open, leadId, initialLead, target, items: initia
   const requestClose = () => {
     if (busy) return;
     if (dirty) setConfirmClose(true);
-    else onClose();
+    else close();
   };
   /*
    * H3 (bughunt 2026-11): „wstecz” (Android: sprzętowy) zamyka arkusz zamiast przenosić
@@ -117,7 +124,7 @@ export function LeadGateSheet({ open, leadId, initialLead, target, items: initia
       setConfirmClose(true);
       return true;
     }
-    onClose();
+    close();
     return false;
   });
   useUnloadGuard(open && dirty);
@@ -186,6 +193,8 @@ export function LeadGateSheet({ open, leadId, initialLead, target, items: initia
       } else {
         setError(e instanceof Error ? e.message : "Nie udało się zapisać.");
       }
+      // Kontakty/obiekt (i pola szansy powyżej) mogły już trafić do bazy — karta pod spodem do odświeżenia.
+      savedRef.current = true;
       // Kontakty/obiekt już zapisane — czyścimy szkice, żeby nie dublować przy ponownej próbie.
       setPatches({});
       setDone(new Set());
@@ -277,9 +286,12 @@ export function LeadGateSheet({ open, leadId, initialLead, target, items: initia
                           invalid={!ok && attempt > 0}
                           linkedAddress={it.key === "objectAddress" ? pinAddress : null}
                           onPatch={(k, p) => setPatches((m) => ({ ...m, [k]: p }))}
-                          onSaved={(_l, k) => setDone((s) => new Set(s).add(k))}
+                          onSaved={(_l, k) => {
+                            savedRef.current = true;
+                            setDone((s) => new Set(s).add(k));
+                          }}
                           onAction={(kind) => {
-                            onClose();
+                            close();
                             onAction?.(kind);
                           }}
                         />
@@ -299,7 +311,7 @@ export function LeadGateSheet({ open, leadId, initialLead, target, items: initia
                 <Button className="h-11 sm:h-9" disabled={busy} onClick={() => void saveWithoutMove()} data-testid="lead-gate-save-only">
                   {busy ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <Check className="mr-1.5 h-4 w-4" />} Zapisz bez przenoszenia
                 </Button>
-                <Button variant="outline" className="h-11 sm:h-9" disabled={busy} onClick={onClose}>
+                <Button variant="outline" className="h-11 sm:h-9" disabled={busy} onClick={close}>
                   Odrzuć
                 </Button>
                 <Button variant="ghost" className="h-11 sm:h-9" disabled={busy} onClick={() => setConfirmClose(false)}>

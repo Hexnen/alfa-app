@@ -14,7 +14,7 @@
  *   nadpisujemy — tylko porównanie i link do kontrahenta;
  * — bez `canEdit` wyłącznie odczyt statusu i danych.
  */
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { AlertTriangle, ChevronDown, ChevronRight, ExternalLink, Loader2, RefreshCw, Wand2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -81,38 +81,45 @@ async function fetchNipCheck(nip: string, leadId: number, force = false): Promis
   return p;
 }
 
-/** Hook: stan sprawdzenia NIP-u (null = nie sprawdzamy). */
+/**
+ * Hook: stan sprawdzenia NIP-u (null = nie sprawdzamy).
+ * Bugfixy po 1.26.2 (pkt 7): stan WYLICZANY z klucza (NIP + szansa), cache i ostatniej odpowiedzi —
+ * efekt tylko pobiera (setState wyłącznie w odpowiedzi), bez synchronicznego resetu w efekcie.
+ * „Spróbuj ponownie” = licznik wymuszeń dla bieżącego klucza (omija cache, dane zostają do odpowiedzi).
+ */
 function useNipCheck(nip: string | null, leadId: number) {
-  const [state, setState] = useState<{ nip: string | null; data: LeadNipCheck | null; loading: boolean; failed: boolean }>({
-    nip: null,
-    data: null,
-    loading: false,
-    failed: false,
-  });
-  const run = useCallback(
-    (force: boolean) => {
-      if (!nip || !validateNIP(nip)) {
-        setState({ nip, data: null, loading: false, failed: false });
-        return () => undefined;
-      }
-      let alive = true;
-      const cached = force ? null : readCache(nip, leadId);
-      if (cached) {
-        setState({ nip, data: cached, loading: false, failed: false });
-        return () => undefined;
-      }
-      setState((s) => ({ nip, data: s.nip === nip ? s.data : null, loading: true, failed: false }));
-      fetchNipCheck(nip, leadId, force)
-        .then((data) => alive && setState({ nip, data, loading: false, failed: false }))
-        .catch(() => alive && setState({ nip, data: null, loading: false, failed: true }));
-      return () => {
-        alive = false;
-      };
+  const key = nip && validateNIP(nip) ? KEY(nip, leadId) : null;
+  const [forced, setForced] = useState<{ key: string; n: number } | null>(null);
+  const forceN = key && forced?.key === key ? forced.n : 0;
+  const [res, setRes] = useState<{ key: string; n: number; data: LeadNipCheck | null; failed: boolean } | null>(null);
+  const cached = key && nip && forceN === 0 ? readCache(nip, leadId) : null;
+  const hasCache = !!cached;
+
+  useEffect(() => {
+    if (!key || !nip || hasCache) return;
+    let alive = true;
+    fetchNipCheck(nip, leadId, forceN > 0)
+      .then((data) => alive && setRes({ key, n: forceN, data, failed: false }))
+      .catch(() => alive && setRes({ key, n: forceN, data: null, failed: true }));
+    return () => {
+      alive = false;
+    };
+  }, [key, nip, leadId, forceN, hasCache]);
+
+  const own = res && res.key === key ? res : null;
+  const state: { nip: string | null; data: LeadNipCheck | null; loading: boolean; failed: boolean } = !key
+    ? { nip, data: null, loading: false, failed: false }
+    : own && own.n === forceN
+      ? { nip, data: own.data, loading: false, failed: own.failed }
+      : cached
+        ? { nip, data: cached, loading: false, failed: false }
+        : { nip, data: own?.data ?? null, loading: true, failed: false };
+  return {
+    ...state,
+    retry: () => {
+      if (key) setForced({ key, n: forceN + 1 });
     },
-    [nip, leadId]
-  );
-  useEffect(() => run(false), [run]);
-  return { ...state, retry: () => void run(true) };
+  };
 }
 
 // --- status weryfikacji ----------------------------------------------------------------
@@ -200,18 +207,20 @@ export function LeadClientCard({
   const toggle = onToggle ?? (() => setLocalOpen((o) => !o));
 
   // Kontrahent z kartoteki — dane (NIP, adres) tylko z dostępem do modułu kontrahentów.
-  const [contractor, setContractor] = useState<Contractor | null>(null);
+  // Pkt 7 (po 1.26.2): odpowiedź trzymana z id kontrahenta — inny id / brak dostępu = null (bez resetu w efekcie).
+  const [fetched, setFetched] = useState<{ id: number; data: Contractor | null } | null>(null);
+  const contractorId = canSeeContractors ? lead.contractorId : null;
+  const contractor = contractorId != null && fetched?.id === contractorId ? fetched.data : null;
   useEffect(() => {
+    if (contractorId == null) return;
     let alive = true;
-    setContractor(null);
-    if (lead.contractorId == null || !canSeeContractors) return;
-    getContractor(lead.contractorId)
-      .then((r) => alive && setContractor(r.data ?? null))
-      .catch(() => alive && setContractor(null));
+    getContractor(contractorId)
+      .then((r) => alive && setFetched({ id: contractorId, data: r.data ?? null }))
+      .catch(() => alive && setFetched({ id: contractorId, data: null }));
     return () => {
       alive = false;
     };
-  }, [lead.contractorId, canSeeContractors]);
+  }, [contractorId]);
 
   const isContractor = lead.contractorId != null;
   const nip = (isContractor ? contractor?.nip || lead.prospectNip : lead.prospectNip) || null;
@@ -243,11 +252,15 @@ export function LeadClientCard({
       };
 
   const reg = check.data?.registry ?? null;
-  const diffs = useMemo(() => (reg ? diffWithRegistry(current, reg) : []), [reg, current.name, current.address, current.postalCode, current.city]); // eslint-disable-line react-hooks/exhaustive-deps
+  // Cztery porównania tekstów — taniej policzyć przy renderze niż memoizować po polach obiektu.
+  const diffs = reg ? diffWithRegistry(current, reg) : [];
   const canFill = canEdit && !isContractor;
 
-  const [filling, setFilling] = useState(false);
-  useEffect(() => setFilling(false), [lead.id, lead.updatedAt]);
+  // Panel „uzupełnij z wykazu” zamyka się przy nowej wersji szansy — stan przypięty do wersji, nie efekt.
+  const version = `${lead.id}|${lead.updatedAt}`;
+  const [fillingAt, setFillingAt] = useState<string | null>(null);
+  const filling = fillingAt === version;
+  const setFilling = (v: boolean) => setFillingAt(v ? version : null);
 
   const seat = [current.address, [current.postalCode, current.city].filter(Boolean).join(" ")].filter(Boolean).join(", ");
 
@@ -621,7 +634,7 @@ function NipEntry({
   const check = useNipCheck(valid ? digits : null, lead.id);
   const status = valid ? verifyKey(digits, check) : null;
   const reg = check.data?.registry ?? null;
-  const diffs = useMemo(() => (reg ? diffWithRegistry(current, reg) : []), [reg, current.name, current.address, current.postalCode, current.city]); // eslint-disable-line react-hooks/exhaustive-deps
+  const diffs = reg ? diffWithRegistry(current, reg) : [];
 
   if (!canEdit) {
     return bad ? <p className="text-xs text-destructive">NIP ma błędną sumę kontrolną — do poprawy przez handlowca.</p> : null;

@@ -3,6 +3,7 @@ import type { Dispatch, SetStateAction } from "react";
 import { validateNIP } from "./nip";
 import { todayIsoLocal } from "./utils";
 import type { ObjectServiceInput } from "./api";
+import { AMOUNT_RULES, COUNT_RULES, MONTHS_RULES, numberFieldError, numberFieldValue, type DecimalRules } from "./numberField";
 
 /**
  * Shared 8-step config for BOTH order-intake forms (internal
@@ -40,6 +41,8 @@ export interface OrderIntakeFormState {
   objectAddress: string;
   objectCity: string;
   objectLocationUrl: string;
+  /** A13: typ instalacji zakładanego obiektu (`new` / `takeover`) — dotąd wysyłany na sztywno jako „new”. */
+  objectInstallationType: string;
   contactPerson: string;
   contactPhone: string;
   contactEmail: string;
@@ -50,6 +53,9 @@ export interface OrderIntakeFormState {
   videoReception: boolean;
   megaphoneCount: string;
   monthlyAmount: string;
+  /** I4: „w tym GI / w tym OFI” — osobne linie abonamentu (tylko formularz wewnętrzny). Tekst pola (A1). */
+  monthlyGi: string;
+  monthlyOfi: string;
   contractLengthMonths: string;
   rentalAmount: string;
   rentalLengthMonths: string;
@@ -87,6 +93,7 @@ export const emptyIntakeState: OrderIntakeFormState = {
   objectAddress: "",
   objectCity: "",
   objectLocationUrl: "",
+  objectInstallationType: "new",
   contactPerson: "",
   contactPhone: "",
   contactEmail: "",
@@ -95,6 +102,8 @@ export const emptyIntakeState: OrderIntakeFormState = {
   videoReception: false,
   megaphoneCount: "",
   monthlyAmount: "",
+  monthlyGi: "",
+  monthlyOfi: "",
   contractLengthMonths: "",
   rentalAmount: "",
   rentalLengthMonths: "",
@@ -119,8 +128,8 @@ export function servicesFromAnswers(
   >
 ): ObjectServiceInput[] {
   const startDate = form.serviceStartDate.trim() || todayIsoLocal();
-  const raw = form.cameraCount.trim();
-  const cameras = raw === "" || !Number.isFinite(Number(raw)) ? null : Number(raw);
+  // A1: tekst pola („2”, „2,0”) przez wspólny parser — `Number("2,0")` dawało NaN, a „1,5”→15 w polach number.
+  const cameras = numberFieldValue(form.cameraCount) ?? null;
   const out: ObjectServiceInput[] = [];
   if (form.isCameraInstallation) {
     out.push({ service: "kamery", startDate, endDate: null, cameraCount: cameras });
@@ -169,7 +178,8 @@ export interface OrderIntakeStep {
     | "object"
     | "installation"
     | "scope"
-    | "terms";
+    | "terms"
+    | "summary";
   title: string;
   /** Required (non-empty) text fields for this step. */
   required: StepRequiredField[];
@@ -236,6 +246,12 @@ export const ORDER_INTAKE_STEPS: OrderIntakeStep[] = [
     // więc reguła siedzi w `validateStep` niżej, nie tutaj.
     required: [],
   },
+  {
+    // Ankieta zlecenia 2026-11-28 (U2): zestawienie całości przed „Wyślij” z „Zmień” do kroku.
+    id: "summary",
+    title: "Sprawdź i wyślij",
+    required: [],
+  },
 ];
 
 /** Steps actually shown for the current form state (Montaż skipped if false). */
@@ -249,17 +265,188 @@ export interface StepValidation {
   ok: boolean;
   /** Human message about the first missing/invalid field (when !ok). */
   message?: string;
+  /** A9/U3: pole, którego dotyczy błąd — formularz je podświetla i przewija do niego. */
+  field?: keyof OrderIntakeFormState;
+  /** Krok z błędem (walidacja całości na podsumowaniu). */
+  stepId?: OrderIntakeStep["id"];
 }
 
-/** Validate a single step's required fields (+ NIP checksum on the payer step). */
+/*
+ * A9 (ankieta 2026-11-28): format i długości sprawdzamy JUŻ W KROKU, tymi samymi regułami co backend
+ * (`src/lib/validate.ts`: STR.*, `isValidPhone`, `isValidEmail`; `src/services/orders.ts`: liczby) — wcześniej
+ * kroki 1–7 przepuszczały „abc” w telefonie i 18 000 znaków uwag, a serwer zwracał błędy po jednym na końcu.
+ */
+export const FIELD_MAX = { NAME: 200, SHORT: 100, ADDRESS: 300, EMAIL: 254, PHONE: 40, NOTES: 5000 } as const;
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+/** Lustro `isValidPhone` z backendu: cyfry, spacje, +, -, nawiasy, kropki; co najmniej 3 cyfry. */
+export function isValidPhone(v: string): boolean {
+  const t = v.trim();
+  return t.length <= FIELD_MAX.PHONE && /^[+\d\s().-]+$/.test(t) && (t.match(/\d/g) ?? []).length >= 3;
+}
+export function isValidEmail(v: string): boolean {
+  const t = v.trim();
+  return t.length <= FIELD_MAX.EMAIL && EMAIL_RE.test(t);
+}
+
+/** Pola liczbowe kroku „Zakres” z regułami (A1). */
+export const NUMBER_FIELDS: { key: keyof OrderIntakeFormState; label: string; rules: DecimalRules }[] = [
+  { key: "cameraCount", label: "Ilość kamer", rules: COUNT_RULES },
+  { key: "megaphoneCount", label: "Ilość megafonów", rules: COUNT_RULES },
+  { key: "monthlyAmount", label: "Abonament", rules: AMOUNT_RULES },
+  { key: "monthlyGi", label: "w tym grupa interwencyjna", rules: AMOUNT_RULES },
+  { key: "monthlyOfi", label: "w tym ochrona fizyczna", rules: AMOUNT_RULES },
+  { key: "rentalAmount", label: "Dzierżawa", rules: AMOUNT_RULES },
+  { key: "contractLengthMonths", label: "Długość kontraktu", rules: MONTHS_RULES },
+  { key: "rentalLengthMonths", label: "Długość dzierżawy", rules: MONTHS_RULES },
+];
+export const NUMBER_RULES: Partial<Record<keyof OrderIntakeFormState, DecimalRules>> = Object.fromEntries(
+  NUMBER_FIELDS.map((f) => [f.key, f.rules])
+);
+
+type TextCheck = { key: keyof OrderIntakeFormState; label: string; max: number; kind?: "phone" | "email" };
+const STEP_TEXT_CHECKS: Partial<Record<OrderIntakeStep["id"], TextCheck[]>> = {
+  requester: [
+    { key: "requesterName", label: "Osoba zlecająca", max: FIELD_MAX.NAME },
+    { key: "requesterPhone", label: "Telefon", max: FIELD_MAX.PHONE, kind: "phone" },
+    { key: "requesterEmail", label: "Email", max: FIELD_MAX.EMAIL, kind: "email" },
+  ],
+  payer: [{ key: "payerName", label: "Nazwa płatnika", max: FIELD_MAX.NAME }],
+  object: [
+    { key: "objectName", label: "Nazwa obiektu", max: FIELD_MAX.NAME },
+    { key: "objectAddress", label: "Adres", max: FIELD_MAX.ADDRESS },
+    { key: "objectCity", label: "Miejscowość", max: FIELD_MAX.SHORT },
+    { key: "contactPerson", label: "Osoba kontaktowa", max: FIELD_MAX.NAME },
+    { key: "contactPhone", label: "Telefon (osoba kontaktowa)", max: FIELD_MAX.PHONE, kind: "phone" },
+    { key: "contactEmail", label: "Adres mailowy (osoba kontaktowa)", max: FIELD_MAX.EMAIL, kind: "email" },
+  ],
+  installation: [{ key: "vtoolsOfferNumber", label: "Nr oferty V-Tools", max: FIELD_MAX.SHORT }],
+  terms: [{ key: "notes", label: "Uwagi", max: FIELD_MAX.NOTES }],
+};
+
+/** Krok, w którym jest pole (mapowanie błędu serwera / bramki wygranej na krok). */
+export const FIELD_STEP: Partial<Record<keyof OrderIntakeFormState, OrderIntakeStep["id"]>> = {
+  requesterName: "requester",
+  requesterPhone: "requester",
+  requesterEmail: "requester",
+  payerName: "payer",
+  payerNip: "payer",
+  payerInvoiceEmail: "payer",
+  invoiceIssuer: "payer",
+  objectLocationUrl: "location",
+  objectName: "object",
+  objectKind: "object",
+  objectAddress: "object",
+  objectCity: "object",
+  objectInstallationType: "object",
+  contactPerson: "object",
+  contactPhone: "object",
+  contactEmail: "object",
+  vtoolsOfferNumber: "installation",
+  cameraCount: "scope",
+  megaphoneCount: "scope",
+  monthlyAmount: "scope",
+  monthlyGi: "scope",
+  monthlyOfi: "scope",
+  contractLengthMonths: "scope",
+  rentalAmount: "scope",
+  rentalLengthMonths: "scope",
+  objectServices: "scope",
+  installationStartDate: "terms",
+  serviceStartDate: "terms",
+  notes: "terms",
+};
+
+/**
+ * Błąd serwera („Pole „Telefon zlecającego” musi być…”, bramka wygranej `missing: ["cameraCount"]`) → pole formularza.
+ * Etykiety = `parseOrderFields` (src/services/orders.ts) i `WIN_LABELS` (src/routes/leads.ts).
+ */
+const SERVER_LABEL_FIELD: [RegExp, keyof OrderIntakeFormState][] = [
+  [/Osoba zlecająca/, "requesterName"],
+  [/Telefon zlecającego/, "requesterPhone"],
+  [/E-mail zlecającego/, "requesterEmail"],
+  [/Nazwa płatnika/, "payerName"],
+  [/NIP/, "payerNip"],
+  [/E-mail do faktur|mail do faktur/i, "payerInvoiceEmail"],
+  [/Nazwa obiektu/, "objectName"],
+  [/Adres obiektu/, "objectAddress"],
+  [/Miejscowość obiektu/, "objectCity"],
+  [/Link do lokalizacji/, "objectLocationUrl"],
+  [/Telefon kontaktowy/, "contactPhone"],
+  [/E-mail kontaktowy/, "contactEmail"],
+  [/Osoba kontaktowa/, "contactPerson"],
+  [/Liczba kamer/, "cameraCount"],
+  [/Liczba megafonów/, "megaphoneCount"],
+  [/oferty vTools/i, "vtoolsOfferNumber"],
+  [/Abonament GI/, "monthlyGi"],
+  [/Abonament OFI/, "monthlyOfi"],
+  [/Abonament/, "monthlyAmount"],
+  [/Długość umowy/, "contractLengthMonths"],
+  [/Długość dzierżawy/, "rentalLengthMonths"],
+  [/Dzierżawa/, "rentalAmount"],
+  [/rozpoczęcia montażu|Termin montażu/, "installationStartDate"],
+  [/rozpoczęcia usługi|startu usługi|Data zmiany/, "serviceStartDate"],
+  [/Uwagi/, "notes"],
+];
+export function fieldFromServerError(message: string | null | undefined, missing?: string[] | null): keyof OrderIntakeFormState | null {
+  for (const m of missing ?? []) if (m in FIELD_STEP) return m as keyof OrderIntakeFormState;
+  if (!message) return null;
+  for (const [re, key] of SERVER_LABEL_FIELD) if (re.test(message)) return key;
+  return null;
+}
+
+/** Start usługi najpóźniej tyle lat od dziś (lustro `MAX_START_YEARS_AHEAD`). */
+const MAX_START_YEARS = 3;
+function dateError(v: string, label: string): string | null {
+  const t = v.trim();
+  if (!t) return null;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(t)) return `${label}: nieprawidłowa data.`;
+  const today = todayIsoLocal();
+  const max = `${Number(today.slice(0, 4)) + MAX_START_YEARS}${today.slice(4)}`;
+  const pl = (d: string) => `${d.slice(8, 10)}.${d.slice(5, 7)}.${d.slice(0, 4)}`;
+  if (t < "2000-01-01" || t > max) return `${label}: data spoza zakresu 01.01.2000 – ${pl(max)}.`;
+  return null;
+}
+
+/** A12: start usługi ponad 30 dni wstecz — ostrzeżenie (nie blokada) pod polem. */
+export function startDateWarning(v: string): string | null {
+  const t = v.trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(t)) return null;
+  const d = new Date(`${todayIsoLocal()}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() - 30);
+  return t < d.toISOString().slice(0, 10)
+    ? "Ta data jest ponad 30 dni wstecz — od niej liczą się okresy usług i koniec umowy. Sprawdź, czy to nie pomyłka."
+    : null;
+}
+
+/** Validate a single step: required fields, formats and lengths (A9), numbers (A1), NIP checksum. */
 export function validateStep(
   step: OrderIntakeStep,
-  form: OrderIntakeFormState
+  form: OrderIntakeFormState,
+  /** Pola liczbowe sprawdzane w kroku „Zakres” (publiczny formularz nie ma linii GI/OFI). */
+  numberKeys: (keyof OrderIntakeFormState)[] = NUMBER_FIELDS.map((f) => f.key)
 ): StepValidation {
+  const fail = (field: keyof OrderIntakeFormState, message: string): StepValidation => ({ ok: false, field, message, stepId: step.id });
   for (const field of step.required) {
     const value = form[field.key];
     if (typeof value === "string" && value.trim() === "") {
-      return { ok: false, message: `Uzupełnij pole: ${field.label}.` };
+      return fail(field.key, `Uzupełnij pole: ${field.label}.`);
+    }
+  }
+  if (step.id === "payer" && !validateNIP(form.payerNip)) {
+    return fail("payerNip", "Podaj prawidłowy NIP płatnika (10 cyfr).");
+  }
+  for (const c of STEP_TEXT_CHECKS[step.id] ?? []) {
+    const v = String(form[c.key] ?? "").trim();
+    if (!v) continue;
+    if (v.length > c.max) return fail(c.key, `Pole „${c.label}” — maks. ${c.max} znaków (jest ${v.length}).`);
+    if (c.kind === "phone" && !isValidPhone(v)) return fail(c.key, `Pole „${c.label}” — wpisz numer telefonu (cyfry, spacje, +, -, nawiasy).`);
+    if (c.kind === "email" && !isValidEmail(v)) return fail(c.key, `Pole „${c.label}” — wpisz poprawny adres e-mail (np. jan@firma.pl).`);
+  }
+  if (step.id === "scope") {
+    for (const f of NUMBER_FIELDS) {
+      if (!numberKeys.includes(f.key)) continue;
+      const e = numberFieldError(String(form[f.key] ?? ""), f.rules);
+      if (e) return fail(f.key, `${f.label}: ${e}.`);
     }
   }
   if (step.id === "terms") {
@@ -275,20 +462,32 @@ export function validateStep(
       form.isCameraInstallation ||
       form.videoReception;
     if (needsStart && form.serviceStartDate.trim() === "") {
-      return {
-        ok: false,
-        message:
-          "Podaj przewidywany termin rozpoczęcia usługi — od tej daty liczą się okresy usług obiektu.",
-      };
+      return fail(
+        "serviceStartDate",
+        "Podaj przewidywany termin rozpoczęcia usługi — od tej daty liczą się okresy usług obiektu."
+      );
     }
+    const ds = dateError(form.serviceStartDate, "Termin rozpoczęcia usługi");
+    if (ds) return fail("serviceStartDate", ds);
+    const di = form.isCameraInstallation ? dateError(form.installationStartDate, "Termin rozpoczęcia montażu") : null;
+    if (di) return fail("installationStartDate", di);
   }
-  if (step.id === "payer") {
-    if (!validateNIP(form.payerNip)) {
-      return { ok: false, message: "Podaj prawidłowy NIP płatnika (10 cyfr)." };
-    }
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.payerInvoiceEmail.trim())) {
-      return { ok: false, message: "Podaj prawidłowy mail do faktur płatnika." };
-    }
+  if (step.id === "payer" && !isValidEmail(form.payerInvoiceEmail)) {
+    return fail("payerInvoiceEmail", "Podaj prawidłowy mail do faktur płatnika.");
+  }
+  return { ok: true };
+}
+
+/** Pierwszy błąd we wszystkich krokach przed podsumowaniem (U2: „Wyślij” sprawdza całość i wraca do kroku z błędem). */
+export function validateSteps(
+  steps: OrderIntakeStep[],
+  form: OrderIntakeFormState,
+  validate: (step: OrderIntakeStep, form: OrderIntakeFormState) => StepValidation = validateStep
+): StepValidation {
+  for (const step of steps) {
+    if (step.id === "summary") continue;
+    const r = validate(step, form);
+    if (!r.ok) return { ...r, stepId: step.id };
   }
   return { ok: true };
 }
@@ -305,6 +504,8 @@ export interface WizardApi {
   next: () => void;
   back: () => void;
   reset: () => void;
+  /** Przejście do kroku (podsumowanie „Zmień”, błąd z innego kroku). */
+  goTo: (id: OrderIntakeStep["id"]) => void;
 }
 
 /**
@@ -331,6 +532,10 @@ export function useOrderIntakeWizard(form: OrderIntakeFormState): WizardApi {
     setStepIndex((i) => Math.min(i + 1, visibleSteps.length - 1));
   const back = () => setStepIndex((i) => Math.max(0, i - 1));
   const reset = () => setStepIndex(0);
+  const goTo = (id: OrderIntakeStep["id"]) => {
+    const i = visibleSteps.findIndex((s) => s.id === id);
+    if (i >= 0) setStepIndex(i);
+  };
 
   return {
     visibleSteps,
@@ -343,6 +548,7 @@ export function useOrderIntakeWizard(form: OrderIntakeFormState): WizardApi {
     next,
     back,
     reset,
+    goTo,
   };
 }
 

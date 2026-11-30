@@ -67,6 +67,7 @@ import {
   OFFER_CATEGORY_META,
   OFFER_KIND_LABEL,
   OFFER_STATUS_META,
+  blankOfferDetail,
   fmtPct,
   fmtPln,
   offerSlug,
@@ -143,6 +144,9 @@ const excerpt = (body: string): string => {
   return flat.length > 80 ? `${flat.slice(0, 80)}…` : flat;
 };
 
+/** Adres niezapisanej nowej oferty (numer nadaje się przy pierwszej treści). */
+const NEW_SLUG = "nowa";
+
 export function Oferty() {
   const { canEdit } = usePerms();
   const editable = canEdit("technical/oferty");
@@ -190,6 +194,18 @@ export function Oferty() {
   const [openId, setOpenId] = useState<number | null>(null);
   const [detail, setDetail] = useState<OfferDetail | null>(null);
 
+  /*
+   * NOWA OFERTA BEZ SZKICU (O11, bugfixy po 1.26.2): `/technical/oferty/nowa` to
+   * dokument niezapisany (`id = 0`). Nagłówek zbiera się lokalnie (`pendingHead`),
+   * a `POST /offers` — z numerem — idzie dopiero przy pierwszej treści (sekcja,
+   * pakiet, opis). Wejście i wyjście bez treści nie zostawia szkicu ani luki
+   * w numeracji. Mechanizm jak przy nowej ofercie z karty szansy (`HandlowyOferta`).
+   */
+  const isNew = slug === NEW_SLUG;
+  const pendingHead = useRef<Record<string, unknown>>({});
+  /** Jedno `POST /offers` nawet przy dwóch szybkich zapisach naraz. */
+  const creating = useRef<Promise<number> | null>(null);
+
   // Słowniki
   const [packages, setPackages] = useState<OfferPackage[]>([]);
   /** Biblioteka powtarzalnych opisów handlowych — działa jak pakiety, tylko tekstowa. */
@@ -231,9 +247,35 @@ export function Oferty() {
     setTexts(res.data || []);
   }, []);
 
+  /*
+   * PORZUCONA NOWA OFERTA (T1/T2, test 2026-11-28). Sprzątanie nie zależy od drogi
+   * wyjścia: decyduje SERWER (`POST /offers/discard-empty`) z danych w bazie —
+   * oferta z „Nowa oferta” tego konta, szkic, bez sekcji, bez wpisanego opisu,
+   * klienta, szansy, uwag, nigdy niewysłana. Oferty z treścią nie rusza nigdy.
+   *  - wejście na listę (przycisk „Lista ofert”, wstecz, link) — przegląd wszystkich
+   *    oznaczonych ofert konta, więc łapie też zamkniętą kartę i odświeżenie;
+   *  - wyjście z edytora w bok (menu, inna oferta) — sprzątnięcie tej jednej.
+   */
+  const listView = !slug;
   useEffect(() => {
-    loadOffers();
-  }, [loadOffers]);
+    if (!listView) return;
+    let cancelled = false;
+    (async () => {
+      await offersApi.discardEmpty().catch(() => undefined);
+      if (!cancelled) await loadOffers();
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [listView, loadOffers]);
+
+  const openDraftId = detail && detail.offer.status === "draft" ? detail.offer.id : 0;
+  useEffect(() => {
+    if (openDraftId <= 0) return;
+    return () => {
+      void offersApi.discardEmpty([openDraftId]).catch(() => undefined);
+    };
+  }, [openDraftId]);
 
   /*
    * Słowniki ładujemy NIEZALEŻNIE od siebie (`allSettled`, nie `all`).
@@ -309,6 +351,13 @@ export function Oferty() {
       setDetail(null);
       return;
     }
+    if (slug === NEW_SLUG) {
+      pendingHead.current = {};
+      creating.current = null;
+      setDetail(blankOfferDetail(todayIsoLocal()));
+      setOpenId(0);
+      return;
+    }
     let cancelled = false;
     (async () => {
       try {
@@ -316,6 +365,10 @@ export function Oferty() {
         if (cancelled || !res.data) return;
         setDetail(res.data);
         setOpenId(res.data.offer.id);
+        // H2: stary adres szkicu, któremu zmiana miesiąca nadała nowy numer (O11) —
+        // backend znajduje ofertę po dzienniku, a adres przechodzi na aktualny numer.
+        if (offerSlug(res.data.offer.number) !== slug)
+          navigate(`/technical/oferty/${offerSlug(res.data.offer.number)}`, { replace: true });
       } catch (err) {
         if (cancelled) return;
         alertError(err, "Nie znaleziono oferty pod tym adresem");
@@ -593,17 +646,29 @@ export function Oferty() {
     );
   };
 
-  const createOffer = async () => {
-    try {
-      // Data LOKALNA — `toISOString()` to UTC, więc po północy do 1:00/2:00 oferta
-      // dostawała wczorajszą datę (bughunt O11).
-      const res = await offersApi.create({ date: todayIsoLocal() });
-      await loadOffers();
-      if (res.data) openOffer(res.data.number);
-    } catch (err) {
-      alertError(err, "Nie udało się utworzyć oferty");
+  /** „Nowa oferta” = dokument niezapisany; nic nie powstaje w bazie przed pierwszą treścią (O11). */
+  const createOffer = () => navigate(`/technical/oferty/${NEW_SLUG}`);
+
+  /** Założenie niezapisanej oferty z zebranym nagłówkiem — wołane przez edytor przy pierwszej treści. */
+  const ensureOfferId = async (): Promise<number> => {
+    if (!creating.current) {
+      creating.current = (async () => {
+        // Data LOKALNA — `toISOString()` to UTC, więc po północy do 1:00/2:00 oferta
+        // dostawała wczorajszą datę (bughunt O11).
+        // `origin: "nowa"` — znacznik dla serwera: tę ofertę wolno sprzątnąć, gdy zostanie pusta (T1/T2).
+        const res = await offersApi.create({ date: todayIsoLocal(), ...pendingHead.current, origin: "nowa" });
+        if (!res.data) throw new Error("Serwer nie zwrócił oferty.");
+        return res.data.id;
+      })().catch((e) => {
+        creating.current = null;
+        throw e;
+      });
     }
+    return creating.current;
   };
+
+  /** Porzuconą pustą ofertę sprząta wejście na listę (serwer, `discardEmpty`) — patrz efekt listy. */
+  const backToList = () => navigate("/technical/oferty");
 
   const removeOffer = async (o: OfferListRow) => {
     if (!window.confirm(`Usunąć ofertę ${o.number} razem z pozycjami?`)) return;
@@ -634,14 +699,23 @@ export function Oferty() {
           stockByItem={stockByItem}
           onChange={(next) => {
             setDetail(next);
-            loadOffers();
+            if (next.offer.id > 0) loadOffers();
             // „Nowa wersja" tworzy INNY dokument (OF/…-w2) — adres musi za nim
             // pójść, inaczej odświeżenie wróciłoby do wersji poprzedniej.
             if (offerSlug(next.offer.number) !== slug) {
               navigate(`/technical/oferty/${offerSlug(next.offer.number)}`, { replace: true });
             }
           }}
-          onBack={() => navigate("/technical/oferty")}
+          onBack={backToList}
+          ensureOfferId={isNew ? ensureOfferId : undefined}
+          onDraftHeader={
+            isNew
+              ? (patch) => {
+                  pendingHead.current = { ...pendingHead.current, ...patch };
+                  setDetail((d) => (d && d.offer.id <= 0 ? { ...d, offer: { ...d.offer, ...patch } } : d));
+                }
+              : undefined
+          }
           onReloadPackages={loadPackages}
           onWin={
             canWinLeads

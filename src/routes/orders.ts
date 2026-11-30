@@ -1170,8 +1170,8 @@ app.put("/:id{[0-9]+}", async (c) => {
   let lineIn: { monthlyGi: number | null; monthlyOfi: number | null } = { monthlyGi: null, monthlyOfi: null };
   try {
     lineIn = {
-      monthlyGi: parseNumber(rawGi, { label: "Abonament GI", max: MAX_MONTHLY_NET }) ?? null,
-      monthlyOfi: parseNumber(rawOfi, { label: "Abonament OFI", max: MAX_MONTHLY_NET }) ?? null,
+      monthlyGi: parseNumber(rawGi, { label: "Abonament GI", max: MAX_MONTHLY_NET, amount: true }) ?? null,
+      monthlyOfi: parseNumber(rawOfi, { label: "Abonament OFI", max: MAX_MONTHLY_NET, amount: true }) ?? null,
     };
     fields = parseOrderPatch(rest);
   } catch (err) {

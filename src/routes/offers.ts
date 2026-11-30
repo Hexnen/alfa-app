@@ -62,6 +62,7 @@ import { computeOffer, effectiveUnitPrice, itemCounts, lineTotal, type OfferTota
 import { OFFER_COST_FIELDS } from "../lib/offer-costs.js";
 import {
   expandPackage,
+  packageFractionWarnings,
   parseParamValues,
   type OfferItemDraft,
   type PriceSource,
@@ -88,6 +89,7 @@ import { joinAddress } from "../lib/maps-url.js";
 import { pickLeadOffer } from "../lib/lead-offer-choice.js";
 import { externalOfferLabel, externalOffersOf, mergeOfferCandidates } from "../lib/lead-external-offers.js";
 import { zonedNow, zonedToday } from "../lib/tz.js";
+import { ambiguousAmountError } from "../lib/money.js";
 
 const app = new Hono();
 
@@ -432,7 +434,9 @@ export function isLeadMode(user: Parameters<typeof canView>[0] | null | undefine
 }
 
 /** Słowa tras pod `/offers/<segment>` (wszystko inne poza czystymi cyframi = 404). */
-const OFFER_ROUTE_WORDS = new Set(["number", "packages", "texts", "catalog", "config", "from-monitoring", "public", "share"]);
+const OFFER_ROUTE_WORDS = new Set([
+  "number", "packages", "texts", "catalog", "config", "from-monitoring", "public", "share", "discard-empty",
+]);
 
 /** Ścieżki zapisu biblioteki ofert (wspólne dla całej firmy). */
 const LIBRARY_WRITE_RE = /\/offers\/(?:packages|texts|from-monitoring)(?:\/|$)|\/offers\/\d+\/sections\/\d+\/save-as-package$/;
@@ -682,6 +686,17 @@ function num(v: unknown, label: string, fallback: number | null = null): number 
 }
 
 /**
+ * Kwota (cena, koszt, nadpisanie ceny w pakiecie) — `num()` + R6: string „1.500” (kropka + dokładnie trzy
+ * cyfry, bez przecinka) to 400 „niejednoznaczne — wpisz 1500 albo 1,50”, a nie cicha 1,5 zł
+ * (`ambiguousAmountError`, src/lib/money.ts). Liczby JSON i pozostałe zapisy bez zmian.
+ */
+function amountNum(v: unknown, label: string, fallback: number | null = null): number | null {
+  const ambiguous = ambiguousAmountError(v, label);
+  if (ambiguous) throw new ApiError(400, ambiguous);
+  return num(v, label, fallback);
+}
+
+/**
  * Liczba o precyzji WIĘKSZEJ niż grosze — ilości i mnożniki pakietu.
  *
  * `num()` zaokrągla do dwóch miejsc, bo służy kwotom. Dla mnożnika pakietu to
@@ -810,8 +825,7 @@ export function attachDefaultTextsSync(tx: Tx, offerId: number) {
 
 /** Numer kolejnej wersji: OF/2026/08/001 → OF/2026/08/001-w2. */
 function versionNumber(baseNumber: string, version: number): string {
-  const base = baseNumber.split("-w")[0];
-  return `${base}-w${version}`;
+  return `${familyBase(baseNumber)}-w${version}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -925,7 +939,10 @@ function assertLeadNotTrashed(dbx: DbOrTx, offer: Pick<Offer, "leadId">) {
  * zaczynała nową rodzinę i dostawała zajęty numer (O5, 500 na UNIQUE).
  */
 function familyBase(number: string): string {
-  return number.split("-w")[0];
+  // H1 (retest 2026-11-28): tylko KOŃCOWY sufiks wersji „-w<cyfry>”. `split("-w")` cięło
+  // też numer niestandardowy („OF/2026/11/123-wawa” → rodzina „…/123”), więc jego wersja
+  // oznaczała niezwiązaną ofertę „…/123” jako zastąpioną.
+  return number.replace(/-w\d+$/, "");
 }
 
 type FamilyRow = Pick<Offer, "id" | "number" | "version" | "status" | "orderId">;
@@ -1036,7 +1053,7 @@ function familyAcceptBlocker(dbx: DbOrTx, offer: Pick<Offer, "id" | "status" | "
   if (accepted) {
     return new GateError(
       409,
-      `W tej rodzinie wersji oferta ${accepted.number} jest już zaakceptowana — druga akceptacja założyłaby drugie zlecenie`,
+      `W tej rodzinie wersji oferta ${accepted.number} jest już zaakceptowana (zlecenie założone) — druga akceptacja założyłaby drugie zlecenie. Otwórz zaakceptowaną wersję; tę możesz wysłać klientowi najwyżej jako korektę`,
       { code: "OFFER_FAMILY_ACCEPTED", acceptedNumber: accepted.number }
     );
   }
@@ -1044,7 +1061,7 @@ function familyAcceptBlocker(dbx: DbOrTx, offer: Pick<Offer, "id" | "status" | "
   if (sup) {
     return new GateError(
       409,
-      `Oferta ${offer.number} została zastąpiona nowszą wersją ${sup.number} — akceptuje się najnowszą wersję`,
+      `Oferta ${offer.number} została zastąpiona nowszą wersją ${sup.number}, wysłaną do klienta — akceptuje się najnowszą wersję: otwórz ${sup.number} i zaakceptuj ją tam`,
       { code: "OFFER_SUPERSEDED", supersededBy: sup }
     );
   }
@@ -1114,6 +1131,18 @@ function redactCosts<T>(payload: T): T {
 function respond<T>(c: Context, data: T, message?: string, status = 200) {
   const payload = canSeeCosts(c) ? data : redactCosts(data);
   return c.json({ success: true, data: payload, ...(message ? { message } : {}) }, status as 200);
+}
+
+/**
+ * `respond` + `warnings: string[]` (R7: ilości z pakietu zaokrąglone w górę). Przy
+ * ostrzeżeniach `message` je powtarza, żeby klient bez obsługi pola też je zobaczył.
+ */
+function respondWithWarnings<T>(c: Context, data: T, message: string, warnings: string[], status = 200) {
+  const payload = canSeeCosts(c) ? data : redactCosts(data);
+  return c.json(
+    { success: true, data: payload, message: warnings.length ? `${message}. ${warnings.join(" ")}` : message, warnings },
+    status as 200
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1498,7 +1527,7 @@ function parsePackageItems(raw: unknown): PackageItemInput[] {
       slot,
       paramMin,
       paramMax,
-      unitPriceOverride: num(e.unitPriceOverride, `Pozycja ${i + 1}: cena`, null),
+      unitPriceOverride: amountNum(e.unitPriceOverride, `Pozycja ${i + 1}: cena`, null),
     };
   });
   assertSlotRangesSane(parsed);
@@ -1582,6 +1611,28 @@ function parsePackageHead(body: Record<string, unknown>): Partial<NewOfferPackag
     active: body.active === undefined ? true : Boolean(body.active),
     position: Number.isFinite(Number(body.position)) ? Number(body.position) : 0,
   };
+}
+
+/**
+ * R7 (bugfixy po 1.26.2): ostrzeżenia o ułamkowej ilości towaru w jednostce
+ * niepodzielnej, liczone przy ZAPISIE pakietu. Jednostka z KARTOTEKI towaru (ta,
+ * którą sprawdza magazyn), a gdy towaru już nie ma — z pozycji pakietu.
+ */
+function packageWarningsSync(dbx: DbOrTx, head: { mode: NewOfferPackage["mode"]; params: string }, items: PackageItemInput[]): string[] {
+  const ids = items.filter((i) => i.source === "warehouse" && i.warehouseItemId != null).map((i) => i.warehouseItemId as number);
+  const byId = new Map<number, { unit: string; name: string }>();
+  if (ids.length)
+    for (const r of dbx
+      .select({ id: schema.warehouseItems.id, unit: schema.warehouseItems.unit, name: schema.warehouseItems.name })
+      .from(schema.warehouseItems)
+      .where(inArray(schema.warehouseItems.id, ids))
+      .all())
+      byId.set(r.id, r);
+  const withUnits = items.map((i) => {
+    const w = i.warehouseItemId != null ? byId.get(i.warehouseItemId) : undefined;
+    return { ...i, name: w?.name || i.name || "(bez nazwy)", unit: w?.unit ?? i.unit ?? "szt" };
+  });
+  return packageFractionWarnings({ mode: head.mode ?? "parametric", params: head.params }, withUnits, (i) => isIntegerUnit(i.unit));
 }
 
 function writePackageItemsSync(tx: Tx, packageId: number, items: PackageItemInput[]) {
@@ -1678,13 +1729,31 @@ app.get("/number/:slug", async (c) =>
   guard(c, () => {
     const slug = str(c.req.param("slug")).toLowerCase().replace(/[^a-z0-9]/g, "");
     if (!slug) throw new ApiError(400, "Pusty adres oferty");
-    const row = db
+    const direct = db
       .select({ id: schema.offers.id })
       .from(schema.offers)
       .where(
         sql`lower(replace(replace(${schema.offers.number}, '/', ''), '-', '')) = ${slug}`
       )
       .all()[0];
+    /*
+     * H2 (retest 2026-11-28): szkic przeniesiony na inny miesiąc dostaje nowy numer
+     * (O11), więc zapisany wcześniej adres `/technical/oferty/<stary numer>` dawał 404.
+     * Stary numer jest w dzienniku (`field = 'number'`, `old_value`) — po nim trafiamy
+     * do tej samej oferty; front przestawia adres na aktualny numer.
+     */
+    const row =
+      direct ??
+      (() => {
+        const moved = db.all<{ entityId: number }>(
+          sql`select entity_id as entityId from activity_log
+              where entity_type = 'offer' and field = 'number'
+                and lower(replace(replace(old_value, '/', ''), '-', '')) = ${slug}
+              order by id desc limit 1`
+        )[0];
+        if (!moved) return undefined;
+        return db.select({ id: schema.offers.id }).from(schema.offers).where(eq(schema.offers.id, moved.entityId)).all()[0];
+      })();
     if (!row) throw new ApiError(404, "Nie znaleziono oferty o tym adresie");
     // Ta sama bramka „tylko swoje”, co middleware dla `/:id` — ścieżka `/number/…`
     // jej nie łapie, a numery są sekwencyjne (ADWERSARZ-1 §3).
@@ -1765,7 +1834,8 @@ app.post("/packages", async (c) => {
       });
       return pkg;
     });
-    return c.json({ success: true, data: created, message: "Pakiet dodany" }, 201);
+    const warnings = packageWarningsSync(db, created, items);
+    return c.json({ success: true, data: created, message: "Pakiet dodany", warnings }, 201);
   });
 });
 
@@ -1800,7 +1870,12 @@ app.put("/packages/:id{[0-9]+}", async (c) => {
       });
       return pkg;
     });
-    return c.json({ success: true, data: updated, message: "Pakiet zapisany" });
+    // Pozycje nieprzysłane = zostają; ostrzeżenia liczymy z tego, co jest w bazie.
+    const current = Array.isArray(body.items)
+      ? items
+      : (db.select().from(schema.offerPackageItems).where(eq(schema.offerPackageItems.packageId, id)).all() as unknown as PackageItemInput[]);
+    const warnings = packageWarningsSync(db, updated, current);
+    return c.json({ success: true, data: updated, message: "Pakiet zapisany", warnings });
   });
 });
 
@@ -2371,6 +2446,11 @@ app.post("/", async (c) => {
         objectId: offer.objectId,
         user,
         action: "created",
+        // T1/T2 (test 2026-11-28): oferta z „Nowa oferta” w module Ofert nosi znacznik
+        // w swoim wpisie „Utworzono” — tylko taką wolno później sprzątnąć jako porzuconą.
+        ...(offer.leadId == null && (body as Record<string, unknown>).origin === OFFER_ORIGIN_NEW
+          ? { field: "origin", newValue: OFFER_ORIGIN_NEW }
+          : {}),
         summary: `Utworzono ofertę ${offer.number}`,
       });
       // Praca nad ofertą to aktywność na szansie — bez tego lejek, w którym
@@ -2516,6 +2596,127 @@ app.delete("/:id{[0-9]+}", async (c) =>
     return c.json({ success: true, data: null, message: "Oferta usunięta" });
   })
 );
+
+/*
+ * PORZUCONA NOWA OFERTA (T1/T2, test 2026-11-28).
+ *
+ * „Nowa oferta” zakłada dokument (z numerem) dopiero przy pierwszej treści, ale
+ * treść można potem usunąć (sekcja → „Usuń sekcję”) albo wyjść w pół drogi
+ * dowolną drogą: menu boczne, wstecz, zamknięcie karty, odświeżenie. Sprzątanie
+ * nie może więc wisieć na jednym przycisku ani na `useRef` w przeglądarce — decyduje
+ * serwer, z danych w bazie:
+ *  - oferta założona z „Nowa oferta” (znacznik `field = origin` we wpisie
+ *    „Utworzono”; liczy się NAJNOWSZY wpis „Utworzono” danego id) przez TO konto,
+ *  - szkic w wersji 1, bez rodzica i bez kolejnych wersji, nigdy niewysłany, bez
+ *    linku klienta, szansy, projektu, zlecenia ani WZ,
+ *  - bez klienta, NIP-u, obiektu, miejsca, adresu, uwag i rabatu,
+ *  - bez sekcji (pozycje są w sekcjach),
+ *  - opisy wyłącznie domyślne z biblioteki, niezmienione (te dokleja sam serwer)
+ *    albo „własne” puste — każdy wpisany tekst to treść.
+ * Cudzej, wysłanej, powiązanej albo z jakąkolwiek treścią — nigdy.
+ * Numer usuniętej oferty nie wraca do obiegu (R6 liczy też numery z dziennika).
+ */
+const OFFER_ORIGIN_NEW = "nowa";
+
+function isAbandonedNewOfferSync(tx: Tx, offer: Offer, userId: number): boolean {
+  if (offer.status !== "draft" || offer.parentId != null || (offer.version ?? 1) > 1) return false;
+  if (offer.sentAt || offer.shareToken) return false;
+  if (offer.leadId != null || offer.monitoringProjectId != null || offer.orderId != null || offer.warehouseDocId != null)
+    return false;
+  if (offer.contractorId != null || offer.objectId != null) return false;
+  for (const v of [offer.clientName, offer.clientNip, offer.site, offer.address, offer.notes])
+    if ((v ?? "").trim() !== "") return false;
+  if ((offer.discountPct ?? 0) !== 0) return false;
+  const created = tx
+    .select()
+    .from(schema.activityLog)
+    .where(
+      and(
+        eq(schema.activityLog.entityType, "offer"),
+        eq(schema.activityLog.entityId, offer.id),
+        eq(schema.activityLog.action, "created")
+      )
+    )
+    .orderBy(desc(schema.activityLog.id))
+    .limit(1)
+    .all()[0];
+  if (!created || created.field !== "origin" || created.newValue !== OFFER_ORIGIN_NEW || created.userId !== userId)
+    return false;
+  const child = tx.select({ id: schema.offers.id }).from(schema.offers).where(eq(schema.offers.parentId, offer.id)).all()[0];
+  if (child) return false;
+  const section = tx
+    .select({ id: schema.offerSections.id })
+    .from(schema.offerSections)
+    .where(eq(schema.offerSections.offerId, offer.id))
+    .all()[0];
+  if (section) return false;
+  const item = tx.select({ id: schema.offerItems.id }).from(schema.offerItems).where(eq(schema.offerItems.offerId, offer.id)).all()[0];
+  if (item) return false;
+  const blocks = tx.select().from(schema.offerTextBlocks).where(eq(schema.offerTextBlocks.offerId, offer.id)).all();
+  for (const b of blocks) {
+    if (b.textId == null) {
+      if ((b.title ?? "").trim() !== "" || (b.body ?? "").trim() !== "") return false;
+      continue;
+    }
+    const tpl = tx.select().from(schema.offerTexts).where(eq(schema.offerTexts.id, b.textId)).all()[0];
+    if (!tpl || !tpl.isDefault || tpl.title !== b.title || tpl.body !== b.body) return false;
+  }
+  return true;
+}
+
+/**
+ * Sprzątanie porzuconych nowych ofert TEGO konta (definicja wyżej).
+ * `ids` — konkretne oferty (wyjście z edytora); bez `ids` — przegląd wszystkich
+ * oznaczonych ofert konta (wejście na listę: łapie zamknięte karty i odświeżenia).
+ * Odpowiedź: numery usuniętych. Niepasująca oferta to nie błąd — po prostu zostaje.
+ */
+app.post("/discard-empty", async (c) => {
+  const body = (await readBody(c)) as Record<string, unknown>;
+  return guard(c, () => {
+    const user = getUser(c);
+    if (!user || isLeadMode(user, true)) return c.json({ success: true, data: { deleted: [] as string[] } });
+    const rawIds = Array.isArray(body?.ids) ? body.ids : null;
+    const deleted: string[] = [];
+    db.transaction((tx) => {
+      let ids: number[];
+      if (rawIds) {
+        ids = rawIds.filter((v): v is number => typeof v === "number" && Number.isInteger(v) && v > 0).slice(0, 50);
+      } else {
+        ids = tx
+          .select({ id: schema.activityLog.entityId })
+          .from(schema.activityLog)
+          .where(
+            and(
+              eq(schema.activityLog.entityType, "offer"),
+              eq(schema.activityLog.action, "created"),
+              eq(schema.activityLog.field, "origin"),
+              eq(schema.activityLog.newValue, OFFER_ORIGIN_NEW),
+              eq(schema.activityLog.userId, user.id)
+            )
+          )
+          .orderBy(desc(schema.activityLog.id))
+          .limit(200)
+          .all()
+          .map((r) => r.id);
+      }
+      for (const id of [...new Set(ids)]) {
+        const offer = tx.select().from(schema.offers).where(eq(schema.offers.id, id)).all()[0];
+        if (!offer || !isAbandonedNewOfferSync(tx, offer, user.id)) continue;
+        tx.delete(schema.offers).where(eq(schema.offers.id, id)).run();
+        logActivity(tx, {
+          entityType: "offer",
+          entityId: id,
+          objectId: offer.objectId,
+          user,
+          action: "deleted",
+          summary: `Usunięto pustą ofertę ${offer.number} (porzucona bez treści)`,
+        });
+        deleted.push(offer.number);
+      }
+    });
+    return c.json({ success: true, data: { deleted } });
+  });
+});
 
 /**
  * Nowa wersja zamkniętej oferty: kopia sekcji i pozycji, status z powrotem na
@@ -2762,6 +2963,9 @@ app.post("/:id{[0-9]+}/reject", async (c) =>
             ? "Szkic nie był u klienta — nie ma czego odrzucać"
             : `Oferta jest już zamknięta (${offer.status})`
         );
+      // U1 (retest 2026-11-28): oferta szansy z kosza jest tylko do odczytu (O6) —
+      // także odrzucenie (wcześniej 200, jako jedyna mutacja poza blokadą).
+      assertLeadNotTrashed(tx, offer);
       // Token linku kasujemy W TEJ SAMEJ transakcji: publiczny widok nie ma
       // oznaczenia „odrzucona", więc klient wchodzący starym linkiem widziałby
       // dokument wyglądający na aktualny. Link nie wraca — ponowny `share`
@@ -2817,6 +3021,8 @@ app.post("/:id{[0-9]+}/sections", async (c) => {
     const b = body as Record<string, unknown>;
     const packageId = optId(b.packageId, "identyfikator pakietu");
     const paramValues = parseParamValues(JSON.stringify(b.params ?? {}));
+    /** R7 (bugfixy po 1.26.2): ilości zaokrąglone w górę — mówimy o nich w odpowiedzi. */
+    const warnings: string[] = [];
 
     const created = db.transaction((tx) => {
       const offer = loadEditableOfferSync(tx, offerId);
@@ -2850,9 +3056,14 @@ app.post("/:id{[0-9]+}/sections", async (c) => {
             400,
             `Brak ceny w kartotece: ${expanded.missingPrices.join(", ")} — uzupełnij ją przed dodaniem pakietu`
           );
-        drafts = expanded.drafts;
-        // O2: pakiet z `qtyRound: none` potrafi dać 1,5 szt — mówimy o tym przy dodaniu.
-        assertWholeQtySync(tx, drafts);
+        /*
+         * O2 + R7 (bugfixy po 1.26.2): pakiet z `qtyRound: none` potrafi dać 1,5 szt.
+         * Wcześniej dodanie odrzucało cały pakiet (400) — teraz, spójnie z ofertą
+         * z projektu (`/from-monitoring`), ilość TOWARU w jednostce niepodzielnej
+         * zaokrąglamy w górę i mówimy o tym w `warnings` (front pokazuje komunikat).
+         * Ręcznie wpisana ilość pozycji dalej musi być całkowita (POST/PUT pozycji).
+         */
+        drafts = roundUpProjectDraftQtys(expanded.drafts, warnings);
       }
 
       /*
@@ -2922,7 +3133,7 @@ app.post("/:id{[0-9]+}/sections", async (c) => {
       return section;
     });
 
-    return respond(c, loadOfferSync(db, offerId), `Dodano sekcję „${created.title}”`, 201);
+    return respondWithWarnings(c, loadOfferSync(db, offerId), `Dodano sekcję „${created.title}”`, warnings, 201);
   });
 });
 
@@ -3088,6 +3299,7 @@ app.post("/:id{[0-9]+}/sections/:sid{[0-9]+}/reexpand", async (c) => {
     const sid = requireId(c.req.param("sid"), "identyfikator sekcji");
     const b = body as Record<string, unknown>;
     const paramValues = parseParamValues(JSON.stringify(b.params ?? {}));
+    const warnings: string[] = [];
 
     db.transaction((tx) => {
       const offer = loadEditableOfferSync(tx, offerId);
@@ -3128,10 +3340,11 @@ app.post("/:id{[0-9]+}/sections/:sid{[0-9]+}/reexpand", async (c) => {
           400,
           `Brak ceny w kartotece: ${expanded.missingPrices.join(", ")} — uzupełnij ją przed przeliczeniem`
         );
-      assertWholeQtySync(tx, expanded.drafts);
+      // R7: jak przy dodaniu pakietu — ułamek w jednostce niepodzielnej w górę, z informacją.
+      const drafts = roundUpProjectDraftQtys(expanded.drafts, warnings);
 
       tx.delete(schema.offerItems).where(eq(schema.offerItems.sectionId, sid)).run();
-      expanded.drafts.forEach((d) => {
+      drafts.forEach((d) => {
         tx.insert(schema.offerItems)
           .values({ ...d, offerId, sectionId: sid })
           .run();
@@ -3161,7 +3374,7 @@ app.post("/:id{[0-9]+}/sections/:sid{[0-9]+}/reexpand", async (c) => {
       });
     });
 
-    return respond(c, loadOfferSync(db, offerId), "Sekcja przeliczona");
+    return respondWithWarnings(c, loadOfferSync(db, offerId), "Sekcja przeliczona", warnings);
   });
 });
 
@@ -3485,11 +3698,11 @@ app.post("/:id{[0-9]+}/items", async (c) => {
           // Domyślnie ceny z kartoteki; jawnie podane w body mają pierwszeństwo.
           // O12: koszt z ciała tylko od konta, które koszty WIDZI — inaczej kartoteka.
           unitCost:
-            body.unitCost === undefined || !costsAllowed ? src.cost(source, refId) : num(body.unitCost, "Koszt"),
+            body.unitCost === undefined || !costsAllowed ? src.cost(source, refId) : amountNum(body.unitCost, "Koszt"),
           unitPrice:
             body.unitPrice === undefined
               ? src.price(source, refId) ?? 0
-              : num(body.unitPrice, "Cena", 0) ?? 0,
+              : amountNum(body.unitPrice, "Cena", 0) ?? 0,
           discountPct: pct(body.discountPct, "Rabat pozycji"),
           isOptional: Boolean(body.isOptional),
         })
@@ -3543,11 +3756,11 @@ app.put("/:id{[0-9]+}/items/:iid{[0-9]+}", async (c) => {
               ? item.unitCost
               : body.unitCost === null
                 ? null
-                : num(body.unitCost, "Koszt"),
+                : amountNum(body.unitCost, "Koszt"),
           unitPrice:
             body.unitPrice === undefined
               ? item.unitPrice
-              : num(body.unitPrice, "Cena", item.unitPrice) ?? item.unitPrice,
+              : amountNum(body.unitPrice, "Cena", item.unitPrice) ?? item.unitPrice,
           discountPct:
             body.discountPct === undefined
               ? item.discountPct
@@ -3993,7 +4206,7 @@ function assertWholeQtySync(
     if (!w || !isIntegerUnit(w.unit)) continue;
     throw new GateError(
       400,
-      `Pozycja „${it.name}”: ilość w jednostce „${w.unit}” musi być liczbą całkowitą (podano ${String(it.qty).replace(".", ",")})`,
+      `Pozycja „${it.name}”: ilość w jednostce „${w.unit}” musi być liczbą całkowitą (podano ${String(it.qty).replace(".", ",")}) — popraw ilość na całą liczbę`,
       { code: "OFFER_QTY_NOT_INTEGER", ...(it.id != null ? { itemId: it.id } : {}) }
     );
   }
@@ -4122,10 +4335,15 @@ export function acceptOfferWithOrderSync(
         issuedAt: todayISO(),
         notes: `Z oferty ${offer.number}`,
       },
+      /*
+       * H-d (bughunt 2026-11-28): cena na WZ = cena sprzętu Z OFERTY — po rabacie
+       * pozycji (`effectiveUnitPrice`, zaokrąglona do groszy) i po rabacie dokumentu.
+       * Wcześniej szła cena katalogowa sprzed rabatów, więc wartość WZ ≠ wartość oferty.
+       */
       shippable.map((i) => ({
         itemId: i.warehouseItemId as number,
         quantity: i.qty,
-        unitPrice: i.unitPrice,
+        unitPrice: Math.round(effectiveUnitPrice(i) * (1 - (offer.discountPct || 0) / 100) * 100) / 100,
       })),
       user?.email ?? null,
       // Szkic, nie zatwierdzenie: stany schodzą dopiero, gdy magazynier

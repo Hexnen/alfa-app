@@ -7,6 +7,7 @@ import {
   ArrowDown,
   ArrowLeftRight,
   ArrowUp,
+  CheckCheck,
   ChevronsUpDown,
   History,
   ImageOff,
@@ -675,6 +676,29 @@ export function Warehouse() {
       await loadCore();
     } catch (err) {
       alertError(err, "Błąd archiwizacji towaru");
+    }
+  };
+
+  /**
+   * „Cena aktualna — potwierdź” (bugfixy po 1.26.2): sprawdzona i poprawna cena
+   * przestaje świecić „do odświeżenia” bez sztucznej zmiany kwoty. Backend odświeża
+   * tylko datę ceny i zapisuje w dzienniku, kto i kiedy potwierdził.
+   */
+  const handleConfirmPrice = async (item: WarehouseItem): Promise<WarehouseItem | null> => {
+    if (!editable) return null;
+    if (
+      !window.confirm(
+        `Potwierdzić, że ceny towaru „${item.name}” są aktualne? Kwoty się nie zmienią — odświeżymy tylko datę ceny.`
+      )
+    )
+      return null;
+    try {
+      const res = await warehouseApi.confirmItemPrice(item.id);
+      await loadCore();
+      return res.data ?? null;
+    } catch (err) {
+      alertError(err, "Nie udało się potwierdzić ceny");
+      return null;
     }
   };
 
@@ -2363,6 +2387,18 @@ export function Warehouse() {
                               ) : (
                                 fmtPlnOrDash(item.effectiveSalePrice)
                               )}
+                              {priceOld && editable && !item.isArchived && (
+                                <button
+                                  type="button"
+                                  className="ml-1 inline-flex h-6 w-6 items-center justify-center rounded align-middle text-muted-foreground hover:bg-muted hover:text-foreground"
+                                  data-testid="magazyn-confirm-price"
+                                  aria-label={`Cena aktualna — potwierdź (${item.name})`}
+                                  {...tip("Cena aktualna — potwierdź: odświeża datę ceny bez zmiany kwot")}
+                                  onClick={() => void handleConfirmPrice(item)}
+                                >
+                                  <CheckCheck className="h-3.5 w-3.5" />
+                                </button>
+                              )}
                               {item.salePriceAuto &&
                                 item.effectiveSalePrice !== null && (
                                   <span
@@ -2738,6 +2774,14 @@ export function Warehouse() {
           onClose={() => setItemFormOpen(false)}
           onSubmit={handleItemSubmit}
           item={editingItem}
+          onConfirmPrice={
+            editable && editingItem
+              ? async () => {
+                  const fresh = await handleConfirmPrice(editingItem);
+                  if (fresh) setEditingItem((cur) => (cur && cur.id === fresh.id ? { ...cur, ...fresh } : cur));
+                }
+              : undefined
+          }
           categories={categories}
           manufacturers={manufacturers}
           warehouseMarkup={warehouseMarkup}

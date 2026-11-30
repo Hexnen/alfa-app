@@ -20,7 +20,7 @@
  * przeładowuje szansę, więc obie części (ta i `LeadNowPanel`) dostają świeże
  * dane jednym zapytaniem (wspólny bufor `useLeadEvents`).
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type Ref } from "react";
 import { ChevronDown, ChevronRight, History as HistoryIcon, Loader2, Mail, NotebookPen, Phone, Users } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -31,8 +31,9 @@ import { CalendarEventDialog, type CalendarDialogMode, type CalendarEventPrefill
 import { calendarApi, type ActivityEntry, type CalendarEvent, type CalendarEventType, type LeadDetail } from "@/lib/api";
 import { SALES_CALENDAR } from "@/lib/calendar-config";
 import { EVENT_TYPE_META, describeActivity, fmtRelative, pluralPl, fmtTimestamp, parseLocal, parseTimestamp, toDateTimeStr } from "@/lib/calendar-labels";
-import { isClosedStage } from "@/lib/sales-labels";
+import { LEAD_STAGE_META, isClosedStage } from "@/lib/sales-labels";
 import { cn } from "@/lib/utils";
+import { useAuth } from "@/auth/AuthProvider";
 import { ActivityStreamRow, splitActivities, type ActivityBuckets, type ActivityGroup } from "./ActivityList";
 
 // ---------------------------------------------------------------------------
@@ -86,6 +87,29 @@ export function useLeadEvents(lead: LeadDetail) {
     [events]
   );
   return { events, loading: events === null, buckets, refresh };
+}
+
+/**
+ * Wydarzenie „żywe” dla prowadzenia karty (T4, test 2026-11-28): nieusunięte i NIEODWOŁANE.
+ * Jedna definicja dla „Teraz” (kroki: rozmowa, wizja) i akcji głównej nagłówka — tak jak
+ * kubełki aktywności (`splitActivities`) i backend („następny krok” pomija `cancelled`).
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export const isLiveLeadEvent = (e: CalendarEvent): boolean => !e.deletedAt && e.status !== "cancelled";
+
+/**
+ * Chwila wpisu w historii (T10): notatka — kiedy ją zapisano; zrobione wydarzenie z terminem
+ * w PRZYSZŁOŚCI (kliknięte „Zrobione” przed czasem) — chwila oznaczenia (`updatedAt`), nie termin.
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function eventMoment(ev: CalendarEvent, now = Date.now()): number {
+  if (ev.allDay && ev.type === "notatka" && ev.createdAt) return parseTimestamp(ev.createdAt).getTime();
+  const start = parseLocal(ev.startAt).getTime();
+  if (ev.status === "done" && start > now && ev.updatedAt) {
+    const upd = parseTimestamp(ev.updatedAt).getTime();
+    if (Number.isFinite(upd)) return Math.min(start, upd);
+  }
+  return start;
 }
 
 /**
@@ -184,8 +208,31 @@ function splitNote(text: string): { title: string; description: string | null } 
  * i zapisuje ustalenie) i jest ZWARTY — jedna linia pola; typy, „potem zaplanuj następny krok”
  * i „Zapisz” pojawiają się dopiero po kliknięciu w pole (albo gdy jest w nim tekst).
  */
-export function Composer({ lead, onSaved, compact = false }: { lead: LeadDetail; onSaved: (planNext: boolean) => void; compact?: boolean }) {
+/** Bugfixy po 1.26.2 (pkt 6): „kiedy” rozmowy z kompozytora — domyślnie chwila zapisu. */
+type ComposerWhen = "now" | "yesterday" | "pick";
+
+/** `YYYY-MM-DDTHH:mm` (wartość `<input type="datetime-local">`) z lokalnej daty. */
+const toLocalInput = (d: Date) => toDateTimeStr(d);
+
+/** Najdłuższy wpis kompozytora (tytuł + opis po stronie API). */
+const COMPOSER_MAX = 5000;
+
+export function Composer({
+  lead,
+  onSaved,
+  compact = false,
+  textareaRef,
+}: {
+  lead: LeadDetail;
+  onSaved: (planNext: boolean) => void;
+  compact?: boolean;
+  /** Pole tekstu — rodzic może w nie wstawić kursor (telefon: „Zapisz ustalenie” otwiera pole). */
+  textareaRef?: Ref<HTMLTextAreaElement>;
+}) {
   const [text, setText] = useState("");
+  const [when, setWhen] = useState<ComposerWhen>("now");
+  const [whenOpen, setWhenOpen] = useState(false);
+  const [pickAt, setPickAt] = useState("");
   const [active, setActive] = useState(false);
   const boxRef = useRef<HTMLDivElement>(null);
   const [kind, setKind] = useState<ComposerKind>("telefon");
@@ -201,8 +248,24 @@ export function Composer({ lead, onSaved, compact = false }: { lead: LeadDetail;
     setError(null);
     try {
       const { title, description } = splitNote(t);
-      const start = new Date();
       const isNote = kind === "notatka";
+      // „Inna data” dotyczy rozmów (telefon / spotkanie / mail); notatka zawsze z chwilą zapisu.
+      let start = new Date();
+      if (!isNote && when === "yesterday") start = new Date(start.getTime() - 86_400_000);
+      if (!isNote && when === "pick") {
+        const picked = pickAt ? new Date(pickAt) : null;
+        if (!picked || Number.isNaN(picked.getTime())) {
+          setError("Wybierz datę i godzinę rozmowy.");
+          setBusy(false);
+          return;
+        }
+        if (picked.getTime() > Date.now() + 60_000) {
+          setError("Data rozmowy nie może być w przyszłości — przyszłe kroki zaplanuj w kalendarzu.");
+          setBusy(false);
+          return;
+        }
+        start = picked;
+      }
       // Notatka szansy: cały dzień (backend i tak wymusza jeden dzień), bez godzinowego kafla.
       const day = toDateTimeStr(start).slice(0, 10);
       const end = new Date(start.getTime() + 15 * 60_000);
@@ -220,6 +283,12 @@ export function Composer({ lead, onSaved, compact = false }: { lead: LeadDetail;
         leadId: lead.id,
       });
       setText("");
+      setWhen("now");
+      setWhenOpen(false);
+      setPickAt("");
+      // T11: po zapisie kompozytor wraca do zwiniętej postaci (fokus zostawał na „Zapisz”).
+      setActive(false);
+      if (boxRef.current?.contains(document.activeElement)) (document.activeElement as HTMLElement | null)?.blur();
       onSaved(planNext && !closed);
     } catch (e) {
       setError(e instanceof Error && e.message ? e.message : "Nie udało się zapisać notatki.");
@@ -250,9 +319,15 @@ export function Composer({ lead, onSaved, compact = false }: { lead: LeadDetail;
         placeholder={compact ? "Co ustaliłeś z klientem? Zapisz…" : "Co ustaliłeś? Dopisz notatkę z rozmowy…"}
         aria-label="Zapisz ustalenie z klientem"
         className={cn("resize-y bg-muted/30", compact && !expanded ? "min-h-[40px] py-2" : "min-h-[44px]")}
-        maxLength={5000}
+        maxLength={COMPOSER_MAX}
         data-testid="lead-composer-text"
+        ref={textareaRef}
       />
+      {text.length >= COMPOSER_MAX && (
+        <p className="text-[11px] text-amber-700 dark:text-amber-400" role="status" data-testid="lead-composer-limit">
+          Limit {COMPOSER_MAX} znaków — dłuższy tekst został ucięty. Resztę zapisz w kolejnym wpisie.
+        </p>
+      )}
       {expanded && (
       <div className="flex flex-wrap items-center gap-x-2 gap-y-2">
         <div className="flex flex-wrap gap-1 md:gap-1.5" role="radiogroup" aria-label="Rodzaj wpisu">
@@ -273,7 +348,58 @@ export function Composer({ lead, onSaved, compact = false }: { lead: LeadDetail;
             </button>
           ))}
         </div>
-        <div className="ml-auto flex items-center gap-3">
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-x-3 gap-y-1">
+          {kind !== "notatka" &&
+            (whenOpen ? (
+              <span className="flex flex-wrap items-center gap-1" role="radiogroup" aria-label="Kiedy była rozmowa" data-testid="lead-composer-when">
+                {(
+                  [
+                    ["now", "dziś, teraz"],
+                    ["yesterday", "wczoraj"],
+                    ["pick", "wybierz…"],
+                  ] as [ComposerWhen, string][]
+                ).map(([k, label]) => (
+                  <button
+                    key={k}
+                    type="button"
+                    role="radio"
+                    aria-checked={when === k}
+                    onClick={() => {
+                      setWhen(k);
+                      if (k === "pick" && !pickAt) setPickAt(toLocalInput(new Date()));
+                    }}
+                    data-testid={`lead-composer-when-${k}`}
+                    className={cn(
+                      "inline-flex h-9 items-center rounded-full border px-2 text-xs md:h-7",
+                      when === k ? "border-foreground/30 bg-muted font-semibold" : "text-muted-foreground hover:bg-muted hover:text-foreground"
+                    )}
+                  >
+                    {label}
+                  </button>
+                ))}
+                {when === "pick" && (
+                  <input
+                    type="datetime-local"
+                    value={pickAt}
+                    max={toLocalInput(new Date())}
+                    onChange={(e) => setPickAt(e.target.value)}
+                    aria-label="Data i godzina rozmowy"
+                    className="h-9 rounded-md border bg-background px-2 text-xs md:h-7"
+                    data-testid="lead-composer-when-at"
+                  />
+                )}
+              </span>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setWhenOpen(true)}
+                className="inline-flex min-h-[40px] items-center text-xs text-muted-foreground underline-offset-2 hover:text-foreground hover:underline md:min-h-0"
+                data-testid="lead-composer-when-toggle"
+                {...tip("Rozmowa była wcześniej? Ustaw, kiedy — domyślnie zapisuje się z chwilą zapisu")}
+              >
+                inna data
+              </button>
+            ))}
           {!closed && (
             <label className="flex min-h-[40px] cursor-pointer items-center gap-2 text-[13px] text-muted-foreground md:min-h-0">
               <Checkbox
@@ -330,11 +456,24 @@ interface ChangeGroup {
   lines: string[];
 }
 
+/**
+ * Opis wpisu zmiany. Bugfixy po 1.26.2 (pkt 8, spostrzeżenie testu): zmiana etapu zapisana przez
+ * ogólny dziennik pól ma surowe klucze („Zmieniono etap: kontakt → wizja”) — pokazujemy nazwy etapów
+ * („Etap: Kontakt → Wizja”), jak wpisy pisane przez backend przy zmianie etapu.
+ */
+function describeChange(e: ActivityEntry): string {
+  if (e.entityType === "lead" && e.field === "stage" && /^Zmieniono /.test(e.summary ?? "")) {
+    const label = (v: string | null) => (v ? LEAD_STAGE_META[v as keyof typeof LEAD_STAGE_META]?.label ?? v : "—");
+    return `${e.userLabel || "System"} — Etap: ${label(e.oldValue)} → ${label(e.newValue)}`;
+  }
+  return describeActivity(e);
+}
+
 function groupChanges(entries: ActivityEntry[]): ChangeGroup[] {
   const out: ChangeGroup[] = [];
   for (const e of entries) {
     const at = parseTimestamp(e.createdAt).getTime();
-    const text = describeActivity(e) + (e.event ? ` — ${e.event.title}` : "");
+    const text = describeChange(e) + (e.event ? ` — ${e.event.title}` : "");
     const last = out[out.length - 1];
     if (last && last.user === (e.userLabel ?? null) && Math.abs(last.at - at) < 5_000) {
       last.lines.push(text);
@@ -349,20 +488,35 @@ type StreamItem =
   | { kind: "event"; at: number; ev: CalendarEvent }
   | { kind: "change"; at: number; group: ChangeGroup };
 
-/** Układ v2: stan rozwinięcia Historii — jeden na użytkownika (przeglądarkę), nie na szansę. */
-const HISTORY_OPEN_KEY = "alfa:lead-history-open";
+/**
+ * Układ v2: stan rozwinięcia Historii — jeden na użytkownika, nie na szansę.
+ * Domknięcie 2026-11-28 (pkt 2): klucz z id konta (`alfa:lead-history-open:<id>`), żeby drugi
+ * użytkownik tej samej przeglądarki miał własny stan. Dawny klucz bez id odczytujemy raz jako
+ * wartość początkową (przepisujemy na klucz konta) i usuwamy.
+ */
+const HISTORY_OPEN_LEGACY_KEY = "alfa:lead-history-open";
+const historyOpenKey = (userId: number) => `${HISTORY_OPEN_LEGACY_KEY}:${userId}`;
 
-function readHistoryOpen(): boolean {
+function readHistoryOpen(userId: number | null): boolean {
+  if (userId == null) return false;
   try {
-    return window.localStorage.getItem(HISTORY_OPEN_KEY) === "1";
+    const ls = window.localStorage;
+    const own = ls.getItem(historyOpenKey(userId));
+    if (own != null) return own === "1";
+    const legacy = ls.getItem(HISTORY_OPEN_LEGACY_KEY);
+    if (legacy == null) return false;
+    ls.setItem(historyOpenKey(userId), legacy === "1" ? "1" : "0");
+    ls.removeItem(HISTORY_OPEN_LEGACY_KEY);
+    return legacy === "1";
   } catch {
     return false;
   }
 }
 
-function writeHistoryOpen(v: boolean) {
+function writeHistoryOpen(userId: number | null, v: boolean) {
+  if (userId == null) return;
   try {
-    window.localStorage.setItem(HISTORY_OPEN_KEY, v ? "1" : "0");
+    window.localStorage.setItem(historyOpenKey(userId), v ? "1" : "0");
   } catch {
     /* prywatne okno / zablokowany storage — stan tylko w pamięci */
   }
@@ -375,10 +529,10 @@ function lastLine(it: StreamItem | undefined): { text: string; when: string } | 
     const meta = EVENT_TYPE_META[it.ev.type];
     const sp = it.ev.salespeople?.[0];
     const who = sp ? `${sp.firstName} ${sp.lastName}`.trim() : null;
-    const when = it.ev.allDay && it.ev.type === "notatka" && it.ev.createdAt ? it.ev.createdAt : null;
     return {
       text: [who, `${meta?.label ?? "Wpis"}: ${it.ev.title}`].filter(Boolean).join(" · "),
-      when: when ? fmtRelative(when) : fmtRelative(it.ev.startAt),
+      // T10: ta sama chwila co pozycja w strumieniu (`eventMoment`).
+      when: fmtRelative(new Date(it.at).toISOString()),
     };
   }
   return { text: it.group.lines[0], when: fmtRelative(it.group.createdAt) };
@@ -400,10 +554,11 @@ export function LeadHistory({
   showComposer?: boolean;
 }) {
   const { buckets, loading, refresh } = useLeadEvents(lead);
-  const [open, setOpenState] = useState(() => !collapsible || readHistoryOpen());
+  const userId = useAuth().user?.id ?? null;
+  const [open, setOpenState] = useState(() => !collapsible || readHistoryOpen(userId));
   const setOpen = (v: boolean) => {
     setOpenState(v);
-    writeHistoryOpen(v);
+    writeHistoryOpen(userId, v);
   };
   const [filter, setFilter] = useState<Filter>("all");
   const [limit, setLimit] = useState(PAGE);
@@ -439,10 +594,7 @@ export function LeadHistory({
     const items: StreamItem[] = [];
     if (filter !== "changes") {
       // Notatka szansy jest całodniowa — w strumieniu staje tam, kiedy ją zapisano, nie o północy.
-      for (const ev of buckets.done) {
-        const at = ev.allDay && ev.type === "notatka" && ev.createdAt ? parseTimestamp(ev.createdAt).getTime() : parseLocal(ev.startAt).getTime();
-        items.push({ kind: "event", at, ev });
-      }
+      for (const ev of buckets.done) items.push({ kind: "event", at: eventMoment(ev), ev });
     }
     if (filter !== "talks") {
       for (const g of filter === "changes" ? changes : leadChanges) items.push({ kind: "change", at: g.at, group: g });
@@ -454,7 +606,7 @@ export function LeadHistory({
   const allCount = buckets.done.length + leadChanges.length;
   const latest = useMemo(() => {
     const ev = buckets.done
-      .map((e) => ({ kind: "event" as const, ev: e, at: e.allDay && e.type === "notatka" && e.createdAt ? parseTimestamp(e.createdAt).getTime() : parseLocal(e.startAt).getTime() }))
+      .map((e) => ({ kind: "event" as const, ev: e, at: eventMoment(e) }))
       .sort((a, b) => b.at - a.at)[0];
     const ch = leadChanges[0] ? { kind: "change" as const, group: leadChanges[0], at: leadChanges[0].at } : undefined;
     return ev && ch ? (ev.at >= ch.at ? ev : ch) : ev ?? ch;
@@ -482,7 +634,7 @@ export function LeadHistory({
             <HistoryIcon className="h-4 w-4 text-muted-foreground" aria-hidden />
             Historia
             <span className="font-normal text-muted-foreground" data-testid="lead-history-count">
-              {loading ? "…" : `(${pluralPl(allCount, "wpis", "wpisy", "wpisów")}${plannedCount ? `, ${plannedCount} zaplanowane` : ""})`}
+              {loading ? "…" : `(${pluralPl(allCount, "wpis", "wpisy", "wpisów")}${plannedCount ? `, ${pluralPl(plannedCount, "zaplanowana", "zaplanowane", "zaplanowanych")}` : ""})`}
             </span>
           </span>
           <span className="min-w-0 flex-1 truncate text-[13px] text-muted-foreground" data-testid="lead-history-summary">
@@ -579,6 +731,7 @@ export function LeadHistory({
                   onOpen={(e) => dlg.openEvent(e)}
                   onDone={canEdit ? changed : undefined}
                   onPostpone={canEdit ? changed : undefined}
+                  compact
                 />
               ))}
             </ul>
@@ -638,19 +791,48 @@ export function LeadHistory({
   );
 }
 
-/** Szary jednowierszowy wpis zmiany (dawna „Oś czasu”). */
+/** Wpis dłuższy niż tyle znaków (albo złożony z kilku zmian) dostaje „pokaż więcej”. */
+const CHANGE_CLAMP = 200;
+
+/**
+ * Szary jednowierszowy wpis zmiany (dawna „Oś czasu”). Bugfixy po 1.26.2 (pkt 4, uwaga
+ * czytelności 4): wpis złożony z kilku zmian (np. „Z oferty V-Tools…: wdrożenie… · abonament…
+ * · Wybrano…”) albo bardzo długi — jedna linia z wielokropkiem + „pokaż więcej (N)”,
+ * po rozwinięciu każda zmiana w osobnej linii.
+ */
 function ChangeRow({ group }: { group: ChangeGroup }) {
+  const [open, setOpen] = useState(false);
   const [first, ...rest] = group.lines;
+  const long = rest.length > 0 || first.length > CHANGE_CLAMP;
   return (
     <li className="flex items-start gap-3 py-2 text-xs text-muted-foreground" data-testid={`lead-change-${group.key}`}>
       <span className="flex h-7 w-7 shrink-0 items-center justify-center" aria-hidden>
         <span className="h-1.5 w-1.5 rounded-full bg-muted-foreground/50" />
       </span>
-      <span className="min-w-0 flex-1 pt-1.5" title={group.lines.join("\n")}>
-        <span className="line-clamp-2 break-words">
-          {first}
-          {rest.length > 0 && <span className="opacity-80"> · {rest.map((l) => l.replace(/^.*? — /, "")).join(" · ")}</span>}
-        </span>
+      <span className="min-w-0 flex-1 pt-1.5" title={open ? undefined : group.lines.join("\n")}>
+        {open ? (
+          <ul className="space-y-0.5 break-words" data-testid={`lead-change-lines-${group.key}`}>
+            {group.lines.map((l, i) => (
+              <li key={i}>{i === 0 ? l : l.replace(/^.*? — /, "")}</li>
+            ))}
+          </ul>
+        ) : (
+          <span className={cn("block break-words", long ? "truncate" : "line-clamp-2")}>
+            {first}
+            {rest.length > 0 && <span className="opacity-80"> · {rest.map((l) => l.replace(/^.*? — /, "")).join(" · ")}</span>}
+          </span>
+        )}
+        {long && (
+          <button
+            type="button"
+            onClick={() => setOpen((v) => !v)}
+            aria-expanded={open}
+            className="mt-0.5 inline-flex min-h-[32px] items-center text-[11px] font-medium text-primary hover:underline md:min-h-0"
+            data-testid={`lead-change-more-${group.key}`}
+          >
+            {open ? "pokaż mniej" : rest.length > 0 ? `pokaż więcej (${pluralPl(group.lines.length, "zmiana", "zmiany", "zmian")})` : "pokaż więcej"}
+          </button>
+        )}
       </span>
       <time
         dateTime={group.createdAt}

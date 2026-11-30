@@ -58,6 +58,18 @@ export const SEED_BACKUP_LABEL = "przed-seed-vtools";
 /** Początek opisu wpisu w dzienniku zmian (entity_type = "database") — po nim szukamy ostatniego zasiania. */
 export const SEED_LOG_PREFIX = "Zasiano katalog startowy";
 
+/**
+ * TRWAŁY IDENTYFIKATOR zasianych wierszy (bugfixy po 1.26.2) bez migracji: przy
+ * zapisie jeden wpis w `activity_log` (`entity_type = 'catalog_seed'`,
+ * `field = 'seed_map'`, JSON `{ towary: {klucz: id}, uslugi: {klucz: id} }` w
+ * `new_value`). Dziennik nie jest edytowalny z aplikacji, więc mapa przeżywa zmianę
+ * nazwy, SKU i opisu — lista „do przejrzenia” dopasowuje po niej pozycję
+ * przemianowaną i bez SKU (wcześniej wypadała z listy). Żadna trasa dziennika
+ * (historia obiektu, karta szansy, kalendarz, Kadry) tego typu nie czyta.
+ * Docelowo: kolumna `seed_key` w kartotekach (migracja).
+ */
+export const SEED_MAP_ENTITY = "catalog_seed";
+
 /** Wyjątek-sygnał: koniec przebiegu na sucho → rollback transakcji. */
 class DryRunRollback extends Error {}
 
@@ -80,11 +92,12 @@ export interface CatalogSeedReport {
   after: Counts;
   towary: {
     added: { klucz: string; id: number; name: string; sku: string | null; category: string | null; unit: string; purchasePrice: number | null; salePrice: number | null }[];
-    skipped: { klucz: string; reason: string; existingId: number; name: string }[];
+    /** `deleted` — zasiana wcześniej i usunięta ręcznie: pomijamy, nie wskrzeszamy (T3). */
+    skipped: { klucz: string; reason: string; existingId: number; name: string; deleted?: boolean }[];
   };
   uslugi: {
     added: { klucz: string; id: number; name: string; unit: string; cost: number; price: number; billing: "one_time" | "monthly" }[];
-    skipped: { klucz: string; reason: string; existingId: number; name: string }[];
+    skipped: { klucz: string; reason: string; existingId: number; name: string; deleted?: boolean }[];
   };
   pakiety: {
     added: {
@@ -101,7 +114,7 @@ export interface CatalogSeedReport {
       expected: number;
       match: boolean;
     }[];
-    skipped: { key: string; reason: string; name: string }[];
+    skipped: { key: string; reason: string; name: string; deleted?: boolean }[];
   };
   warnings: string[];
   toVerify: string[];
@@ -208,10 +221,61 @@ function runCatalogSeed(opts: RunOptions & { backupPath?: string | null }): Cata
     // 2) TOWARY
     const existingItems = tx.select().from(schema.warehouseItems).all();
     const itemIdByKey = new Map<string, number>();
-    for (const t of towary) {
-      // Kolejność dopasowania: SKU → kod producenta → nazwa (bez wielkości liter).
+    /*
+     * T3 (test 2026-11-28): najpierw MAPA zasiewu (`seed_map` w dzienniku — trwały
+     * identyfikator „klucz katalogu → id”), dopiero potem treść. Przemianowana albo
+     * zarchiwizowana zasiana pozycja zostaje sobą — ponowne zasianie jej nie dubluje.
+     * Klucz z mapy, którego wiersza już nie ma (usunięty ręcznie), jest POMIJANY
+     * jawnie („usunięta ręcznie — pominięta”), nie wskrzeszany po cichu.
+     */
+    const seedMap = readSeedMap(tx);
+    const deletedItemKeys = new Set<string>();
+    const deletedSvcKeys = new Set<string>();
+    /*
+     * Zasiania sprzed mapy (albo klucze, których mapa nie zna): to samo dopasowanie co lista
+     * „Do przejrzenia” (`alignSeeded` — treść, potem kolejność wstawiania między dopasowanymi
+     * sąsiadami), tylko wśród wierszy z zasiewu. Przemianowany stary wiersz nie wraca jako drugi.
+     */
+    const itemAlign = alignSeeded(
+      towary,
+      existingItems.filter((x) => x.createdBy === SEED_LOGIN),
+      (t) => seedMap.towary.get(t.klucz),
+      (t, free) =>
+        (t.sku && free.find((x) => x.sku && normSku(x.sku) === normSku(t.sku))) ||
+        (t.kodProducenta && free.find((x) => x.manufacturerCode && normCode(x.manufacturerCode) === normCode(t.kodProducenta))) ||
+        free.find((x) => normName(x.name) === normName(t.nazwa)) ||
+        undefined
+    );
+    for (const [ti, t] of towary.entries()) {
+      const mappedId = seedMap.towary.get(t.klucz);
+      if (mappedId !== undefined) {
+        // Wiersz z tym id, ale nie z zasiewu = id użyte ponownie po usunięciu → traktujemy jak usunięty.
+        const row = existingItems.find((x) => x.id === mappedId && x.createdBy === SEED_LOGIN);
+        if (row) {
+          itemIdByKey.set(t.klucz, row.id);
+          rep.towary.skipped.push({
+            klucz: t.klucz,
+            existingId: row.id,
+            name: t.nazwa,
+            reason: `już jest (zasiany wcześniej): #${row.id} „${row.name}”${row.isArchived ? " [ZARCHIWIZOWANY]" : ""}`,
+          });
+        } else {
+          deletedItemKeys.add(t.klucz);
+          rep.towary.skipped.push({
+            klucz: t.klucz,
+            existingId: mappedId,
+            name: t.nazwa,
+            reason: `usunięty ręcznie po zasianiu (był #${mappedId}) — pominięty, nie wskrzeszamy`,
+            deleted: true,
+          });
+        }
+        continue;
+      }
+      // Kolejność dopasowania: wiersz z zasiewu (wyżej) → SKU → kod producenta → nazwa (bez wielkości liter).
       let match: { row: (typeof existingItems)[number]; by: string } | null = null;
-      if (t.sku) {
+      const alignedItem = itemAlign.get(ti);
+      if (alignedItem) match = { row: alignedItem, by: "zasiany wcześniej" };
+      if (!match && t.sku) {
         const r = existingItems.find((x) => x.sku && normSku(x.sku) === normSku(t.sku));
         if (r) match = { row: r, by: `SKU ${t.sku}` };
       }
@@ -272,15 +336,48 @@ function runCatalogSeed(opts: RunOptions & { backupPath?: string | null }): Cata
     // 3) USŁUGI
     const existingSvcs = tx.select().from(schema.services).all();
     const svcIdByKey = new Map<string, number>();
-    for (const u of uslugi) {
-      const r = existingSvcs.find((x) => normName(x.name) === normName(u.nazwa));
+    const svcAlign = alignSeeded(
+      uslugi,
+      existingSvcs.filter((x) => x.createdBy === SEED_LOGIN),
+      (u) => seedMap.uslugi.get(u.klucz),
+      (u, free) =>
+        free.find((x) => normName(x.name) === normName(u.nazwa)) ||
+        free.find((x) => !!u.doWeryfikacji && (x.description ?? "").includes(u.doWeryfikacji)) ||
+        undefined
+    );
+    for (const [ui, u] of uslugi.entries()) {
+      const mappedId = seedMap.uslugi.get(u.klucz);
+      if (mappedId !== undefined) {
+        const row = existingSvcs.find((x) => x.id === mappedId && x.createdBy === SEED_LOGIN);
+        if (row) {
+          svcIdByKey.set(u.klucz, row.id);
+          rep.uslugi.skipped.push({
+            klucz: u.klucz,
+            existingId: row.id,
+            name: u.nazwa,
+            reason: `już jest (zasiana wcześniej): #${row.id} „${row.name}”${row.active ? "" : " [NIEAKTYWNA]"}`,
+          });
+        } else {
+          deletedSvcKeys.add(u.klucz);
+          rep.uslugi.skipped.push({
+            klucz: u.klucz,
+            existingId: mappedId,
+            name: u.nazwa,
+            reason: `usunięta ręcznie po zasianiu (była #${mappedId}) — pominięta, nie wskrzeszamy`,
+            deleted: true,
+          });
+        }
+        continue;
+      }
+      const aligned = svcAlign.get(ui);
+      const r = aligned ?? existingSvcs.find((x) => normName(x.name) === normName(u.nazwa));
       if (r) {
         svcIdByKey.set(u.klucz, r.id);
         rep.uslugi.skipped.push({
           klucz: u.klucz,
           existingId: r.id,
           name: u.nazwa,
-          reason: `już jest (nazwa): #${r.id} „${r.name}”${r.active ? "" : " [NIEAKTYWNA]"}`,
+          reason: `już jest (${aligned ? "zasiana wcześniej" : "nazwa"}): #${r.id} „${r.name}”${r.active ? "" : " [NIEAKTYWNA]"}`,
         });
         continue;
       }
@@ -317,6 +414,17 @@ function runCatalogSeed(opts: RunOptions & { backupPath?: string | null }): Cata
 
     // 4) PAKIETY
     const existingPkgs = tx.select().from(schema.offerPackages).all();
+    /** id pakietu → nazwa przy utworzeniu (z dziennika), do rozpoznania przemianowanych. */
+    const createdPkgNames = new Map<number, string>();
+    for (const row of tx
+      .select({ id: schema.activityLog.entityId, summary: schema.activityLog.summary })
+      .from(schema.activityLog)
+      .where(and(eq(schema.activityLog.entityType, "offer_package"), eq(schema.activityLog.action, "created")))
+      .orderBy(schema.activityLog.id)
+      .all()) {
+      const m = /^Dodano pakiet ofertowy „(.+)”$/.exec(row.summary ?? "");
+      if (m && row.id != null) createdPkgNames.set(row.id, normName(m[1]));
+    }
     const itemsById = new Map(existingItems.map((r) => [r.id, r]));
     const svcsById = new Map(existingSvcs.map((r) => [r.id, r]));
     const priceSource: PriceSource = {
@@ -338,8 +446,48 @@ function runCatalogSeed(opts: RunOptions & { backupPath?: string | null }): Cata
     };
 
     for (const p of pakiety) {
+      const mappedPkgId = seedMap.pakiety.get(p.key);
+      if (mappedPkgId !== undefined) {
+        const row = existingPkgs.find((x) => x.id === mappedPkgId);
+        rep.pakiety.skipped.push(
+          row
+            ? { key: p.key, name: p.name, reason: `już jest (zasiany wcześniej): #${row.id} „${row.name}” — pominięty w całości` }
+            : { key: p.key, name: p.name, reason: `usunięty ręcznie po zasianiu (był #${mappedPkgId}) — pominięty, nie wskrzeszamy`, deleted: true }
+        );
+        continue;
+      }
       if (existingPkgs.some((x) => normName(x.name) === normName(p.name))) {
         rep.pakiety.skipped.push({ key: p.key, name: p.name, reason: "pakiet o tej nazwie już jest — pominięty w całości" });
+        continue;
+      }
+      // Zasianie sprzed mapy pakietów, pakiet przemianowany: poznajemy go po wpisie „Dodano pakiet ofertowy „<nazwa z danych>””.
+      const renamed = existingPkgs.find((x) => createdPkgNames.get(x.id) === normName(p.name));
+      if (renamed) {
+        rep.pakiety.skipped.push({
+          key: p.key,
+          name: p.name,
+          reason: `już jest (zasiany wcześniej, dziś „${renamed.name}”): #${renamed.id} — pominięty w całości`,
+        });
+        continue;
+      }
+      // …a gdy pakiet o tej nazwie powstał i został usunięty — też go nie wskrzeszamy po cichu.
+      const goneId = [...createdPkgNames].find(([id, n]) => n === normName(p.name) && !existingPkgs.some((x) => x.id === id))?.[0];
+      if (goneId !== undefined) {
+        rep.pakiety.skipped.push({
+          key: p.key,
+          name: p.name,
+          reason: `usunięty ręcznie po zasianiu (był #${goneId}) — pominięty, nie wskrzeszamy`,
+          deleted: true,
+        });
+        continue;
+      }
+      const goneRef = p.items.find((it) => (it.source === "warehouse" ? deletedItemKeys : deletedSvcKeys).has(it.ref));
+      if (goneRef) {
+        rep.pakiety.skipped.push({
+          key: p.key,
+          name: p.name,
+          reason: `pozycja „${goneRef.ref}” została usunięta ręcznie po zasianiu — pakiet pominięty (dodaj go ręcznie, jeśli jest potrzebny)`,
+        });
         continue;
       }
       const resolved = p.items.map((it, i) => {
@@ -444,8 +592,24 @@ function runCatalogSeed(opts: RunOptions & { backupPath?: string | null }): Cata
         const per = `${String(it.qtyPerParam).replace(".", ",")} × ${labelOf.get(it.paramKey) ?? it.paramKey}`;
         return base ? `${base} + ${per}` : per;
       };
+      // T12: ta sama usługa/towar bywa w pakiecie dwa razy (np. dwie linie „Montaż”) —
+      // linia rozwinięcia bierze PIERWSZĄ jeszcze nieużytą pozycję pakietu (kolejność zachowana).
+      // Przy kilku kandydatach (sloty, dwie linie tej samej usługi) wygrywa ten, którego
+      // ilość przy parametrach domyślnych jest najbliższa ilości w rozwinięciu.
+      const usedLines = new Set<number>();
+      const defaultOf = new Map(defs.map((d) => [d.key, d.default ?? 0]));
+      const rawQty = (it: (typeof resolved)[number]) =>
+        (it.qtyBase ?? 0) + (p.mode === "parametric" && it.paramKey ? (it.qtyPerParam ?? 0) * (defaultOf.get(it.paramKey) ?? 0) : 0);
       const lines: SeedPackageLine[] = exp.drafts.map((d) => {
-        const src = resolved.find((r) => (d.source === "warehouse" ? r.id === d.warehouseItemId && r.source === "warehouse" : r.id === d.serviceId && r.source === "service"));
+        let idx = -1;
+        resolved.forEach((r, i) => {
+          if (usedLines.has(i)) return;
+          const same = d.source === "warehouse" ? r.id === d.warehouseItemId && r.source === "warehouse" : r.id === d.serviceId && r.source === "service";
+          if (!same) return;
+          if (idx < 0 || Math.abs(rawQty(r) - d.qty) < Math.abs(rawQty(resolved[idx]) - d.qty)) idx = i;
+        });
+        if (idx >= 0) usedLines.add(idx);
+        const src = idx >= 0 ? resolved[idx] : undefined;
         return { name: d.name, unit: d.unit, qty: d.qty, unitPrice: d.unitPrice, billing: d.billing, rule: src ? ruleOf(src) : "" };
       });
 
@@ -463,6 +627,22 @@ function runCatalogSeed(opts: RunOptions & { backupPath?: string | null }): Cata
         cost,
         expected: p.kontrola.cenaPrzyDomyslnych,
         match,
+      });
+    }
+
+    if (opts.apply && (rep.towary.added.length || rep.uslugi.added.length || rep.pakiety.added.length)) {
+      logActivity(tx, {
+        entityType: SEED_MAP_ENTITY,
+        entityId: 0,
+        user: actor,
+        action: "created",
+        field: "seed_map",
+        newValue: JSON.stringify({
+          towary: Object.fromEntries(rep.towary.added.map((a) => [a.klucz, a.id])),
+          uslugi: Object.fromEntries(rep.uslugi.added.map((a) => [a.klucz, a.id])),
+          pakiety: Object.fromEntries(rep.pakiety.added.map((a) => [a.key, a.id])),
+        }),
+        summary: `Mapa zasianych pozycji katalogu: towary ${rep.towary.added.length}, usługi ${rep.uslugi.added.length}, pakiety ${rep.pakiety.added.length}`,
       });
     }
 
@@ -588,24 +768,145 @@ export interface CatalogReview {
  */
 const pct = (n: number) => n.toLocaleString("pl-PL", { maximumFractionDigits: 1 });
 
+/**
+ * Mapa klucz → id ze wszystkich wpisów `seed_map` (późniejsze zasiania dokładają klucze).
+ * PIERWSZY wpis klucza wygrywa (T3): późniejszy wpis tego samego klucza oznacza duplikat
+ * z czasów, gdy zasiew dopasowywał tylko po nazwie — oryginał (być może przemianowany)
+ * ma zostać tym, który śledzimy.
+ */
+function readSeedMap(dbx: Pick<typeof db, "select"> = db): {
+  towary: Map<string, number>;
+  uslugi: Map<string, number>;
+  pakiety: Map<string, number>;
+} {
+  const out = { towary: new Map<string, number>(), uslugi: new Map<string, number>(), pakiety: new Map<string, number>() };
+  const rows = dbx
+    .select({ newValue: schema.activityLog.newValue })
+    .from(schema.activityLog)
+    .where(and(eq(schema.activityLog.entityType, SEED_MAP_ENTITY), eq(schema.activityLog.field, "seed_map")))
+    .orderBy(schema.activityLog.id)
+    .all();
+  for (const r of rows) {
+    try {
+      const v = JSON.parse(r.newValue ?? "{}") as {
+        towary?: Record<string, number>;
+        uslugi?: Record<string, number>;
+        pakiety?: Record<string, number>;
+      };
+      for (const [k, id] of Object.entries(v.towary ?? {})) if (Number.isInteger(id) && !out.towary.has(k)) out.towary.set(k, id);
+      for (const [k, id] of Object.entries(v.uslugi ?? {})) if (Number.isInteger(id) && !out.uslugi.has(k)) out.uslugi.set(k, id);
+      for (const [k, id] of Object.entries(v.pakiety ?? {})) if (Number.isInteger(id) && !out.pakiety.has(k)) out.pakiety.set(k, id);
+    } catch {
+      /* uszkodzony wpis — pomijamy, zostaje dopasowanie po treści */
+    }
+  }
+  return out;
+}
+
+/**
+ * Dopasowanie zasianych wierszy do danych seeda: (1) mapa z dziennika (trwała),
+ * (2) SKU / kod producenta / nazwa, (3) dla zasiań sprzed mapy — POZYCJA: seed
+ * wstawia wiersze w jednej transakcji w kolejności danych, więc niedopasowane
+ * wiersze między dwoma dopasowanymi sąsiadami (rosnące id) odpowiadają
+ * niedopasowanym wpisom danych między nimi — o ile liczby się zgadzają.
+ */
+function alignSeeded<T, R extends { id: number }>(
+  data: T[],
+  rows: R[],
+  byMap: (t: T) => number | undefined,
+  byContent: (t: T, free: R[]) => R | undefined
+): Map<number, R> {
+  const out = new Map<number, R>();
+  const used = new Set<number>();
+  const rowById = new Map(rows.map((r) => [r.id, r]));
+  data.forEach((t, i) => {
+    const id = byMap(t);
+    const r = id !== undefined ? rowById.get(id) : undefined;
+    if (r && !used.has(r.id)) {
+      out.set(i, r);
+      used.add(r.id);
+    }
+  });
+  data.forEach((t, i) => {
+    if (out.has(i)) return;
+    const r = byContent(t, rows.filter((x) => !used.has(x.id)));
+    if (r) {
+      out.set(i, r);
+      used.add(r.id);
+    }
+  });
+  const sorted = [...rows].sort((a, b) => a.id - b.id);
+  let prevIdx = -1;
+  for (let i = 0; i <= data.length; i++) {
+    if (i < data.length && !out.has(i)) continue;
+    const gapData = [] as number[];
+    for (let k = prevIdx + 1; k < i; k++) gapData.push(k);
+    if (gapData.length) {
+      const lo = prevIdx >= 0 ? out.get(prevIdx)!.id : -Infinity;
+      const hi = i < data.length ? out.get(i)!.id : Infinity;
+      const gapRows = sorted.filter((r) => !used.has(r.id) && r.id > lo && r.id < hi);
+      if (gapRows.length === gapData.length)
+        gapData.forEach((k, j) => {
+          out.set(k, gapRows[j]);
+          used.add(gapRows[j].id);
+        });
+    }
+    prevIdx = i;
+  }
+  return out;
+}
+
+/** Znacznik czasu z bazy: `YYYY-MM-DD HH:MM:SS` (SQLite, UTC) albo ISO. */
+const tsOf = (s: string | null | undefined): number =>
+  s ? Date.parse(/^\d{4}-\d\d-\d\d \d/.test(s) ? `${s.replace(" ", "T")}Z` : s) : NaN;
+
+/**
+ * H1 (test 2026-11-28): pozycja „tylko potwierdź” znika dopiero, gdy ktoś POTWIERDZIŁ
+ * albo ZMIENIŁ cenę (`price_updated_at` późniejszy niż zasianie — zasiew stempluje cenę
+ * wstecz). Dawniej wystarczało `updated_by`, czyli dowolny zapis (sama nazwa, przywrócenie
+ * z archiwum) — pozycja wypadała z listy bez sprawdzenia ceny.
+ */
+function priceTouchedAfterSeed(row: { priceUpdatedAt: string | null; createdAt: string | null }): boolean {
+  const p = tsOf(row.priceUpdatedAt);
+  const c = tsOf(row.createdAt);
+  return Number.isFinite(p) && Number.isFinite(c) && p > c;
+}
+
 export function catalogReview(): CatalogReview {
   const data = loadSeedData();
   const { values: company } = getCompanyConfig();
   const threshold = company.minMarginPct > 0 ? company.minMarginPct : MARGIN_WARN_PCT;
   const items = db.select().from(schema.warehouseItems).where(eq(schema.warehouseItems.createdBy, SEED_LOGIN)).all();
   const svcs = db.select().from(schema.services).where(eq(schema.services.createdBy, SEED_LOGIN)).all();
+  const seedMap = readSeedMap();
+  const itemRows = alignSeeded(
+    data.towary,
+    items,
+    (t) => seedMap.towary.get(t.klucz),
+    (t, free) =>
+      (t.sku && free.find((x) => x.sku && normSku(x.sku) === normSku(t.sku))) ||
+      (t.kodProducenta && free.find((x) => x.manufacturerCode && normCode(x.manufacturerCode) === normCode(t.kodProducenta))) ||
+      free.find((x) => normName(x.name) === normName(t.nazwa)) ||
+      undefined
+  );
+  const svcRows = alignSeeded(
+    data.uslugi,
+    svcs,
+    (u) => seedMap.uslugi.get(u.klucz),
+    (u, free) =>
+      free.find((x) => normName(x.name) === normName(u.nazwa)) ||
+      // Nazwa poprawiona po zasianiu → po uwadze z analizy w opisie.
+      free.find((x) => !!u.doWeryfikacji && (x.description ?? "").includes(u.doWeryfikacji)) ||
+      undefined
+  );
   const open: CatalogReviewEntry[] = [];
   let total = 0;
   let seeded = 0;
 
-  for (const t of data.towary) {
+  for (const [ti, t] of data.towary.entries()) {
     if (!t.doWeryfikacji && t.cenaZakupu !== null) continue;
     total++;
-    const row =
-      (t.sku && items.find((x) => x.sku && normSku(x.sku) === normSku(t.sku))) ||
-      (t.kodProducenta && items.find((x) => x.manufacturerCode && normCode(x.manufacturerCode) === normCode(t.kodProducenta))) ||
-      items.find((x) => normName(x.name) === normName(t.nazwa)) ||
-      null;
+    const row = itemRows.get(ti) ?? null;
     if (!row) continue;
     seeded++;
     if (row.isArchived) continue;
@@ -618,7 +919,7 @@ export function catalogReview(): CatalogReview {
       problems.push(`Marża ${pct(m.marginPct)}% — poniżej progu ${pct(threshold)}%`);
     if (/model do ustalenia/i.test(row.name)) problems.push("Brak modelu — w nazwie jest „model do ustalenia”");
     const confirmOnly = problems.length === 0;
-    if (confirmOnly && row.updatedBy) continue;
+    if (confirmOnly && priceTouchedAfterSeed(row)) continue;
     open.push({
       type: "item",
       id: row.id,
@@ -633,21 +934,17 @@ export function catalogReview(): CatalogReview {
     });
   }
 
-  for (const u of data.uslugi) {
+  for (const [ui, u] of data.uslugi.entries()) {
     if (!u.doWeryfikacji) continue;
     total++;
-    const row =
-      svcs.find((x) => normName(x.name) === normName(u.nazwa)) ||
-      // Nazwa poprawiona po zasianiu → po uwadze z analizy w opisie.
-      svcs.find((x) => u.doWeryfikacji && (x.description ?? "").includes(u.doWeryfikacji)) ||
-      null;
+    const row = svcRows.get(ui) ?? null;
     if (!row) continue;
     seeded++;
     if (!row.active) continue;
     const problems: string[] = [];
     if (!(row.cost > 0)) problems.push("Koszt własny 0 zł — marża ofert będzie zawyżona");
     const confirmOnly = problems.length === 0;
-    if (confirmOnly && row.updatedBy) continue;
+    if (confirmOnly && priceTouchedAfterSeed(row)) continue;
     open.push({
       type: "service",
       id: row.id,

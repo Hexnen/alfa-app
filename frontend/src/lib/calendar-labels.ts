@@ -539,6 +539,21 @@ export function fmtRelative(v: string | null | undefined, now = Date.now()): str
   if (Number.isNaN(d.getTime())) return v;
   const diff = now - d.getTime();
   const sec = Math.round(diff / 1000);
+  // T10 (test 2026-11-28): data w przyszłości to nie „przed chwilą”.
+  if (sec < -45) {
+    const ahead = -diff;
+    const minA = Math.round(ahead / 60_000);
+    if (minA < 60) return `za ${minA} min`;
+    const hrsA = Math.round(minA / 60);
+    if (hrsA < 6) return `za ${hrsA} godz.`;
+    const hhmmA = `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const todayA = new Date(now);
+    if (d.toDateString() === todayA.toDateString()) return `dziś ${hhmmA}`;
+    const tomorrow = new Date(todayA);
+    tomorrow.setDate(todayA.getDate() + 1);
+    if (d.toDateString() === tomorrow.toDateString()) return `jutro ${hhmmA}`;
+    return fmtTimestamp(v).slice(0, 10);
+  }
   if (sec < 45) return "przed chwilą";
   const min = Math.round(sec / 60);
   if (min < 60) return `${min} min temu`;

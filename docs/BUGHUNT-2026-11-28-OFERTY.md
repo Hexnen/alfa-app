@@ -341,3 +341,68 @@ rabatu pozycji.
 pozycja ręczna — gdy nic nie pasuje albo zjedzie się na nią strzałką.
 
 Bez zmian we froncie: O4, O5, O10, O12, O15 (limity sprawdza backend, front ma 1–120 dla miesięcy), O18 — backend.
+
+## Bugfixy po 1.26.2
+
+Bez migracji i bez zmian w `schema.ts`. Testy przeszły na kopii bazy (`test-on-copy`). Przeklikane w Chromium na kopii (backend 4063,
+skrypt `scratchpad/oferty-fix3/ui1.cjs`).
+
+**O11: nowa oferta bez szkicu.** `/technical/oferty/nowa` otwiera dokument niezapisany (`blankOfferDetail`, id 0), tym samym
+mechanizmem co nowa oferta z karty szansy (`ensureOfferId` w `OfferEditor`). Zmiany nagłówka (klient, obiekt, data…) zbiera
+`onDraftHeader` i trzyma lokalnie. `POST /offers`, a z nim numer, idzie dopiero przy pierwszej treści: sekcji, pakiecie albo opisie.
+Wyjątkiem jest wybór szansy, który zakłada ofertę od razu, bo backend uzupełnia z niej klienta. Gdy ktoś wyjdzie z oferty założonej
+w tej wizycie bez sekcji, oferta jest kasowana.
+Przeklikane: wejście, wpisanie obiektu i powrót nie zmieniają liczby ofert, wpisów „Utworzono” ani maksymalnego numeru. Po wyborze
+kontrahenta oferta nadal jest niezapisana. Pakiet Kenik nadał numer, potem wysyłka przeszła (12 417 zł).
+Uwaga: numer może przeskoczyć, bo R6 liczy też numery z dziennika (szkice usunięte wcześniej). To celowe, numer nie wraca do obiegu.
+
+**R7: pakiet z ułamkowym mnożnikiem.** `packageFractionWarnings` (`src/lib/offer-packages.ts`, lustro w `offersShared.ts`) sprawdza
+towar w jednostce niepodzielnej bez zaokrąglenia „w górę”: tryb stały i parametryczny dla wartości 1…64 (w zakresie slotu).
+- `POST`/`PUT /offers/packages` zwracają `warnings`.
+- Edytor pakietu pokazuje żółtą ramkę na bieżąco, a przy zapisie okno z przykładem („przy liczba kamer = 1 wyjdzie 0,5 szt… zaokrąglimy
+  w górę do 1 szt”) i przyciskami „Wróć i popraw” / „Zapisz mimo to”.
+- `POST /:id/sections` i `/reexpand` zaokrąglają w górę (`roundUpProjectDraftQtys`, tak jak `/from-monitoring`) zamiast odrzucać
+  dodanie z `OFFER_QTY_NOT_INTEGER`. Zwracają `warnings` i komunikat; edytor oferty pokazuje je w niebieskiej ramce `oferta-notice`.
+- Przeklikane: 3 kamery × 0,5 → 2 szt z informacją.
+
+**Cena aktualna — potwierdź.**
+- Backend: `POST /warehouse/items/:id/confirm-price` (te same uprawnienia co edycja ceny, czyli edycja `technical/magazyn`) i
+  `POST /services/:id/confirm-price` (`canWriteServices`). Odświeżają tylko `priceUpdatedAt` i `updatedBy`, kwot nie ruszają.
+  Do dziennika trafia `field = price_confirmed`, kto i kiedy. Zwracają 400 bez ceny, 409 dla archiwum, 404 dla braku.
+- Front: ikona przy przeterminowanej cenie w Magazynie (lista i formularz towaru) oraz w Usługach (kolumna ceny).
+- Katalog startowy: na liście „Do przejrzenia” przycisk „Potwierdź” dla pozycji `confirmOnly`.
+- Trwały identyfikator bez migracji: zasiew zapisuje mapę „klucz katalogu → id” w `activity_log` (`entity_type = catalog_seed`,
+  `field = seed_map`). Przegląd dopasowuje najpierw po mapie, potem po SKU, kodzie i nazwie, a na końcu pozycyjnie między dopasowanymi
+  sąsiadami. Towar bez SKU po zmianie nazwy zostaje na liście nawet po skasowaniu mapy (test).
+- Przeklikane: magazyn (43 → 42 przyciski, wpis „Potwierdzono aktualność ceny… (zakup 65 zł, sprzedaż 85 zł)”), formularz towaru,
+  usługi (13 → 12), katalog (22 → 21 z 22).
+
+**Hipotezy i pozycje „otwarte/częściowe”**
+
+| Pozycja | Wynik |
+|---|---|
+| H1 (numer wersji z numeru rodziny) | potwierdzone, naprawione: `familyBase` obcina `-wN`, numer kolejnej wersji liczony od bazy rodziny (test) |
+| H2 (stary adres po zmianie numeru szkicu) | potwierdzone, naprawione: `/number/:slug` szuka w dzienniku `field = number`, front przechodzi na aktualny adres (`replace`) |
+| H-d (WZ z ceną katalogową) | potwierdzone, naprawione: `unitPrice` WZ = cena efektywna pozycji × (1 − rabat dokumentu) (test) |
+| U1 (odrzucenie oferty szansy w koszu) | potwierdzone, naprawione: `reject` woła `assertLeadNotTrashed` (test) |
+| H-a (odtworzenie zakupu z ceny sprzedaży) | zamknięte: API ofert nie wystawia narzutu, a cena sprzedaży wyliczana z zakupu działa tak z założenia |
+| H-b (ostatni zapis wygrywa) | potwierdzone dla tego samego pola, ale blokada edycji to nowa funkcja — odłożone |
+| H-c (rabat obniża ratę dzierżawy) | zamknięte jako celowe (`leaseMonthlyNet = leaseMonthly × (1 − rabat)` w kalkulatorze). Decyzja należy do właściciela |
+| H3 (rabat pozycji w danych dev) | zamknięte: w `data/alfa.db` (odczyt) 0 pozycji z `discount_pct > 0` |
+| H4 (filtr „Zastąpiona” na liście) | zamknięte: filtr statusu bierze wszystkie klucze `OFFER_STATUS_META`, w tym `superseded` |
+| U2 | zamknięte: zachowanie do przyjęcia, bez zmian |
+| Karta szansy nie pokazuje „zastąpiona” | odłożone: kod w `sales/*`/`leads.ts` (inna ekipa) |
+
+**Komunikaty błędów (punkt 5).** `API_ERROR_TEXT` ma polskie odpowiedniki dla `OFFER_FAMILY_ACCEPTED`, `OFFER_FAMILY_HAS_DRAFT`,
+`OFFER_QTY_NOT_INTEGER`, `OFFER_SEND_INCOMPLETE`, `LEAD_IN_TRASH` i `OFFER_SUPERSEDED`. Komunikaty backendu dla `FAMILY_ACCEPTED`,
+`SUPERSEDED` i `QTY_NOT_INTEGER` mówią, co zrobić. Przeklikane:
+- `SEND_INCOMPLETE` i `QTY_NOT_INTEGER`: w oknie „Wyślij”, ten drugi także przy polu ilości.
+- `FAMILY_HAS_DRAFT`: pytanie „Otworzyć go zamiast…” otwiera szkic.
+- `FAMILY_ACCEPTED`: baner i nieaktywny przycisk „Akceptuj”.
+- `SUPERSEDED`: baner z linkiem do nowej wersji; strona klienta mówi o nowszej wersji.
+- `LEAD_IN_TRASH`: baner, a usunięcie z listy pokazuje alert z komunikatem.
+
+Nigdzie nie ma kodu ani „Błąd 409”.
+
+**Odłożone (wymagają migracji):** kolumna migawki sprzedawcy `offers.seller_snapshot`, tabela licznika numerów (zamiast maksimum
+z ofert i dziennika), kolumna `seed_key` w kartotekach (mapa w dzienniku ją zastępuje).

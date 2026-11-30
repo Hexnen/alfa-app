@@ -23,10 +23,11 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { tip } from "@/components/ui/tooltip";
 import { MdPreview } from "@/components/offers/TextEditor";
-import { OFFER_STATUS_META } from "@/components/offers/offersShared";
+import { OFFER_STATUS_META, offerStatusLabel } from "@/components/offers/offersShared";
 import { LeadProjectSection } from "@/components/sales/LeadProjectSection";
 import { LeadClientCard } from "@/components/sales/LeadClientCard";
-import { LeadOfferCard, useLeadExternalOfferRows } from "@/components/sales/LeadExternalOffer";
+import { LeadOfferCard } from "@/components/sales/LeadExternalOffer";
+import { useLeadExternalOfferRows } from "@/components/sales/useLeadExternalOfferRows";
 import { contactsApi, leadProjectsApi, leadsApi, type Contact, type LeadDetail, type LeadStage, type OfferListRow } from "@/lib/api";
 import { camerasCount, fmtRelative, fmtTimestamp, pillClass, pluralPl } from "@/lib/calendar-labels";
 import {
@@ -793,7 +794,7 @@ function OffersBlock({
   const featuredCrm =
     lead.chosenOffer !== undefined
       ? chosen?.source === "crm"
-        ? offers.find((o) => o.id === chosen.id) ?? null
+        ? offers.find((o) => o.id === chosen.id && o.status !== "superseded") ?? null
         : null
       : offers.find((o) => o.status === "accepted") ?? offers.find((o) => o.status === "sent") ?? null;
   const featuredExt = chosen?.source === "vtools" ? ext.find((o) => o.id === chosen.id) ?? null : null;
@@ -808,7 +809,8 @@ function OffersBlock({
         key={`crm-${o.id}`}
         offer={o}
         featured={o === featuredCrm}
-        canWin={canWin && openCount > 1 && o !== featuredCrm && (o.status === "draft" || o.status === "sent")}
+        // Szkic nie (arkusz wygranej i tak go blokuje: „Najpierw wyślij ofertę”), zastąpiona też nie (pkt 1).
+        canWin={canWin && openCount > 1 && o !== featuredCrm && o.status === "sent"}
         onOpen={() => onOpenOffer(o.id)}
         onWin={() => onWin(o.id)}
       />
@@ -905,12 +907,24 @@ function OfferRow({
   onWin: () => void;
 }) {
   const meta = OFFER_STATUS_META[offer.status];
+  // Bugfixy po 1.26.2 (pkt 1): zastąpiona wersja — „Zastąpiona wersją N” (jak zakładka Oferty), przygaszona.
+  const superseded = offer.status === "superseded";
   return (
     <LeadOfferCard
-      featured={featured}
-      dim={offer.status === "rejected" || offer.status === "expired"}
+      featured={featured && !superseded}
+      dim={offer.status === "rejected" || offer.status === "expired" || superseded}
       number={offer.number}
-      status={meta ? <span className={pillClass(meta.tone, { compact: true })}>{meta.label}</span> : undefined}
+      status={
+        meta ? (
+          <span
+            className={pillClass(meta.tone, { compact: true })}
+            data-testid={superseded ? `lead-offer-superseded-${offer.id}` : undefined}
+            {...(superseded ? tip("Klient dostał nowszą wersję — tej nie da się już wybrać przy wygranej") : {})}
+          >
+            {offerStatusLabel(offer)}
+          </span>
+        ) : undefined
+      }
       monthly={offer.totals?.monthlyTotal ?? 0}
       oneTime={offer.totals?.oneTimePayable ?? 0}
       onOpen={onOpen}

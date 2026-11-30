@@ -62,14 +62,16 @@ import { LeadWinSheet } from "@/components/sales/LeadWinSheet";
 import { LeadHeader, LeadPrimaryButton, type LeadPrimaryAction, type LeadSecondaryAction } from "@/components/sales/LeadHeader";
 import { LeadSideSections } from "@/components/sales/LeadSideSections";
 import { LeadNowPanel } from "@/components/sales/LeadNowPanel";
-import { LeadHistory, fetchLeadEvents } from "@/components/sales/LeadHistory";
+import { LeadHistory, fetchLeadEvents, isLiveLeadEvent } from "@/components/sales/LeadHistory";
 import { LeadExternalOfferDialog } from "@/components/sales/LeadExternalOffer";
 import { SalesNoticeBar } from "@/components/sales/SalesNoticeBar";
 import { useLeadStageMove } from "@/components/sales/useLeadStageMove";
 import { usePerms } from "@/auth/permissions";
-import { leadsApi, type LeadDetail, type LeadLostReason, type LeadStage } from "@/lib/api";
+import { apiErrorBody, apiErrorCode, leadsApi, type LeadDetail, type LeadLostReason, type LeadStage } from "@/lib/api";
+import { fmtTimestamp } from "@/lib/calendar-labels";
 import { SALES_CALENDAR } from "@/lib/calendar-config";
-import { isClosedStage } from "@/lib/sales-labels";
+import { LEAD_STAGE_META, isClosedStage } from "@/lib/sales-labels";
+import { STAGE_INDEX } from "@/lib/leadReadiness";
 import { cn } from "@/lib/utils";
 
 /** Telefon = poniżej `md` (768). Tam karta ma zakładki i dolny pasek. */
@@ -92,6 +94,19 @@ function useIsPhone(): boolean {
 
 type PhoneTab = "activity" | "client" | "offers";
 
+/**
+ * Domknięcie 2026-11-28 (pkt 3): `GET /leads/:id` dla szansy w koszu zwraca 410 `LEAD_IN_TRASH`
+ * z minimum (nazwa, kto/kiedy usunął) — tylko kontu, które ją widzi; reszta dostaje 404 jak dotąd.
+ */
+type LeadTrashInfo = { id: number; title: string; deletedAt: string | null; deletedBy: string | null };
+
+function trashInfoOf(e: unknown): LeadTrashInfo | null {
+  if (apiErrorCode(e) !== "LEAD_IN_TRASH") return null;
+  const l = apiErrorBody(e)?.lead as Partial<LeadTrashInfo> | undefined;
+  if (!l || typeof l.id !== "number") return null;
+  return { id: l.id, title: typeof l.title === "string" ? l.title : "", deletedAt: l.deletedAt ?? null, deletedBy: l.deletedBy ?? null };
+}
+
 /** Domyślna zakładka telefonu: do wizji — aktywność, od oferty — oferty (makieta §3). */
 const defaultPhoneTab = (stage: LeadStage): PhoneTab =>
   stage === "oferta" || stage === "negocjacje" || stage === "wygrany" ? "offers" : "activity";
@@ -112,6 +127,9 @@ export function HandlowyLeadDetails() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [busyStage, setBusyStage] = useState(false);
+  /** Pkt 3: szansa w koszu — ekran „Ta szansa jest w koszu” zamiast „Nie znaleziono”. */
+  const [trash, setTrash] = useState<LeadTrashInfo | null>(null);
+  const [restoring, setRestoring] = useState(false);
 
   const [editOpen, setEditOpen] = useState(false);
   const [lostOpen, setLostOpen] = useState(false);
@@ -127,16 +145,26 @@ export function HandlowyLeadDetails() {
   const [evOpen, setEvOpen] = useState(false);
   const [evPrefill, setEvPrefill] = useState<CalendarEventPrefill | null>(null);
   const [evNonce, setEvNonce] = useState(0);
+  /** T11: potwierdzenie w „Teraz” po zaplanowaniu z akcji głównej („Umów wizję”, „Zaplanuj”). */
+  const [nowNotice, setNowNotice] = useState<{ text: string; nonce: number } | null>(null);
 
   /*
    * Układ v2 (prowadzenie): czy przy szansie jest już wizja (umówiona albo zrobiona). Ten sam
    * bufor zapytania co „Teraz” i Historia (per obiekt `lead`) — bez dodatkowego żądania.
    */
   const [hasVisit, setHasVisit] = useState(false);
+  /** Bugfixy po 1.26.2 (pkt 2): czy była już rozmowa (krok „Porozmawiaj z klientem” na etapie Nowy). */
+  const [hasTalk, setHasTalk] = useState(false);
   useEffect(() => {
-    if (!lead || lead.stage !== "kontakt") return;
+    if (!lead || (lead.stage !== "kontakt" && lead.stage !== "nowy")) return;
     let alive = true;
-    void fetchLeadEvents(lead).then((list) => alive && setHasVisit(list.some((e) => e.type === "wizja" && !e.deletedAt)));
+    void fetchLeadEvents(lead).then((list) => {
+      if (!alive) return;
+      // T4: odwołana wizja nie jest „umówiona” (ta sama definicja co lista w „Teraz”).
+      const live = list.filter(isLiveLeadEvent);
+      setHasVisit(live.some((e) => e.type === "wizja"));
+      setHasTalk(live.some((e) => e.status === "done" && ["telefon", "spotkanie", "email", "wizja"].includes(e.type)));
+    });
     return () => {
       alive = false;
     };
@@ -154,8 +182,17 @@ export function HandlowyLeadDetails() {
       // Aktywności pobiera sama „Historia” i panel „Teraz” (Paczka B) — strona trzyma tylko szansę.
       const res = await leadsApi.get(leadId);
       setLead(res.data ?? null);
+      setTrash(null);
       setError(null);
     } catch (e) {
+      const t = trashInfoOf(e);
+      if (t) {
+        // Usunięta (np. w drugiej karcie) w trakcie pracy — karta znika, zostaje ekran kosza.
+        setLead(null);
+        setTrash(t);
+        setError(null);
+        return;
+      }
       setError(e instanceof Error ? e.message : "Nie udało się wczytać szansy.");
     } finally {
       setLoading(false);
@@ -274,6 +311,59 @@ export function HandlowyLeadDetails() {
     );
   }
 
+  if (!lead && trash) {
+    const restore = async () => {
+      setRestoring(true);
+      setError(null);
+      try {
+        await leadsApi.restore(trash.id);
+        await load();
+      } catch (e) {
+        setError(e instanceof Error ? e.message : "Nie udało się przywrócić szansy.");
+      } finally {
+        setRestoring(false);
+      }
+    };
+    const who = [trash.deletedBy, trash.deletedAt ? fmtTimestamp(trash.deletedAt) : null].filter(Boolean).join(", ");
+    return (
+      <div className="space-y-4" data-testid="lead-trash">
+        <Link to="/handlowy/leady" className="inline-flex items-center gap-1 text-sm text-primary hover:underline">
+          <ArrowLeft className="h-4 w-4" /> Wróć do listy szans
+        </Link>
+        <div className="mx-auto max-w-lg rounded-lg border bg-card p-6 text-center">
+          <Trash2 className="mx-auto mb-3 h-8 w-8 text-muted-foreground" aria-hidden />
+          <h1 className="text-lg font-semibold">Ta szansa jest w koszu</h1>
+          {trash.title && (
+            <p className="mt-1 break-words text-sm font-medium" data-testid="lead-trash-title">
+              {trash.title}
+            </p>
+          )}
+          <p className="mt-2 text-sm text-muted-foreground" data-testid="lead-trash-meta">
+            {who ? `Usunięta: ${who}.` : "Usunięta do kosza."}{" "}
+            {editable ? "Przywrócenie wraca ją na listę szans z całą historią i ofertami." : "Przywrócić może osoba z prawem edycji szans."}
+          </p>
+          {error && (
+            <p className="mt-3 text-sm text-destructive" role="alert" data-testid="lead-trash-error">
+              {error}
+            </p>
+          )}
+          <div className="mt-4 flex flex-col justify-center gap-2 sm:flex-row">
+            {editable && (
+              <Button className="h-11 sm:h-9" disabled={restoring} onClick={() => void restore()} data-testid="lead-trash-restore">
+                {restoring ? <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> : <RotateCcw className="mr-1.5 h-4 w-4" />} Przywróć
+              </Button>
+            )}
+            <Button asChild variant="outline" className="h-11 sm:h-9">
+              <Link to="/handlowy/leady" data-testid="lead-trash-back">
+                Wróć do listy
+              </Link>
+            </Button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   if (!lead) {
     return (
       <div className="space-y-4">
@@ -304,7 +394,10 @@ export function HandlowyLeadDetails() {
    * Oferta do arkusza wygranej (id w jego konwencji: ujemne = V-Tools). Najpierw wybrana przez
    * backend (`chosenOffer` — ta sama reguła co kwoty szansy), potem dotychczasowa reguła K7.
    */
-  const chosen = lead.chosenOffer ?? null;
+  // Pkt 1 (po 1.26.2): zastąpiona wersja nigdy nie jest „tą” do wygranej (status `superseded` z backendu).
+  const chosenRaw = lead.chosenOffer ?? null;
+  const chosen =
+    chosenRaw?.source === "crm" && lead.offers.some((o) => o.id === chosenRaw.id && o.status === "superseded") ? null : chosenRaw;
   const primaryWinId: number | null =
     chosen && (chosen.status === "sent" || chosen.status === "accepted")
       ? chosen.source === "vtools"
@@ -324,6 +417,30 @@ export function HandlowyLeadDetails() {
    * przegranej, decyzja 6). Wygrana ze zleceniem: pokazujemy zlecenie; wygrana
    * bez zlecenia (przerwane): „Dokończ zlecenie”.
    */
+  /*
+   * Bugfixy po 1.26.2 (pkt 2, test „obcej osoby”): akcja główna = bieżący krok listy w „Teraz”.
+   * Lista stawia na górze zalecaną czynność etapu (rozmowa / wizja / wysłanie oferty), potem braki
+   * z backendu; gdy czynność zrobiona, bieżący jest pierwszy brak („Uzupełnij…” przewija do listy),
+   * a przy komplecie — przejście dalej (ten sam etap docelowy co „Gotowe — możesz przejść…”).
+   */
+  const ready = lead.readiness ?? null;
+  const missingCount = ready?.missing.length ?? 0;
+  const nextStage = ready?.nextStage ?? null;
+  const advanceTo: LeadStage | null =
+    nextStage && nextStage !== "wygrany"
+      ? ready?.maxStage && ready.maxStage !== "wygrany" && ready.maxStage !== "przegrany" && STAGE_INDEX[ready.maxStage] > STAGE_INDEX[nextStage]
+        ? ready.maxStage
+        : nextStage
+      : null;
+  const advanceLabel = advanceTo ? LEAD_STAGE_META[advanceTo]?.label ?? advanceTo : "";
+  const scrollToGuide = () =>
+    document.querySelector('[data-testid="lead-next-panel"]')?.scrollIntoView({ behavior: "smooth", block: "center" });
+  const fillAction = (label: string): LeadPrimaryAction => ({ key: "fill", label, shortLabel: "Uzupełnij dane", icon: Pencil, onClick: scrollToGuide });
+  const advanceAction = (): LeadPrimaryAction | null =>
+    advanceTo
+      ? { key: "advance", label: `Przejdź do etapu „${advanceLabel}”`, shortLabel: `Przejdź: ${advanceLabel}`, icon: ArrowRightLeft, onClick: () => void setStage(advanceTo) }
+      : null;
+
   const primary: LeadPrimaryAction | null = (() => {
     if (lead.stage === "wygrany") {
       if (hasOrder) {
@@ -335,6 +452,10 @@ export function HandlowyLeadDetails() {
     }
     if (!editable) return null;
     if (lost) return { key: "reopen", label: "Wznów", icon: RotateCcw, onClick: () => setMoveOpen(true) };
+    // T6: Negocjacje z samym szkicem — najpierw wysłanie (arkusz wygranej szkic blokuje); wygrana zostaje obok.
+    if (lead.stage === "negocjacje" && !hasSent && draftOffer) {
+      return { key: "draft", label: `Dokończ i wyślij ofertę ${draftOffer.number}`, shortLabel: "Wyślij ofertę", icon: FileText, onClick: () => openOffer(draftOffer.id) };
+    }
     if (lead.stage === "negocjacje" || (lead.stage === "oferta" && hasSent)) {
       return {
         key: "win",
@@ -345,10 +466,15 @@ export function HandlowyLeadDetails() {
         tone: "win",
       };
     }
+    const firstMissing = ready?.missing[0] ?? null;
     if (lead.stage === "oferta" && draftOffer) {
+      // Bieżący krok listy: braki (gdy są) przed zalecanym „Wyślij ofertę”.
+      if (missingCount > 0 && firstMissing?.key !== "offer") return fillAction(`Uzupełnij dane do etapu „${advanceLabel}”`);
       return { key: "draft", label: "Dokończ ofertę", icon: FileText, onClick: () => openOffer(draftOffer.id) };
     }
     if (lead.stage === "wizja" || lead.stage === "oferta") {
+      if (missingCount > 0 && firstMissing?.key !== "offer") return fillAction(`Uzupełnij dane do etapu „${advanceLabel}”`);
+      if (missingCount === 0 && lead.stage === "wizja") return advanceAction() ?? { key: "offer", label: "Zrób ofertę", icon: FilePlus2, onClick: newOffer };
       return { key: "offer", label: "Zrób ofertę", icon: FilePlus2, onClick: newOffer };
     }
     if (lead.stage === "kontakt") {
@@ -357,23 +483,19 @@ export function HandlowyLeadDetails() {
        * Komplet danych → przejście do etapu Wizja; braki → przewinięcie do listy w „Teraz”.
        */
       if (hasVisit) {
-        return (lead.readiness?.missing.length ?? 0) === 0
-          ? { key: "advance", label: "Przejdź do etapu „Wizja”", shortLabel: "Przejdź do wizji", icon: MapPin, onClick: () => void setStage("wizja") }
-          : {
-              key: "fill",
-              label: "Uzupełnij dane do wizji",
-              shortLabel: "Uzupełnij dane",
-              icon: Pencil,
-              onClick: () =>
-                document.querySelector('[data-testid="lead-next-panel"]')?.scrollIntoView({ behavior: "smooth", block: "center" }),
-            };
+        return missingCount === 0
+          ? advanceTo === "wizja"
+            ? { key: "advance", label: "Przejdź do etapu „Wizja”", shortLabel: "Przejdź do wizji", icon: MapPin, onClick: () => void setStage("wizja") }
+            : advanceAction()
+          : fillAction("Uzupełnij dane do wizji");
       }
       return { key: "visit", label: "Umów wizję", icon: MapPin, onClick: () => planActivity({ type: "wizja" }) };
     }
-    // Nowy: pierwsza rozmowa.
-    return phone
-      ? { key: "call", label: "Zadzwoń", icon: Phone, href: `tel:${phone}` }
-      : { key: "plan", label: "Zaplanuj kontakt", icon: CalendarPlus, onClick: () => planActivity({ type: "telefon" }) };
+    // Nowy: pierwsza rozmowa (zalecana czynność na górze listy, gdy jest telefon).
+    if (phone && !hasTalk) return { key: "call", label: "Zadzwoń", icon: Phone, href: `tel:${phone}` };
+    if (missingCount > 0) return fillAction(`Uzupełnij dane do etapu „${advanceLabel}”`);
+    if (!hasTalk) return { key: "plan", label: "Zaplanuj kontakt", icon: CalendarPlus, onClick: () => planActivity({ type: "telefon" }) };
+    return advanceAction();
   })();
 
   const primaryIsWin = primary?.key === "win" || primary?.key === "resume";
@@ -406,7 +528,8 @@ export function HandlowyLeadDetails() {
         : null;
   const moreItems: { key: string; label: string; icon: LucideIcon; onClick: () => void; destructive?: boolean; disabledReason?: string | null }[] = [
     { key: "move", label: lost ? "Wznów — przenieś do…" : "Przenieś do…", icon: ArrowRightLeft, onClick: () => setMoveOpen(true) },
-    ...(!lost && primary?.key !== "offer" ? [{ key: "offer", label: "Nowa oferta", icon: FilePlus2, onClick: newOffer }] : []),
+    // Pkt 8 (po 1.26.2): wygrana ze zleceniem — dalsza praca w zleceniu, bez „Nowa oferta”.
+    ...(!lost && !hasOrder && primary?.key !== "offer" ? [{ key: "offer", label: "Nowa oferta", icon: FilePlus2, onClick: newOffer }] : []),
     ...(addExternal ? [{ key: "vtools", label: "Oferta z V-Tools…", icon: FileText, onClick: addExternal }] : []),
     ...(canWin && !primaryIsWin ? [{ key: "win", label: winLabel, icon: Trophy, onClick: () => openWin(primaryWinId) }] : []),
     ...(!closed ? [{ key: "lost", label: "Przegrana…", icon: XCircle, onClick: () => setLostOpen(true) }] : []),
@@ -468,6 +591,7 @@ export function HandlowyLeadDetails() {
         onChanged={reload}
         onAddExternalOffer={addExternal}
         onWin={canWin && (lead.stage === "negocjacje" || lead.stage === "oferta") ? () => openWin(primaryWinId) : undefined}
+        notice={nowNotice}
       />
 
       {isPhone ? (
@@ -636,6 +760,7 @@ export function HandlowyLeadDetails() {
           initialOfferId={winOffer}
           onClose={() => setWinOffer(undefined)}
           onWon={reload}
+          onChanged={reload}
         />
       )}
 
@@ -663,6 +788,7 @@ export function HandlowyLeadDetails() {
           onClose={() => setEvOpen(false)}
           onSaved={() => {
             setEvOpen(false);
+            setNowNotice((n) => ({ text: "Zaplanowano — termin jest w kalendarzu i w „Następny krok”.", nonce: (n?.nonce ?? 0) + 1 }));
             void load();
           }}
           onDeleted={() => {

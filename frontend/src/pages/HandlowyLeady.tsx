@@ -897,6 +897,7 @@ export function HandlowyLeady() {
           leadId={winLead.id}
           onClose={() => setWinLead(null)}
           onWon={() => void reload()}
+          onChanged={() => void reload()}
         />
       )}
 

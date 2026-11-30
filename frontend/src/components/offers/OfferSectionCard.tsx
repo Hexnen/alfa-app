@@ -559,6 +559,7 @@ export function OfferSectionCard({
                               <DecimalInput
                                 value={item.unitCost ?? null}
                                 min={0}
+                                amount
                                 empty="null"
                                 placeholder="brak"
                                 errorAlign="right"
@@ -578,6 +579,7 @@ export function OfferSectionCard({
                             <DecimalInput
                               value={item.unitPrice}
                               min={0}
+                              amount
                               errorAlign="right"
                               className="h-10 w-24 text-right md:h-7"
                               aria-label={`Cena jednostkowa: ${item.name}`}

@@ -86,6 +86,40 @@ import { ObjectServicesEditor } from "./ObjectServicesEditor";
 import { OrderTargetScopePanel } from "./OrderTargetScope";
 import { abonamentLinesOf, useAmountsContextGuard, useOrderTargetScope } from "@/lib/orderTargetScope";
 import { SERVICE_REGISTRY, type ServiceKey } from "@/lib/serviceRegistry";
+import { AMOUNT_RULES, COUNT_RULES, MONTHS_RULES, numberFieldError, numberFieldValue, numberToField, type DecimalRules } from "@/lib/numberField";
+
+/** A1: pola liczbowe zlecenia (tekst → wspólny parser) z regułami jak backend. */
+const NUM_FIELDS = [
+  "cameraCount",
+  "megaphoneCount",
+  "monthlyAmount",
+  "monthlyGi",
+  "monthlyOfi",
+  "contractLengthMonths",
+  "rentalAmount",
+  "rentalLengthMonths",
+] as const;
+type NumField = (typeof NUM_FIELDS)[number];
+const NUM_RULES: Record<NumField, DecimalRules> = {
+  cameraCount: COUNT_RULES,
+  megaphoneCount: COUNT_RULES,
+  monthlyAmount: AMOUNT_RULES,
+  monthlyGi: AMOUNT_RULES,
+  monthlyOfi: AMOUNT_RULES,
+  contractLengthMonths: MONTHS_RULES,
+  rentalAmount: AMOUNT_RULES,
+  rentalLengthMonths: MONTHS_RULES,
+};
+const NUM_LABELS: Record<NumField, string> = {
+  cameraCount: "Ilość kamer",
+  megaphoneCount: "Ilość megafonów",
+  monthlyAmount: "Kwota abonamentu",
+  monthlyGi: "W tym grupa interwencyjna",
+  monthlyOfi: "W tym ochrona fizyczna",
+  contractLengthMonths: "Długość kontraktu",
+  rentalAmount: "Kwota dzierżawy",
+  rentalLengthMonths: "Długość dzierżawy",
+};
 
 /**
  * Migawka zlecenia (`serviceChanges`). Lista `GET /orders` oddaje ją jako tekst JSON (karta `GET /orders/:id` — sparsowaną),
@@ -226,6 +260,7 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
   const amountsStale = !order && amountsGuard.isStale(amountValues.length > 0);
   const clearAmounts = () => {
     setFormData((prev) => ({ ...prev, cameraCount: undefined, monthlyAmount: undefined, monthlyGi: undefined, monthlyOfi: undefined, rentalAmount: undefined }));
+    setNumText((prev) => ({ ...prev, cameraCount: undefined, monthlyAmount: undefined, monthlyGi: undefined, monthlyOfi: undefined, rentalAmount: undefined }));
     resetAmountsCtx(null);
   };
   /** F2-4/F2-5: świeże okresy wybranego obiektu jeszcze się wczytują — zapis niedostępny. */
@@ -280,6 +315,7 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
           .filter((k, i, all) => SERVICE_REGISTRY.some((d) => d.key === k) && all.indexOf(k) === i)
       );
       setSvcTouched(false);
+      setNumText({});
 
       setFormData({
         requesterName: order?.requesterName || "",
@@ -426,15 +462,43 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
     }
   };
 
+  /*
+   * A1 (ankieta zlecenia 2026-11-28): pola liczbowe są TEKSTOWE — `type="number"` w Chromium z polskim locale
+   * połykał przecinek („1,5” → 15). Tekst pola trzyma `numText` (tylko pola ruszone przez użytkownika), a do
+   * `formData` trafia liczba ze wspólnego parsera (`@/lib/numberField`), gdy tekst jest poprawny. Błędny tekst
+   * zostaje w polu z komunikatem i blokuje zapis.
+   */
+  const [numText, setNumText] = useState<Partial<Record<NumField, string>>>({});
+  const numDisplay = (name: NumField) => numText[name] ?? numberToField(formData[name] as number | null | undefined);
+  const numError = (name: NumField) => (numText[name] != null ? numberFieldError(numText[name], NUM_RULES[name]) : null);
   const handleNumberChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const { name, value } = e.target;
+    const key = name as NumField;
     // F2-2: kwota/kamery należą do bieżącego obiektu (ramki „Zmieniono obiekt” nie zatwierdza się edycją pola).
     if ((AMOUNT_FIELDS as readonly string[]).includes(name) && !amountsStale) amountsGuard.touch();
+    setNumText((prev) => ({ ...prev, [key]: value }));
+    if (numberFieldError(value, NUM_RULES[key])) return;
     setFormData((prev) => ({
       ...prev,
-      [name]: value === "" ? undefined : Number(value),
+      [name]: numberFieldValue(value),
     }));
   };
+  const numFieldProps = (name: NumField) => ({
+    id: name,
+    name,
+    type: "text" as const,
+    inputMode: (NUM_RULES[name].integer ? "numeric" : "decimal") as "numeric" | "decimal",
+    autoComplete: "off",
+    value: numDisplay(name),
+    onChange: handleNumberChange,
+    "aria-invalid": numError(name) ? true : undefined,
+  });
+  const numErrorEl = (name: NumField) =>
+    numError(name) ? (
+      <p className="text-xs text-red-600" role="alert" data-testid="decimal-field-error">
+        {numError(name)}
+      </p>
+    ) : null;
 
   // --- Lokalizacja: link Google Maps ------------------------------------------
 
@@ -610,6 +674,14 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+
+    // A1: niepoprawny tekst w polu liczbowym (np. „abc”, „1.234,56”) — nic nie idzie do serwera.
+    const badNum = NUM_FIELDS.find((k) => numError(k));
+    if (badNum) {
+      setError(`${NUM_LABELS[badNum]}: ${numError(badNum)}.`);
+      document.getElementById(badNum)?.focus();
+      return;
+    }
     
     // Validation
     if (!formData.payerNip || !validateNIP(formData.payerNip)) {
@@ -1382,12 +1454,7 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
                     Ilość kamer
                   </Label>
                   <Input
-                    id="cameraCount"
-                    name="cameraCount"
-                    type="number"
-                    min="0"
-                    value={formData.cameraCount ?? ""}
-                    onChange={handleNumberChange}
+                    {...numFieldProps("cameraCount")}
                     placeholder={
                       linkedObjectId != null && linkedState.cameraCount != null
                         ? `w kartotece: ${linkedState.cameraCount}`
@@ -1395,6 +1462,7 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
                     }
                     className="bg-white border-slate-300 focus:border-indigo-500 focus:ring-indigo-500"
                   />
+                  {numErrorEl("cameraCount")}
                   {linkedObjectId != null && !createdObjectOrder && (
                     <p className="text-xs text-slate-500" data-testid="order-camera-hint">
                       {keepHint("cameraCount") ?? "Łączna liczba kamer po zleceniu (puste = bez zmiany)."}
@@ -1407,14 +1475,10 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
                     Ilość megafonów
                   </Label>
                   <Input
-                    id="megaphoneCount"
-                    name="megaphoneCount"
-                    type="number"
-                    min="0"
-                    value={formData.megaphoneCount || ""}
-                    onChange={handleNumberChange}
+                    {...numFieldProps("megaphoneCount")}
                     className="bg-white border-slate-300 focus:border-indigo-500 focus:ring-indigo-500"
                   />
+                  {numErrorEl("megaphoneCount")}
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="vtoolsOfferNumber" className="text-slate-700">
@@ -1448,16 +1512,11 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
                     Ustalona kwota abonamentu (zł netto)
                   </Label>
                   <Input
-                    id="monthlyAmount"
-                    name="monthlyAmount"
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    value={formData.monthlyAmount ?? ""}
-                    onChange={handleNumberChange}
+                    {...numFieldProps("monthlyAmount")}
                     placeholder={keepPlaceholder("monthlyAmount")}
                     className="bg-white border-slate-300 focus:border-indigo-500 focus:ring-indigo-500"
                   />
+                  {numErrorEl("monthlyAmount")}
                   {keepHint("monthlyAmount") && (
                     <p className="text-xs text-slate-500" data-testid="order-term-keep-monthlyAmount">{keepHint("monthlyAmount")}</p>
                   )}
@@ -1467,14 +1526,10 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
                     Długość kontraktu (mies.)
                   </Label>
                   <Input
-                    id="contractLengthMonths"
-                    name="contractLengthMonths"
-                    type="number"
-                    min="0"
-                    value={formData.contractLengthMonths ?? ""}
-                    onChange={handleNumberChange}
+                    {...numFieldProps("contractLengthMonths")}
                     className="bg-white border-slate-300 focus:border-indigo-500 focus:ring-indigo-500"
                   />
+                  {numErrorEl("contractLengthMonths")}
                   {keepHint("contractLengthMonths") && (
                     <p className="text-xs text-slate-500" data-testid="order-term-keep-contractLengthMonths">{keepHint("contractLengthMonths")}</p>
                   )}
@@ -1484,16 +1539,11 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
                     Kwota dzierżawy (zł netto)
                   </Label>
                   <Input
-                    id="rentalAmount"
-                    name="rentalAmount"
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    value={formData.rentalAmount ?? ""}
-                    onChange={handleNumberChange}
+                    {...numFieldProps("rentalAmount")}
                     placeholder={keepPlaceholder("rentalAmount")}
                     className="bg-white border-slate-300 focus:border-indigo-500 focus:ring-indigo-500"
                   />
+                  {numErrorEl("rentalAmount")}
                   {keepHint("rentalAmount") && (
                     <p className="text-xs text-slate-500" data-testid="order-term-keep-rentalAmount">{keepHint("rentalAmount")}</p>
                   )}
@@ -1503,14 +1553,10 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
                     Długość dzierżawy (mies.)
                   </Label>
                   <Input
-                    id="rentalLengthMonths"
-                    name="rentalLengthMonths"
-                    type="number"
-                    min="0"
-                    value={formData.rentalLengthMonths ?? ""}
-                    onChange={handleNumberChange}
+                    {...numFieldProps("rentalLengthMonths")}
                     className="bg-white border-slate-300 focus:border-indigo-500 focus:ring-indigo-500"
                   />
+                  {numErrorEl("rentalLengthMonths")}
                 </div>
                 {showGiLine && (
                   <div className="space-y-2">
@@ -1518,17 +1564,12 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
                       W tym grupa interwencyjna (zł netto)
                     </Label>
                     <Input
-                      id="monthlyGi"
-                      name="monthlyGi"
-                      type="number"
-                      step="0.01"
-                      min="0"
+                      {...numFieldProps("monthlyGi")}
                       data-testid="order-monthly-gi"
-                      value={formData.monthlyGi ?? ""}
                       placeholder={lineKeep("monthlyGi") != null ? `obowiązuje ${lineKeep("monthlyGi")}` : undefined}
-                      onChange={handleNumberChange}
                       className="bg-white border-slate-300 focus:border-indigo-500 focus:ring-indigo-500"
                     />
+                    {numErrorEl("monthlyGi")}
                     {lineKeep("monthlyGi") != null ? (
                       <p className="text-xs text-slate-500" data-testid="order-term-keep-monthlyGi">
                         Puste = linia GI bez zmian — obowiązuje {formatCurrency(lineKeep("monthlyGi")!)}; reszta abonamentu idzie do ZDW.
@@ -1546,17 +1587,12 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
                       W tym ochrona fizyczna (zł netto)
                     </Label>
                     <Input
-                      id="monthlyOfi"
-                      name="monthlyOfi"
-                      type="number"
-                      step="0.01"
-                      min="0"
+                      {...numFieldProps("monthlyOfi")}
                       data-testid="order-monthly-ofi"
-                      value={formData.monthlyOfi ?? ""}
                       placeholder={lineKeep("monthlyOfi") != null ? `obowiązuje ${lineKeep("monthlyOfi")}` : undefined}
-                      onChange={handleNumberChange}
                       className="bg-white border-slate-300 focus:border-indigo-500 focus:ring-indigo-500"
                     />
+                    {numErrorEl("monthlyOfi")}
                     {lineKeep("monthlyOfi") != null && (
                       <p className="text-xs text-slate-500" data-testid="order-term-keep-monthlyOfi">
                         Puste = linia OFI bez zmian — obowiązuje {formatCurrency(lineKeep("monthlyOfi")!)}; reszta abonamentu idzie do ZDW.

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Link } from "react-router-dom";
 import {
   AlertTriangle,
+  CheckCheck,
   CheckCircle2,
   Download,
   ExternalLink,
@@ -30,6 +31,8 @@ import { maintenanceAdminApi } from "@/lib/maintenance";
 import {
   adminCatalogSeedApi,
   adminCompanyApi,
+  servicesApi,
+  warehouseApi,
   type CatalogReview,
   type CatalogSeedReport,
   type CatalogSeedSettings,
@@ -56,6 +59,9 @@ export function AdminCatalogSeed() {
   const [plan, setPlan] = useState<CatalogSeedReport | null>(null);
   const [status, setStatus] = useState<CatalogSeedStatus | null>(null);
   const [review, setReview] = useState<CatalogReview | null>(null);
+  /** „Potwierdź” na miejscu (bugfixy po 1.26.2): klucz trwającego potwierdzenia i błąd przy pozycji. */
+  const [confirming, setConfirming] = useState<string | null>(null);
+  const [confirmError, setConfirmError] = useState<{ key: string; text: string } | null>(null);
   const [settings, setSettings] = useState<CatalogSeedSettings | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
@@ -180,6 +186,7 @@ export function AdminCatalogSeed() {
   const addP = plan.pakiety.added.length;
   const total = addT + addU + addP;
   const skipped = plan.towary.skipped.length + plan.uslugi.skipped.length + plan.pakiety.skipped.length;
+  const deletedSkipped = [...plan.towary.skipped, ...plan.uslugi.skipped, ...plan.pakiety.skipped].filter((s) => s.deleted).length;
   const nothingToAdd = total === 0;
   const activeP = plan.pakiety.added.filter((p) => p.active).length;
   const dirtySettings =
@@ -410,15 +417,20 @@ export function AdminCatalogSeed() {
           <details className="rounded-md border text-sm" data-testid="catalog-seed-skipped">
             <summary className="cursor-pointer select-none px-3 py-2 font-medium">
               Pominięte — już są w aplikacji ({skipped})
+              {deletedSkipped > 0 && (
+                <span className="ml-1 font-normal text-amber-700 dark:text-amber-400" data-testid="catalog-seed-skipped-deleted">
+                  · w tym usunięte ręcznie po zasianiu: {deletedSkipped} (nie wracają)
+                </span>
+              )}
             </summary>
             <ul className="space-y-1 border-t px-3 py-2 text-xs text-muted-foreground">
               {[...plan.towary.skipped, ...plan.uslugi.skipped].map((s) => (
-                <li key={s.klucz}>
+                <li key={s.klucz} className={s.deleted ? "text-amber-700 dark:text-amber-400" : undefined}>
                   <span className="text-foreground">{s.name}</span> — {s.reason}
                 </li>
               ))}
               {plan.pakiety.skipped.map((s) => (
-                <li key={s.key}>
+                <li key={s.key} className={s.deleted ? "text-amber-700 dark:text-amber-400" : undefined}>
                   <span className="text-foreground">{s.name}</span> — {s.reason}
                 </li>
               ))}
@@ -483,7 +495,7 @@ export function AdminCatalogSeed() {
       <SectionCard
         id="do-przejrzenia"
         title="Do przejrzenia po zasianiu"
-        description={`Pozycje, których ceny lub opis z ofert V-Tools trzeba sprawdzić. Lista liczy się na bieżąco: pozycja znika, gdy problem zostanie poprawiony (pozycje „do potwierdzenia” — gdy zapiszesz je w edycji). Próg marży: ${review.marginThreshold}%.`}
+        description={`Pozycje, których ceny lub opis z ofert V-Tools trzeba sprawdzić. Lista liczy się na bieżąco: pozycja znika, gdy problem zostanie poprawiony (pozycje „do potwierdzenia” — przyciskiem „Potwierdź” albo po zapisaniu w edycji). Próg marży: ${review.marginThreshold}%.`}
       >
         {review.seeded === 0 ? (
           <p className="text-sm text-muted-foreground" data-testid="catalog-review-empty">
@@ -502,7 +514,7 @@ export function AdminCatalogSeed() {
               {review.open.map((e) => (
                 <li
                   key={`${e.type}-${e.id}`}
-                  className="flex flex-col gap-2 px-3 py-2.5 sm:flex-row sm:items-start"
+                  className="flex flex-col gap-2 px-3 py-2.5 sm:flex-row sm:flex-wrap sm:items-start"
                   data-testid={`catalog-review-${e.type}-${e.id}`}
                 >
                   <div className="min-w-0 flex-1 space-y-1">
@@ -534,11 +546,51 @@ export function AdminCatalogSeed() {
                         : `Koszt ${zl(e.cost)} · cena ${zl(e.price)} / ${e.unit}`}
                     </p>
                   </div>
-                  <Button asChild size="sm" variant="outline" className="shrink-0 self-start">
-                    <Link to={e.link} data-testid="catalog-review-link">
-                      <ExternalLink className="mr-1 h-4 w-4" /> Otwórz do edycji
-                    </Link>
-                  </Button>
+                  <div className="flex shrink-0 flex-wrap gap-2 self-start">
+                    {/* „Potwierdź” tylko bez twardego problemu: to akcja „Cena aktualna —
+                        potwierdź” z Magazynu/Usług (data ceny odświeżona, kwoty bez zmian,
+                        wpis w dzienniku), a zapis kartoteki zdejmuje pozycję z listy. */}
+                    {e.confirmOnly && (
+                      <Button
+                        size="sm"
+                        disabled={confirming !== null}
+                        data-testid="catalog-review-confirm"
+                        onClick={async () => {
+                          const key = `${e.type}-${e.id}`;
+                          setConfirming(key);
+                          setConfirmError(null);
+                          try {
+                            if (e.type === "item") await warehouseApi.confirmItemPrice(e.id);
+                            else await servicesApi.confirmPrice(e.id);
+                            const d = await adminCatalogSeedApi.review();
+                            setReview(d.review);
+                            flash(`Potwierdzono: ${e.name}`);
+                          } catch (err) {
+                            setConfirmError({ key, text: errMsg(err, "Nie udało się potwierdzić") });
+                          } finally {
+                            setConfirming(null);
+                          }
+                        }}
+                      >
+                        {confirming === `${e.type}-${e.id}` ? (
+                          <Loader2 className="mr-1 h-4 w-4 animate-spin" />
+                        ) : (
+                          <CheckCheck className="mr-1 h-4 w-4" />
+                        )}
+                        Potwierdź
+                      </Button>
+                    )}
+                    <Button asChild size="sm" variant="outline">
+                      <Link to={e.link} data-testid="catalog-review-link">
+                        <ExternalLink className="mr-1 h-4 w-4" /> Otwórz do edycji
+                      </Link>
+                    </Button>
+                  </div>
+                  {confirmError?.key === `${e.type}-${e.id}` && (
+                    <p role="alert" className="text-xs text-destructive sm:basis-full">
+                      {confirmError.text}
+                    </p>
+                  )}
                 </li>
               ))}
             </ul>

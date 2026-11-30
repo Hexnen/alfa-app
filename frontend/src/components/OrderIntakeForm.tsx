@@ -35,36 +35,58 @@ import {
   ExternalLink,
   Search,
   Layers,
+  Pencil,
+  Trophy,
 } from "lucide-react";
 import {
+  apiErrorBody,
+  apiErrorCode,
+  apiErrorMissing,
+  apiErrorStatus,
   createOrder,
   getContractorCatalog,
   getObject,
   getObjectCatalog,
+  getOrder,
   leadsApi,
   warningsOf,
+  type CompanyData,
   type ContractorCatalogEntry,
   type LeadOrderPrefill,
+  type LeadOrderPrefillOffer,
+  type LeadWinInput,
   type ObjectCatalogItem,
   type ObjectServiceInput,
   type ObjectWithDetails,
+  type Order,
   type OrderInput,
 } from "@/lib/api";
 import { usePerms } from "@/auth/permissions";
+import { useAuth } from "@/auth/AuthProvider";
 import { LeadPicker, type LeadRef } from "./sales/LeadPicker";
 import { normalizeNIP, validateNIP } from "@/lib/nip";
 import {
+  FIELD_STEP,
   INVOICE_ISSUERS,
+  NUMBER_RULES,
   OBJECT_KINDS,
   applyDefaultServiceStart,
   emptyIntakeState,
+  fieldFromServerError,
+  isValidEmail,
   servicesFromAnswers,
-  useOrderIntakeDraft,
+  startDateWarning,
   useOrderIntakeWizard,
   validateStep,
+  validateSteps,
   type OrderIntakeFormState,
+  type OrderIntakeStep,
+  type StepValidation,
 } from "@/lib/orderIntakeSteps";
-import { activeServiceFlagsOf, formatCurrency, statusLabels, todayIsoLocal } from "@/lib/utils";
+import { AMOUNT_RULES, COUNT_RULES, MONTHS_RULES, numberFieldValue, numericTextToField } from "@/lib/numberField";
+import { DecimalField } from "./DecimalField";
+import { OrderMailPreviewDialog } from "./OrderMailPreviewDialog";
+import { activeServiceFlagsOf, formatCurrency, installationTypeLabels, objectServiceLabels, statusLabels, todayIsoLocal } from "@/lib/utils";
 import { FLAG_OF_SERVICE, abonamentLinesOf, useAmountsContextGuard, useOrderTargetScope } from "@/lib/orderTargetScope";
 import { SERVICE_BY_KEY, type LeadKind, type ServiceKey } from "@/lib/serviceRegistry";
 import { OrderTargetScopePanel } from "./OrderTargetScope";
@@ -78,8 +100,8 @@ interface OrderIntakeFormProps {
   onCreated?: () => void;
 }
 
-const num = (v: string): number | undefined =>
-  v.trim() === "" ? undefined : Number(v);
+/** A1: tekst pola → liczba przez wspólny parser (przecinek, spacje); puste/niepoprawne → undefined (krok i tak blokuje). */
+const num = (v: string): number | undefined => numberFieldValue(v);
 
 /*
  * PREFILL Z SZANSY UZUPEŁNIA WYŁĄCZNIE PUSTE POLA. Formularz bywa zaczęty
@@ -111,6 +133,16 @@ const PREFILL_TEXT_FIELDS: IntakeStrKey[] = [
   "contactPhone",
   "contactEmail",
   "monthlyAmount",
+  // A5 (ankieta 2026-11-28): warunki z wybranej oferty szansy (ta sama funkcja co arkusz wygranej).
+  "monthlyGi",
+  "monthlyOfi",
+  "contractLengthMonths",
+  "rentalAmount",
+  "rentalLengthMonths",
+  "cameraCount",
+  "vtoolsOfferNumber",
+  "serviceStartDate",
+  "notes",
 ];
 
 /**
@@ -132,6 +164,55 @@ const OBJECT_PREFILL_FIELDS: ReadonlySet<IntakeStrKey> = new Set<IntakeStrKey>([
   "objectCity",
   "objectLocationUrl",
 ]);
+
+/** Pola liczbowe prefillu — tekst z serwera („1850.5”) trafia do pola w zapisie polskim („1850,5”). */
+const NUMERIC_PREFILL_FIELDS: ReadonlySet<IntakeStrKey> = new Set<IntakeStrKey>([
+  "monthlyAmount",
+  "monthlyGi",
+  "monthlyOfi",
+  "contractLengthMonths",
+  "rentalAmount",
+  "rentalLengthMonths",
+  "cameraCount",
+]);
+
+/** R3: warunki oferty podmieniane przy zmianie oferty („Podmień kwoty”) — puste w ofercie = puste w polu. */
+const OFFER_TERMS_FIELDS: IntakeStrKey[] = [
+  "monthlyAmount",
+  "monthlyGi",
+  "monthlyOfi",
+  "contractLengthMonths",
+  "rentalAmount",
+  "rentalLengthMonths",
+  "cameraCount",
+  "vtoolsOfferNumber",
+];
+
+/** `?leadId=` z adresu (dodatnia liczba całkowita) albo `null`. */
+const urlLeadOf = (sp: URLSearchParams): number | null => {
+  const raw = Number(sp.get("leadId"));
+  return Number.isInteger(raw) && raw > 0 ? raw : null;
+};
+
+/** R4: pola formularza, które bramka wygranej może zgłosić jako brak (`missing` z WIN_MISSING) — z etykietą. */
+const WIN_FIELD_LABELS: Partial<Record<keyof OrderIntakeFormState, string>> = {
+  requesterName: "Osoba zlecająca",
+  requesterPhone: "Telefon osoby zlecającej",
+  requesterEmail: "E-mail osoby zlecającej",
+  payerName: "Nazwa płatnika",
+  payerNip: "NIP płatnika",
+  payerInvoiceEmail: "Mail do faktur",
+  objectName: "Nazwa obiektu",
+  objectAddress: "Adres obiektu",
+  objectKind: "Rodzaj obiektu",
+  objectLocationUrl: "Pinezka obiektu",
+  contactPerson: "Kontakt na obiekcie — osoba",
+  contactPhone: "Kontakt na obiekcie — telefon",
+  monthlyAmount: "Abonament",
+  cameraCount: "Liczba kamer",
+  contractLengthMonths: "Długość kontraktu (mies.)",
+  serviceStartDate: "Początek usługi",
+};
 
 const inputCls =
   "bg-white border-slate-300 focus:border-indigo-500 focus:ring-indigo-500";
@@ -158,31 +239,144 @@ interface ExpandObject {
   contractorNip: string;
 }
 
-/** Tryb i obiekt żyją obok szkicu kreatora (`orderIntakeDraft` ma kształt wspólny z formularzem publicznym). */
-const EXPAND_DRAFT_KEY = "orderIntakeExpandDraft";
+/** Dane nowego kontrahenta z wykazu VAT (A8) — idą do `contractorAddress/City/PostalCode`. */
+interface PayerRegistry {
+  nip: string;
+  address: string;
+  city: string;
+  postalCode: string;
+  /** R5: skąd adres — „Wstaw dane” z wykazu VAT (`vat`) czy dane prospekta z szansy (`lead`); podpis pod NIP-em. */
+  source?: "vat" | "lead";
+}
 
-interface ExpandDraft {
+/*
+ * R1/R2/R7 (retest ankiety 2026-11-28): SZKIC = JEDEN REKORD. Dotąd pola (`orderIntakeDraft`) i kontekst
+ * (`orderIntakeExpandDraft.lead`) były w dwóch kluczach zapisywanych w różnych chwilach — dwie karty albo kolejność
+ * efektów rozjeżdżały je i szkic klienta A wracał pod szansą B (R2), „Wczytaj szkic” dociągał prefill innej szansy
+ * (R1), a szkic przeżywał zmianę konta (R7). Teraz:
+ *  - klucz = `orderIntakeDraft:v2:u<id użytkownika>:<lead<id> | bez-szansy>` — osobny szkic per szansa i osobny
+ *    „bez szansy”, osobno dla każdego konta; formularz czyta WYŁĄCZNIE klucz swojego kontekstu, więc szkic innej
+ *    szansy albo innego konta fizycznie nie może się wczytać;
+ *  - rekord niesie pola RAZEM z kontekstem (szansa, tryb, obiekt, kwoty, wykaz VAT, oferta) i jest zapisywany jednym
+ *    `setItem`; przy odczycie kontekst z rekordu musi zgadzać się z kluczem (inaczej rekord jest odrzucany);
+ *  - kontekst zmienia się WYŁĄCZNIE w handlerach (wejście z adresu, picker, „Wczytaj szkic” / „Zacznij od nowa”,
+ *    zapis) razem ze stanem formularza; odpowiedź prefillu dla innej szansy niż bieżący kontekst jest ignorowana;
+ *  - stare klucze (`orderIntakeDraft`, `orderIntakeExpandDraft`) są usuwane bez wczytywania; wylogowanie czyści
+ *    wszystkie szkice (`AuthProvider.logout`).
+ */
+const DRAFT_PREFIX = "orderIntakeDraft:v2";
+const LEGACY_DRAFT_KEYS = ["orderIntakeDraft", "orderIntakeExpandDraft"];
+
+interface DraftRecord {
+  v: 2;
+  userId: number;
+  /** Kontekst szkicu: szansa (`null` = zlecenie bez szansy). */
+  leadId: number | null;
+  leadTitle: string | null;
+  savedAt: string;
+  form: OrderIntakeFormState;
   mode: IntakeMode;
   object: ExpandObject | null;
   /** F2-2: kontekst (`"new"` / `"obj:<id>"`), w którym wpisano kwoty i kamery — patrz `useAmountsContextGuard`. */
   amountsCtx: string | null;
+  /** A8: dane z wykazu VAT dla nowego kontrahenta. */
+  registry: PayerRegistry | null;
+  /** R3: oferta szansy, wg której jest zlecenie (`null` = domyślna/bez oferty). */
+  offerId: number | null;
 }
 
-function readExpandDraft(): ExpandDraft {
+const draftKey = (userId: number, leadId: number | null) =>
+  `${DRAFT_PREFIX}:u${userId}:${leadId == null ? "bez-szansy" : `lead${leadId}`}`;
+
+function purgeLegacyDrafts() {
   try {
-    const raw = localStorage.getItem(EXPAND_DRAFT_KEY);
-    if (raw) {
-      const v = JSON.parse(raw) as { mode?: unknown; object?: ExpandObject | null; amountsCtx?: unknown };
-      const amountsCtx = typeof v.amountsCtx === "string" ? v.amountsCtx : null;
-      if (v.mode === "expand") {
-        return { mode: "expand", object: v.object && typeof v.object.id === "number" ? v.object : null, amountsCtx };
-      }
-      return { mode: "new", object: null, amountsCtx };
+    for (const k of LEGACY_DRAFT_KEYS) localStorage.removeItem(k);
+  } catch {
+    /* storage niedostępny */
+  }
+}
+
+function parseDraft(raw: string | null, userId: number, leadId: number | null): DraftRecord | null {
+  if (!raw) return null;
+  try {
+    const v = JSON.parse(raw) as Partial<DraftRecord> | null;
+    // Kontekst rekordu MUSI zgadzać się z kluczem (konto i szansa) — inaczej odrzucamy (nie „naprawiamy”).
+    if (!v || v.v !== 2 || v.userId !== userId || (v.leadId ?? null) !== leadId || !v.form || typeof v.form !== "object") return null;
+    const object = v.mode === "expand" && v.object && typeof v.object.id === "number" ? v.object : null;
+    const r = v.registry;
+    return {
+      v: 2,
+      userId,
+      leadId,
+      leadTitle: typeof v.leadTitle === "string" ? v.leadTitle : null,
+      savedAt: typeof v.savedAt === "string" ? v.savedAt : "",
+      form: { ...emptyIntakeState, ...v.form },
+      mode: v.mode === "expand" ? "expand" : "new",
+      object,
+      amountsCtx: typeof v.amountsCtx === "string" ? v.amountsCtx : null,
+      registry: r && typeof r.nip === "string" ? r : null,
+      offerId: typeof v.offerId === "number" ? v.offerId : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function readDraft(userId: number | null, leadId: number | null): DraftRecord | null {
+  if (userId == null) return null;
+  try {
+    const d = parseDraft(localStorage.getItem(draftKey(userId, leadId)), userId, leadId);
+    return d && draftRecordHasContent(d) ? d : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Szkice użytkownika z treścią (inne konteksty niż `except`), najnowszy pierwszy. */
+function otherDrafts(userId: number | null, except: number | null): DraftRecord[] {
+  if (userId == null) return [];
+  const out: DraftRecord[] = [];
+  try {
+    const prefix = `${DRAFT_PREFIX}:u${userId}:`;
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k || !k.startsWith(prefix)) continue;
+      const tail = k.slice(prefix.length);
+      const leadId = tail === "bez-szansy" ? null : /^lead\d+$/.test(tail) ? Number(tail.slice(4)) : undefined;
+      if (leadId === undefined || leadId === except) continue;
+      const d = parseDraft(localStorage.getItem(k), userId, leadId);
+      if (d && draftRecordHasContent(d)) out.push(d);
     }
   } catch {
-    /* brak/uszkodzony storage — tryb domyślny */
+    /* storage niedostępny */
   }
-  return { mode: "new", object: null, amountsCtx: null };
+  return out.sort((a, b) => b.savedAt.localeCompare(a.savedAt));
+}
+
+function removeDraft(userId: number | null, leadId: number | null) {
+  if (userId == null) return;
+  try {
+    localStorage.removeItem(draftKey(userId, leadId));
+  } catch {
+    /* ignore */
+  }
+}
+
+function draftRecordHasContent(d: Pick<DraftRecord, "form" | "mode" | "object">): boolean {
+  return draftHasContent(d.form) || d.mode === "expand" || d.object != null;
+}
+
+/** A2: czy szkic formularza ma jakąkolwiek treść (pusty szkic nie wymaga pytania). */
+function draftHasContent(f: OrderIntakeFormState): boolean {
+  return JSON.stringify({ ...f, invoiceIssuer: "", objectInstallationType: "" }) !==
+    JSON.stringify({ ...emptyIntakeState, invoiceIssuer: "", objectInstallationType: "" });
+}
+
+/** Opis szkicu do pytania A2: szansa albo płatnik/obiekt/zlecający. */
+function draftLabel(f: OrderIntakeFormState, lead: { title: string } | null): string {
+  if (lead) return `szansy „${lead.title}”`;
+  const who = f.payerName.trim() || f.objectName.trim() || f.requesterName.trim();
+  return who ? `„${who}”` : "zlecenia bez szansy";
 }
 
 /** Tekst do porównań: małe litery, bez ogonków i znaków interpunkcyjnych. */
@@ -287,26 +481,56 @@ function SectionHeader({
 }
 
 export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
-  const [form, setForm, clearDraft] = useOrderIntakeDraft("orderIntakeDraft");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const { user: authUser } = useAuth();
+  /** R7: szkic należy do konta — id użytkownika jest w kluczu (bez konta nic nie czytamy ani nie zapisujemy). */
+  const uid = authUser?.id ?? null;
+  const urlLead = urlLeadOf(searchParams);
+  /*
+   * R1/R2: start = szkic BIEŻĄCEGO kontekstu (szansa z adresu albo „bez szansy”) — tylko jego klucz. Szkic innego
+   * kontekstu nigdy nie wczytuje się sam: jest tylko pytanie A2 („wczytać / zacząć od nowa”).
+   */
+  const [boot] = useState(() => {
+    purgeLegacyDrafts();
+    const own = readDraft(uid, urlLead);
+    const other = own ? null : otherDrafts(uid, urlLead)[0] ?? null;
+    return { own, other };
+  });
+  const [form, setForm] = useState<OrderIntakeFormState>(() => boot.own?.form ?? emptyIntakeState);
+  /** Kontekst szkicu (szansa albo `null` = bez szansy) — zmieniany WYŁĄCZNIE w handlerach, razem ze stanem formularza. */
+  const [ctxLead, setCtxLeadState] = useState<number | null>(urlLead);
+  const ctxLeadRef = useRef<number | null>(urlLead);
+  const setCtxLead = (id: number | null) => {
+    ctxLeadRef.current = id;
+    setCtxLeadState(id);
+  };
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /*
-   * I4 (bughunt 2026-11): „w tym GI / w tym OFI” — osobne linie abonamentu (decyzja:
-   * GI liczona niezależnie). Bez nich backend rozbijał jedną kwotę po swojemu i GI
-   * lądowała w ZDW. Stan lokalny, nie w `OrderIntakeFormState` — prefill z szansy
-   * (backend) zwraca dokładnie tamten kształt i tych pól nie zna.
+   * I4 (bughunt 2026-11): „w tym GI / w tym OFI” — osobne linie abonamentu (decyzja: GI liczona niezależnie).
+   * Ankieta 2026-11-28: przeniesione do stanu formularza (szkic) — dotąd ginęły po odświeżeniu, a prefill z oferty
+   * (A5) niesie je w tym samym kształcie.
    */
-  const [monthlyGi, setMonthlyGi] = useState("");
-  const [monthlyOfi, setMonthlyOfi] = useState("");
+  const monthlyGi = form.monthlyGi;
+  const monthlyOfi = form.monthlyOfi;
+  const setMonthlyGi = (v: string) => set("monthlyGi", v);
+  const setMonthlyOfi = (v: string) => set("monthlyOfi", v);
+  /** A9/U3: pole z błędem (walidacja kroku, całości albo serwera) — podświetlone i z komunikatem pod spodem. */
+  const [fieldError, setFieldError] = useState<{ field: keyof OrderIntakeFormState; message: string } | null>(null);
   const [createdNumber, setCreatedNumber] = useState<string | null>(null);
   /** Id zapisanego zlecenia — link „Otwórz zlecenie" na ekranie potwierdzenia. */
   const [createdId, setCreatedId] = useState<number | null>(null);
   /** R9 (ADV3-3): `warnings[]` z `POST /orders` — zostają na ekranie potwierdzenia. */
   const [createdWarnings, setCreatedWarnings] = useState<string[]>([]);
+  /** U10: obiekt zlecenia (link „Otwórz obiekt”) i zlecenie do podglądu maila na ekranie potwierdzenia. */
+  const [createdObjectId, setCreatedObjectId] = useState<number | null>(null);
+  const [mailOrder, setMailOrder] = useState<Order | null>(null);
+  const [mailLoading, setMailLoading] = useState(false);
+  /** A4: co stało się z szansą przy zapisie (wygrana wspólną ścieżką albo zostawiona — z powodem). */
+  const [createdLead, setCreatedLead] = useState<{ id: number; title: string; won: boolean; reason: string | null } | null>(null);
 
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
-  const { canView } = usePerms();
+  const { canView, canEdit } = usePerms();
   /*
    * SZANSA SPRZEDAŻY. Wchodzi dwiema drogami: z karty szansy („Utwórz zlecenie"
    * → `?leadId=`) albo z pickera w kroku 1. Obie kończą się tym samym: pobraniem
@@ -328,13 +552,71 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
 
   /** F2-3: rodzaj szansy (`GET /leads/:id`) — odnowienie NIE przechodzi w rozszerzenie (ma własną ścieżkę: wygrana). */
   const [leadKind, setLeadKind] = useState<LeadKind | null>(null);
+  /**
+   * A4/A5 (ankieta 2026-11-28): wybrana oferta szansy (źródło kwot w prefillu), możliwość wygranej i NIP płatnika
+   * z szansy — formularz z szansy zapisuje się przez `POST /leads/:id/win`, gdy dotyczy tego samego klienta i obiektu.
+   */
+  const [leadOffer, setLeadOffer] = useState<LeadOrderPrefill["offer"]>(null);
+  const [leadWin, setLeadWin] = useState<{ possible: boolean; reason: string | null } | null>(null);
+  const [leadPayerNip, setLeadPayerNip] = useState<string>("");
+  /** A10: kwoty obiektu szansy z prefillu (bez klucza Obiektów). */
+  const [leadObjectAmounts, setLeadObjectAmounts] = useState<LeadOrderPrefill["objectAmounts"]>(null);
   /** F2-3: szansa wskazywała obiekt z kartoteki, ale użytkownik ręcznie wrócił na „Nowy obiekt” (zły obiekt w szansie). */
   const [leadObjectDropped, setLeadObjectDropped] = useState<{ id: number; name: string } | null>(null);
+  /** R9: etap szansy z prefillu — przegranej nie wiążemy ze zleceniem (backend odmawia 409 LEAD_LOST). */
+  const [leadStage, setLeadStage] = useState<string | null>(null);
+  /**
+   * R3 (retest ankiety): oferty szansy do wyboru (ta sama lista co arkusz wygranej) i wybrana — z nią idzie wygrana.
+   * `offerSwap` = wybór innej oferty czeka na decyzję „podmienić kwoty?”.
+   */
+  const [leadOffers, setLeadOffers] = useState<LeadOrderPrefillOffer[]>([]);
+  const [selectedOfferId, setSelectedOfferId] = useState<number | null>(() => boot.own?.offerId ?? null);
+  const [offerSwap, setOfferSwap] = useState<LeadOrderPrefillOffer | null>(null);
+  const [offerSwapBusy, setOfferSwapBusy] = useState(false);
+  /** R3: uwagi wpisane przez prefill wybranej oferty („Z oferty …”, linia wdrożenia) — podmieniane przy zmianie oferty. */
+  const offerNotesRef = useRef<string>("");
+  /**
+   * R4 (retest ankiety): próba wygranej (`POST /leads/:id/win` z `dryRun`) przed „Wyślij”. `data` = braki w polach
+   * formularza (uzupełnisz albo zapiszesz bez zamykania szansy), `blocked` = odmowa, która nie jest błędem danych
+   * (403, braki z wcześniejszych etapów) — wtedy zapis idzie starą ścieżką z jasną informacją.
+   */
+  const [winCheck, setWinCheck] = useState<
+    | { state: "idle" | "checking" | "ok" }
+    | { state: "data"; message: string; fields: { field: keyof OrderIntakeFormState; label: string }[] }
+    | { state: "blocked"; message: string }
+  >({ state: "idle" });
+  /** R4: użytkownik wybrał „Zapisz zlecenie bez zamykania szansy”. */
+  const [skipWin, setSkipWin] = useState(false);
+  /** H1: szansa ma już zlecenie (np. utracona odpowiedź poprzedniego „Wyślij”) — link do niego zamiast ślepego błędu. */
+  const [errorOrder, setErrorOrder] = useState<{ id: number; number: string | null } | null>(null);
 
   // --- Ekipa F: tryb „Nowy obiekt” / „Rozszerzenie usługi na istniejącym obiekcie” ---
-  const [initialDraft] = useState(readExpandDraft);
-  const [mode, setMode] = useState<IntakeMode>(initialDraft.mode);
-  const [expandObj, setExpandObj] = useState<ExpandObject | null>(initialDraft.object);
+  /** A8: dane z wykazu VAT dla nowego kontrahenta (ważne, dopóki NIP w polu jest tym NIP-em). */
+  const [registry, setRegistry] = useState<PayerRegistry | null>(() => boot.own?.registry ?? null);
+  /** A6: adres z pinezki, gdy pola adresu są już wypełnione — podpowiedź „Użyj adresu z mapy”, nie nadpisanie. */
+  const [geoAddress, setGeoAddress] = useState<{ address: string; city: string } | null>(null);
+  /**
+   * A2: szkic z INNEGO kontekstu przy wejściu (`?leadId=` innej szansy, wejście bez szansy przy szkicu z szansy,
+   * wybór innej szansy w pickerze) — pytanie, zanim cokolwiek się zmiesza. `targetLeadId` = kontekst, do którego
+   * wchodzimy (null = bez szansy); `other` = szkic, który „Wczytaj szkic” wczyta RAZEM ze swoim kontekstem.
+   */
+  const [draftConflict, setDraftConflict] = useState<{
+    targetLeadId: number | null;
+    label: string;
+    other: DraftRecord | null;
+    /** Wybór innej szansy w pickerze kroku 1 (zamiast wejścia z adresu) — „Wczytaj szkic” = zostań przy bieżącym. */
+    fromPicker?: boolean;
+  } | null>(() =>
+    boot.other
+      ? {
+          targetLeadId: urlLead,
+          label: draftLabel(boot.other.form, boot.other.leadId != null ? { title: boot.other.leadTitle ?? `#${boot.other.leadId}` } : null),
+          other: boot.other,
+        }
+      : null
+  );
+  const [mode, setMode] = useState<IntakeMode>(() => boot.own?.mode ?? "new");
+  const [expandObj, setExpandObj] = useState<ExpandObject | null>(() => boot.own?.object ?? null);
   const [objectQuery, setObjectQuery] = useState("");
   /** Wąskie słowniki (bez kwot) — do wyszukiwarki obiektu i podpowiedzi duplikatu; ładowane leniwie, raz. */
   const [objCatalog, setObjCatalog] = useState<ObjectCatalogItem[] | null>(null);
@@ -347,19 +629,45 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
   /** F2-2: kontekst kwot — `"new"` w trybie nowego obiektu, `"obj:<id>"` na wybranym obiekcie z kartoteki. */
   const amountsCtxKey = expanding ? (expandObj ? `obj:${expandObj.id}` : null) : "new";
   // Szkic bez zapisanego kontekstu (sprzed F3), ale z kwotami — należą do trybu/obiektu, w którym go zostawiono.
-  const draftCtx =
-    initialDraft.mode === "expand" ? (initialDraft.object ? `obj:${initialDraft.object.id}` : null) : "new";
-  const draftHasAmounts = [form.cameraCount, form.monthlyAmount, form.rentalAmount].some((v) => v.trim() !== "");
-  const amountsGuard = useAmountsContextGuard(amountsCtxKey, initialDraft.amountsCtx ?? (draftHasAmounts ? draftCtx : null));
+  const [bootAmountsCtx] = useState<string | null>(() => {
+    const d = boot.own;
+    if (!d) return null;
+    if (d.amountsCtx) return d.amountsCtx;
+    const hasAmounts = [d.form.cameraCount, d.form.monthlyAmount, d.form.rentalAmount].some((v) => v.trim() !== "");
+    return hasAmounts ? (d.mode === "expand" ? (d.object ? `obj:${d.object.id}` : null) : "new") : null;
+  });
+  const amountsGuard = useAmountsContextGuard(amountsCtxKey, bootAmountsCtx);
 
+  /*
+   * R1/R2: JEDEN zapis szkicu — pola razem z kontekstem (konto, szansa, tryb, obiekt, kwoty, wykaz VAT, oferta) pod
+   * kluczem tego kontekstu. Stan w pamięci JEST szkicem bieżącego kontekstu (handlery zmieniają kontekst i stan
+   * razem), więc pusty stan usuwa tylko własny klucz. Dopóki wisi pytanie A2 — nic nie zapisujemy.
+   */
+  const draftTitle = lead && lead.id === ctxLead ? lead.title : null;
+  const draftTitleRef = useRef<string | null>(boot.own?.leadTitle ?? null);
   useEffect(() => {
+    if (draftConflict || uid == null) return;
+    if (draftTitle) draftTitleRef.current = draftTitle;
+    const rec: DraftRecord = {
+      v: 2,
+      userId: uid,
+      leadId: ctxLead,
+      leadTitle: ctxLead != null ? draftTitleRef.current : null,
+      savedAt: new Date().toISOString(),
+      form,
+      mode,
+      object: expandObj,
+      amountsCtx: amountsGuard.amountsCtx,
+      registry,
+      offerId: selectedOfferId,
+    };
     try {
-      if (mode === "new" && !expandObj && amountsGuard.amountsCtx == null) localStorage.removeItem(EXPAND_DRAFT_KEY);
-      else localStorage.setItem(EXPAND_DRAFT_KEY, JSON.stringify({ mode, object: expandObj, amountsCtx: amountsGuard.amountsCtx }));
+      if (!draftRecordHasContent(rec)) localStorage.removeItem(draftKey(uid, ctxLead));
+      else localStorage.setItem(draftKey(uid, ctxLead), JSON.stringify(rec));
     } catch {
-      /* ignore */
+      /* quota / storage niedostępny */
     }
-  }, [mode, expandObj, amountsGuard.amountsCtx]);
+  }, [uid, ctxLead, form, mode, expandObj, amountsGuard.amountsCtx, registry, selectedOfferId, draftTitle, draftConflict]);
 
   const needCatalog =
     expanding || validateNIP(form.payerNip) || normText(form.payerName).length >= 3 || existingPayer !== null;
@@ -411,7 +719,11 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
   const set = <K extends keyof OrderIntakeFormState>(
     key: K,
     value: OrderIntakeFormState[K]
-  ) => setForm((prev) => ({ ...prev, [key]: value }));
+  ) => {
+    // Edycja pola z błędem gasi jego podświetlenie (nowy błąd pokaże następna walidacja).
+    setFieldError((cur) => (cur?.field === key ? null : cur));
+    setForm((prev) => ({ ...prev, [key]: value }));
+  };
 
   const handleInput =
     (key: keyof OrderIntakeFormState) =>
@@ -482,11 +794,7 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
    * Zlecenie mówi, ile kamer się montuje; kartoteka — ile ich na obiekcie działa,
    * więc ręczna poprawka w wierszu wygrywa.
    */
-  const numOrNull = (raw: string): number | null => {
-    const t = raw.trim();
-    if (t === "" || !Number.isFinite(Number(t))) return null;
-    return Number(t);
-  };
+  const numOrNull = (raw: string): number | null => numberFieldValue(raw) ?? null;
   const setCameraCount = (raw: string) =>
     setForm((prev) => {
       const cams = prev.objectServices.filter((s) => s.service === "kamery");
@@ -611,30 +919,76 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
   /** Notka „ten kontrahent ma już N obiektów” — rozwijana lista z wyborem obiektu do rozszerzenia. */
   const [payerObjectsOpen, setPayerObjectsOpen] = useState(false);
 
-  /** Walidacja kroku z regułami trybu rozszerzenia (dane płatnika/obiektu z kartoteki, bez pinezki). */
-  const validateCurrentStep = (): { ok: boolean; message?: string } => {
-    if (!expanding) return wizard.validateCurrent();
+  /**
+   * Walidacja kroku (A9: format, długości, liczby — ta sama, co backend) z regułami trybu rozszerzenia (dane płatnika
+   * i obiektu z kartoteki, bez pinezki). Zwraca też POLE z błędem — formularz je podświetla.
+   */
+  const validateIntakeStep = (step: OrderIntakeStep, f: OrderIntakeFormState = form): StepValidation => {
+    // Linie „w tym GI/OFI” sprawdzamy tylko wtedy, gdy są na ekranie.
+    const numberKeys = (Object.keys(NUMBER_RULES) as (keyof OrderIntakeFormState)[]).filter(
+      (k) => (k !== "monthlyGi" || hasGiLine) && (k !== "monthlyOfi" || hasOfiLine)
+    );
+    if (!expanding) return validateStep(step, f, numberKeys);
     if (!expandObj) {
-      return { ok: false, message: "Wybierz obiekt z kartoteki (wyszukiwarka u góry formularza) albo przełącz na „Nowy obiekt”." };
+      return {
+        ok: false,
+        stepId: step.id,
+        message: "Wybierz obiekt z kartoteki (wyszukiwarka u góry formularza) albo przełącz na „Nowy obiekt”.",
+      };
     }
-    const id = wizard.currentStep.id;
-    if (id === "payer") {
-      if (!form.payerInvoiceEmail.trim()) return { ok: false, message: "Uzupełnij pole: Mail do faktur płatnika." };
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.payerInvoiceEmail.trim())) {
-        return { ok: false, message: "Podaj prawidłowy mail do faktur płatnika." };
+    if (step.id === "payer") {
+      if (!f.payerInvoiceEmail.trim()) return { ok: false, stepId: step.id, field: "payerInvoiceEmail", message: "Uzupełnij pole: Mail do faktur płatnika." };
+      if (!isValidEmail(f.payerInvoiceEmail)) {
+        return { ok: false, stepId: step.id, field: "payerInvoiceEmail", message: "Podaj prawidłowy mail do faktur płatnika." };
       }
       return { ok: true };
     }
-    // Adres i pinezka są w kartotece; data zmiany pusta = od dziś (jak w dialogu „Nowe zlecenie”).
-    if (id === "location" || id === "terms") return { ok: true };
+    // Adres i pinezka są w kartotece.
+    if (step.id === "location") return { ok: true };
     // F2-1: nazwa obiektu i płatnik pochodzą z kartoteki (`expandObj`), nie ze szkicu trybu „Nowy obiekt”.
-    return validateStep(wizard.currentStep, {
-      ...form,
-      objectName: expandObj.name,
-      payerName: expandObj.contractorName,
-      payerNip: expandObj.contractorNip,
-    });
+    // Data zmiany pusta = od dziś (jak w dialogu „Nowe zlecenie”) — bez wymogu daty startu nowego obiektu.
+    return validateStep(
+      step,
+      {
+        ...f,
+        objectName: expandObj.name,
+        objectAddress: expandObj.address ?? "",
+        objectCity: expandObj.city ?? "",
+        payerName: expandObj.contractorName,
+        payerNip: expandObj.contractorNip,
+        ...(step.id === "terms" ? { objectServices: [], isCameraInstallation: false, videoReception: false } : {}),
+      },
+      numberKeys
+    );
   };
+  const validateCurrentStep = (): StepValidation => validateIntakeStep(wizard.currentStep);
+
+  /** A9/U3: błąd przy polu — komunikat u góry, pole podświetlone, przejście do kroku z błędem i fokus na polu. */
+  const showStepError = (r: StepValidation) => {
+    setError(r.message ?? "Uzupełnij wymagane pola.");
+    setErrorLeadLink(false);
+    setFieldError(r.field ? { field: r.field, message: r.message ?? "" } : null);
+    if (r.stepId && r.stepId !== wizard.currentStep.id) wizard.goTo(r.stepId);
+    if (r.field) {
+      const id = String(r.field);
+      window.setTimeout(() => {
+        const el = document.getElementById(id);
+        el?.scrollIntoView({ block: "center", behavior: "smooth" });
+        (el as HTMLInputElement | null)?.focus?.();
+      }, 80);
+    }
+  };
+  /** Komunikat pola (pod polem) i klasa ramki dla pola z błędem. */
+  const fieldMsg = (k: keyof OrderIntakeFormState) => (fieldError?.field === k ? fieldError.message : null);
+  const errCls = (k: keyof OrderIntakeFormState) => (fieldError?.field === k ? " border-red-500 focus:border-red-500 focus:ring-red-500" : "");
+  const fieldMsgEl = (k: keyof OrderIntakeFormState) =>
+    fieldMsg(k) ? (
+      <p className="text-xs text-red-600" role="alert" data-testid={`intake-field-error-${k}`}>
+        {fieldMsg(k)}
+      </p>
+    ) : null;
+  /** Błąd zapisu dotyczy szansy (braki z wcześniejszych etapów) — pod komunikatem link do karty szansy. */
+  const [errorLeadLink, setErrorLeadLink] = useState(false);
 
   /*
    * F2-3 (DECYZJA WŁAŚCICIELA 2026-11-27: „dlaczego nie zmienia się na rozszerzenie, jeśli już mamy obiekt?”):
@@ -646,115 +1000,352 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
    * Użytkownik może ręcznie wrócić na „Nowy obiekt” (`switchMode`) — wtedy obiekt szansy przestaje być podpinany.
    */
   /** Prefill → stan formularza; nadpisujemy WYŁĄCZNIE puste pola (patrz wyżej). */
-  const applyPrefill = useCallback(
-    (p: LeadOrderPrefill, kind: LeadKind | null) => {
-      const expandFromLead = p.objectId != null && kind != null && kind !== "odnowienie";
-      setLead({ id: p.leadId, title: p.leadTitle });
-      setLeadKind(kind);
-      setLeadObjectDropped(null);
-      setLeadContractorId(p.payerContractorId);
-      setLeadObjectId(p.objectId);
-      setLeadSalespersonId(p.salespersonId);
-      setLeadNotice(
-        p.leadOrderId
-          ? "Ta szansa ma już zlecenie — zapis zostanie odrzucony. Otwórz istniejące zlecenie z karty szansy."
-          : null
+  /*
+   * `fill: false` (R1, „Wczytaj szkic” i powrót do własnego szkicu) — tylko DANE SZANSY (oferta, możliwość wygranej,
+   * kontrahent/obiekt z kartoteki, etap); pola, tryb i obiekt zostają ze szkicu. `draft` — rekord, z którego wczytano
+   * stan (do rozpoznania obiektu szansy odrzuconego ręcznie i chipów usług rozszerzenia).
+   */
+  const applyPrefill = (p: LeadOrderPrefill, kind: LeadKind | null, fill: boolean, draft: DraftRecord | null = null) => {
+    const expandFromLead = p.objectId != null && kind != null && kind !== "odnowienie";
+    setLead({ id: p.leadId, title: p.leadTitle });
+    setLeadKind(kind);
+    setLeadStage(p.leadStage ?? null);
+    setLeadObjectDropped(null);
+    setLeadContractorId(p.payerContractorId);
+    setLeadObjectId(p.objectId);
+    setLeadSalespersonId(p.salespersonId);
+    setLeadNotice(
+      p.leadOrderId
+        ? "Ta szansa ma już zlecenie — zapis zostanie odrzucony. Otwórz istniejące zlecenie z karty szansy."
+        : null
+    );
+    setLeadOffer(p.offer ?? null);
+    setLeadOffers(p.offers ?? []);
+    setSelectedOfferId(p.selectedOfferId ?? p.offer?.id ?? null);
+    offerNotesRef.current = typeof p.notes === "string" ? p.notes : "";
+    setLeadWin(p.win ?? null);
+    setLeadPayerNip(normalizeNIP(p.payerNip ?? ""));
+    setLeadObjectAmounts(p.objectAmounts ?? null);
+    setWinCheck({ state: "idle" });
+    setSkipWin(false);
+    const added = (p.objectServices ?? [])
+      .map((s) => s.service as ServiceKey)
+      .filter((k, i, all) => !!SERVICE_BY_KEY[k] && !(k in FLAG_OF_SERVICE) && all.indexOf(k) === i);
+    if (!fill) {
+      if (expandFromLead && draft) {
+        if (draft.mode === "expand" && draft.object?.id === p.objectId) scope.setAddedKeys(added);
+        else if (draft.mode === "new") {
+          // Szkic zapisany po ręcznym powrocie na „Nowy obiekt” (switchMode) — obiekt szansy nie jest podpinany.
+          setLeadObjectDropped({ id: p.objectId!, name: p.objectName ?? `#${p.objectId}` });
+          setLeadObjectId(null);
+        }
+      }
+      return;
+    }
+    // A8 + R5: siedziba z danych prospekta zapisanych w szansie (wykaz VAT) — nigdy adres obiektu.
+    if (p.payerContractorId == null && p.payerNip && (p.contractorAddress || p.contractorCity || p.contractorPostalCode)) {
+      setRegistry((cur) =>
+        cur && normalizeNIP(cur.nip) === normalizeNIP(p.payerNip ?? "")
+          ? cur
+          : {
+              nip: normalizeNIP(p.payerNip ?? ""),
+              address: p.contractorAddress ?? "",
+              city: p.contractorCity ?? "",
+              postalCode: p.contractorPostalCode ?? "",
+              source: "lead",
+            }
       );
-      setForm((prev) => {
-        const next = { ...prev };
-        for (const key of PREFILL_TEXT_FIELDS) {
-          // F2-1: przy rozszerzeniu dane obiektu są w kartotece — nie wpisujemy ich w pola trybu „Nowy obiekt”.
-          if (expandFromLead && OBJECT_PREFILL_FIELDS.has(key)) continue;
-          const value = p[key];
-          if (typeof value === "string" && value.trim() && !prev[key].trim()) {
-            next[key] = value;
-          }
+    }
+    setForm((prev) => {
+      const next = { ...prev };
+      for (const key of PREFILL_TEXT_FIELDS) {
+        // F2-1: przy rozszerzeniu dane obiektu są w kartotece — nie wpisujemy ich w pola trybu „Nowy obiekt”.
+        if (expandFromLead && OBJECT_PREFILL_FIELDS.has(key)) continue;
+        const value = p[key];
+        if (typeof value === "string" && value.trim() && !prev[key].trim()) {
+          // Kwoty z serwera („1850.5”) w zapisie polskim pola („1850,5”) — spójnie z parserem (R6).
+          next[key] = NUMERIC_PREFILL_FIELDS.has(key) ? numericTextToField(value) : value;
         }
-        for (const key of PREFILL_FLAG_FIELDS) {
-          if (p[key] === true && prev[key] === false) next[key] = true;
-        }
-        if (p.objectServices?.length && prev.objectServices.length === 0) {
-          next.objectServices = p.objectServices;
-        }
-        return next;
-      });
-      // F2-2: kwota z szansy dotyczy obiektu szansy (albo nowego obiektu) — kontekst kwot, jeśli jeszcze nieznany.
-      if (typeof p.monthlyAmount === "string" && p.monthlyAmount.trim()) {
-        amountsGuard.claim(expandFromLead ? `obj:${p.objectId}` : "new");
       }
-      if (!expandFromLead) return;
-      const added = (p.objectServices ?? [])
-        .map((s) => s.service as ServiceKey)
-        .filter((k, i, all) => !!SERVICE_BY_KEY[k] && !(k in FLAG_OF_SERVICE) && all.indexOf(k) === i);
-      void ensureCatalog().then(({ objects, contractors }) => {
-        const o = objects.find((x) => x.id === p.objectId);
-        // Obiektu nie ma w słowniku (np. błąd wczytania) — zostajemy przy „Nowy obiekt” z podpiętym obiektem szansy.
-        if (o) pickExpandObject(o, contractors, added);
-      });
-    },
-    // pickExpandObject/amountsGuard to funkcje renderu — wołane po wczytaniu słownika (aktualny stan przez settery).
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [setForm, ensureCatalog]
-  );
-
-  const loadPrefill = useCallback(
-    async (id: number) => {
-      try {
-        // Rodzaj szansy z karty szansy (ten sam klucz „handlowy/leady”, co prefill); bez niego — po staremu.
-        const [res, detail] = await Promise.all([
-          leadsApi.orderPrefill(id),
-          leadsApi.get(id).catch(() => null),
-        ]);
-        if (res.data) applyPrefill(res.data, detail?.data?.kind ?? null);
-      } catch (err) {
-        setError(
-          err instanceof Error
-            ? `Nie udało się wczytać danych szansy: ${err.message}`
-            : "Nie udało się wczytać danych szansy."
-        );
+      for (const key of PREFILL_FLAG_FIELDS) {
+        if (p[key] === true && prev[key] === false) next[key] = true;
       }
-    },
-    [applyPrefill]
-  );
+      if (p.objectServices?.length && prev.objectServices.length === 0) {
+        next.objectServices = p.objectServices;
+      }
+      // A13: typ instalacji z szansy („przejęcie”) — domyślne „new” nie jest decyzją, więc tylko je zastępujemy.
+      if (p.objectInstallationType && p.objectInstallationType !== "new" && prev.objectInstallationType === "new") {
+        next.objectInstallationType = p.objectInstallationType;
+      }
+      return next;
+    });
+    // F2-2: kwota z szansy dotyczy obiektu szansy (albo nowego obiektu) — kontekst kwot, jeśli jeszcze nieznany.
+    if (typeof p.monthlyAmount === "string" && p.monthlyAmount.trim()) {
+      amountsGuard.claim(expandFromLead ? `obj:${p.objectId}` : "new");
+    }
+    if (!expandFromLead) return;
+    void ensureCatalog().then(({ objects, contractors }) => {
+      if (ctxLeadRef.current !== p.leadId) return;
+      const o = objects.find((x) => x.id === p.objectId);
+      // Obiektu nie ma w słowniku (np. błąd wczytania) — zostajemy przy „Nowy obiekt” z podpiętym obiektem szansy.
+      if (o) pickExpandObject(o, contractors, added);
+    });
+  };
 
   /*
-   * `?leadId=` z karty szansy — jednorazowo, przy wejściu. Ref pilnuje, żeby
-   * ponowny render (albo powrót z kroku wstecz) nie doładował prefillu drugi raz
-   * i nie wskrzesił pola, które handlowiec właśnie wyczyścił.
+   * Prefill szansy. R1/R2: odpowiedź dla szansy innej niż BIEŻĄCY kontekst (użytkownik zdążył przejść gdzie indziej,
+   * wczytał inny szkic) jest odrzucana — prefill nigdy nie wlewa danych w szkic innego kontekstu.
    */
-  const prefilledFor = useRef<number | null>(null);
-  useEffect(() => {
-    const raw = Number(searchParams.get("leadId"));
-    if (!Number.isInteger(raw) || raw <= 0) return;
-    if (prefilledFor.current === raw) return;
-    prefilledFor.current = raw;
-    void loadPrefill(raw);
-  }, [searchParams, loadPrefill]);
+  const loadPrefill = async (id: number, opts: { fill: boolean; offerId?: number | null; draft?: DraftRecord | null }) => {
+    try {
+      // Rodzaj szansy z karty szansy (ten sam klucz „handlowy/leady”, co prefill); bez niego — po staremu.
+      const [res, detail] = await Promise.all([
+        leadsApi.orderPrefill(id, opts.offerId ?? null).catch((e) => {
+          // Oferta ze szkicu zniknęła (usunięta, odrzucona) — wybór domyślny zamiast błędu.
+          if (opts.offerId != null && apiErrorStatus(e) === 400) return leadsApi.orderPrefill(id);
+          throw e;
+        }),
+        leadsApi.get(id).catch(() => null),
+      ]);
+      if (ctxLeadRef.current !== id) return;
+      if (res.data) applyPrefill(res.data, detail?.data?.kind ?? null, opts.fill, opts.draft ?? null);
+    } catch (err) {
+      if (ctxLeadRef.current !== id) return;
+      if (apiErrorStatus(err) === 404) {
+        // Szansa w koszu / niewidoczna — formularz zostaje bez powiązania (szkic przechodzi do „bez szansy”).
+        removeDraft(uid, id);
+        setCtxLead(null);
+        syncUrlLead(null);
+        setError(`Szansa #${id} nie istnieje albo jest w koszu — formularz nie jest z nią powiązany. Przywróć szansę z kosza, jeśli zlecenie ma do niej należeć.`);
+        return;
+      }
+      setError(
+        err instanceof Error
+          ? `Nie udało się wczytać danych szansy: ${err.message}`
+          : "Nie udało się wczytać danych szansy."
+      );
+    }
+  };
 
-  const resetForm = () => {
-    setForm(emptyIntakeState);
-    setCreatedNumber(null);
-    setCreatedId(null);
-    setCreatedWarnings([]);
-    setError(null);
-    setServicesValid(true);
+  /** Adres strony zawsze wskazuje kontekst szkicu (odświeżenie wraca do tego samego szkicu). */
+  const syncUrlLead = (id: number | null) =>
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (id != null) next.set("leadId", String(id));
+        else next.delete("leadId");
+        return next;
+      },
+      { replace: true }
+    );
+
+  /** Dane szansy w stanie formularza — czyszczone razem (odpięcie szansy, zmiana kontekstu). */
+  const clearLeadState = () => {
     setLead(null);
     setLeadContractorId(null);
-    setExistingPayer(null);
     setLeadObjectId(null);
     setLeadSalespersonId(null);
     setLeadNotice(null);
     setLeadKind(null);
+    setLeadStage(null);
     setLeadObjectDropped(null);
-    setMode("new");
-    setExpandObj(null);
+    setLeadOffer(null);
+    setLeadOffers([]);
+    setOfferSwap(null);
+    offerNotesRef.current = "";
+    setLeadWin(null);
+    setLeadPayerNip("");
+    setLeadObjectAmounts(null);
+    setWinCheck({ state: "idle" });
+    setSkipWin(false);
+  };
+
+  /*
+   * A3 (ankieta 2026-11-28): stan formularza (pola, tryb, obiekt z kartoteki, szansa, kwoty) ustawiany RAZEM.
+   * R1/R2: `rec` = szkic, który wczytujemy (albo `null` = pusty formularz) — pamięć to zawsze szkic bieżącego
+   * kontekstu, a kontekst ustawia wołający (`setCtxLead`) w tym samym handlerze.
+   */
+  const loadState = (rec: DraftRecord | null) => {
+    setForm(rec?.form ?? emptyIntakeState);
+    setFieldError(null);
+    clearLeadState();
+    setSelectedOfferId(rec?.offerId ?? null);
+    setRegistry(rec?.registry ?? null);
+    setGeoAddress(null);
+    setServicesValid(true);
+    setExistingPayer(null);
+    setMode(rec?.mode ?? "new");
+    setExpandObj(rec?.object ?? null);
     setObjectQuery("");
     scope.setAddedKeys([]);
-    setMonthlyGi("");
-    setMonthlyOfi("");
-    amountsGuard.reset(null);
-    prefilledFor.current = null;
+    amountsGuard.reset(rec?.amountsCtx ?? null);
+    draftTitleRef.current = rec?.leadTitle ?? null;
+    setErrorOrder(null);
     wizard.reset();
+  };
+
+  /** Wejście w kontekst (szansa z adresu albo bez szansy): własny szkic, pytanie A2 o szkic innego kontekstu, albo prefill. */
+  const enterContext = (target: number | null) => {
+    const own = readDraft(uid, target);
+    setError(null);
+    if (own) {
+      loadState(own);
+      setCtxLead(target);
+      if (target != null) void loadPrefill(target, { fill: false, offerId: own.offerId, draft: own });
+      return;
+    }
+    const other = otherDrafts(uid, target)[0] ?? null;
+    loadState(null);
+    setCtxLead(target);
+    if (other) {
+      setDraftConflict({
+        targetLeadId: target,
+        label: draftLabel(other.form, other.leadId != null ? { title: other.leadTitle ?? `#${other.leadId}` } : null),
+        other,
+      });
+      return;
+    }
+    if (target != null) void loadPrefill(target, { fill: true });
+  };
+
+  // Pierwsze wejście: szkic własnego kontekstu → tylko dane szansy; bez szkicu → prefill (o ile nie wisi pytanie A2).
+  useEffect(() => {
+    if (boot.other || urlLead == null) return;
+    void loadPrefill(urlLead, boot.own ? { fill: false, offerId: boot.own.offerId, draft: boot.own } : { fill: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Zmiana `?leadId=` z ZEWNĄTRZ (link do formularza, menu) przy otwartym formularzu — jak nowe wejście.
+  // Własne zmiany kontekstu ustawiają `ctxLeadRef` przed adresem, więc tu ich nie widać.
+  useEffect(() => {
+    if (urlLead === ctxLeadRef.current) return;
+    enterContext(urlLead);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [urlLead]);
+
+  /** Po zapisie / „Dodaj kolejne”: szkic zapisanego zlecenia znika, formularz wraca do kontekstu „bez szansy”. */
+  const resetFormState = () => {
+    removeDraft(uid, ctxLeadRef.current);
+    const wasLead = ctxLeadRef.current != null;
+    // Szkic „bez szansy” zostawiony wcześniej wraca (to inne zlecenie niż właśnie zapisane).
+    loadState(wasLead ? readDraft(uid, null) : null);
+    setCtxLead(null);
+    if (wasLead) syncUrlLead(null);
+  };
+
+  const resetForm = () => {
+    resetFormState();
+    setCreatedNumber(null);
+    setCreatedId(null);
+    setCreatedWarnings([]);
+    setCreatedObjectId(null);
+    setCreatedLead(null);
+    setMailOrder(null);
+    setError(null);
+  };
+
+  /** A2: „Zacznij od nowa” — szkic, o który pytaliśmy, jest usuwany; nowy kontekst dostaje prefill swojej szansy. */
+  const startFresh = () => {
+    const c = draftConflict;
+    if (!c) return;
+    removeDraft(uid, c.fromPicker ? ctxLeadRef.current : c.other?.leadId ?? null);
+    const target = c.targetLeadId;
+    loadState(null);
+    setCtxLead(target);
+    setError(null);
+    setDraftConflict(null);
+    if (c.fromPicker) syncUrlLead(target);
+    if (target != null) void loadPrefill(target, { fill: true });
+  };
+  /**
+   * A2/R1: „Wczytaj szkic” wczytuje WYŁĄCZNIE szkic, razem z JEGO kontekstem (adres strony przechodzi na szansę szkicu
+   * albo traci `leadId`). Prefill szansy z adresu się nie uruchamia — jej dane nie trafiają do cudzego szkicu.
+   */
+  const keepDraft = () => {
+    const c = draftConflict;
+    setDraftConflict(null);
+    if (!c || c.fromPicker || !c.other) return;
+    const rec = c.other;
+    loadState(rec);
+    setCtxLead(rec.leadId);
+    syncUrlLead(rec.leadId);
+    if (rec.leadId != null) void loadPrefill(rec.leadId, { fill: false, offerId: rec.offerId, draft: rec });
+  };
+
+  /** Picker szansy w kroku 1 (bez pytania A2): wpisane dane przechodzą do kontekstu wybranej szansy. */
+  const pickLead = (picked: { id: number; title: string }) => {
+    if (lead && lead.id !== picked.id && draftHasContent(form)) {
+      setDraftConflict({ targetLeadId: picked.id, label: draftLabel(form, lead), other: null, fromPicker: true });
+      return;
+    }
+    // Szkic bieżącego kontekstu staje się szkicem tej szansy (stary klucz znika, żeby nie wrócił jako drugi szkic).
+    removeDraft(uid, ctxLeadRef.current);
+    if (lead && lead.id !== picked.id) loadState(null);
+    setCtxLead(picked.id);
+    syncUrlLead(picked.id);
+    void loadPrefill(picked.id, { fill: true });
+  };
+  /** Odpięcie szansy NIE czyści pól — to, co wpisane, jest treścią zlecenia „bez szansy”. */
+  const unlinkLead = () => {
+    removeDraft(uid, ctxLeadRef.current);
+    clearLeadState();
+    setSelectedOfferId(null);
+    draftTitleRef.current = null;
+    setCtxLead(null);
+    syncUrlLead(null);
+  };
+
+  /*
+   * R3: zmiana oferty, wg której jest zlecenie. „Podmień kwoty” = warunki z WYBRANEJ oferty (ten sam prefill co
+   * arkusz wygranej, `?offerId=`) nadpisują kwoty, kamery, długości, nr V-Tools i linie „Z oferty …” w uwagach;
+   * „Zostaw moje kwoty” = zmienia się tylko oferta, z którą pójdzie wygrana.
+   */
+  const applyOfferSwap = async (replaceAmounts: boolean) => {
+    const target = offerSwap;
+    if (!target || !lead) return;
+    if (!replaceAmounts) {
+      setSelectedOfferId(target.id);
+      setLeadOffer({ id: target.id, source: target.source, label: target.label, monthlyNet: target.monthlyNet, oneTimeNet: target.oneTimeNet });
+      setOfferSwap(null);
+      setWinCheck({ state: "idle" });
+      return;
+    }
+    const leadId = lead.id;
+    setOfferSwapBusy(true);
+    try {
+      const res = await leadsApi.orderPrefill(leadId, target.id);
+      if (ctxLeadRef.current !== leadId || !res.data) return;
+      const p = res.data;
+      const prevNotes = offerNotesRef.current;
+      const newNotes = typeof p.notes === "string" ? p.notes : "";
+      setForm((prev) => {
+        const next = { ...prev };
+        for (const key of OFFER_TERMS_FIELDS) {
+          const v = p[key];
+          next[key] = typeof v === "string" ? (NUMERIC_PREFILL_FIELDS.has(key) ? numericTextToField(v) : v) : "";
+        }
+        if (prevNotes && prev.notes.includes(prevNotes)) next.notes = prev.notes.replace(prevNotes, newNotes);
+        else if (!prev.notes.trim()) next.notes = newNotes;
+        // Jedyny okres kamer niesie liczbę kamer zlecenia (jak `setCameraCount`), dopóki nikt jej tam nie zmienił.
+        const cams = prev.objectServices.filter((r) => r.service === "kamery");
+        if (cams.length === 1 && (cams[0].cameraCount ?? null) === numOrNull(prev.cameraCount)) {
+          next.objectServices = prev.objectServices.map((r) => (r === cams[0] ? { ...r, cameraCount: numOrNull(next.cameraCount) } : r));
+        }
+        return next;
+      });
+      offerNotesRef.current = newNotes;
+      setLeadOffer(p.offer ?? null);
+      setLeadOffers(p.offers ?? leadOffers);
+      setSelectedOfferId(p.selectedOfferId ?? target.id);
+      setLeadWin(p.win ?? null);
+      setFieldError(null);
+      setWinCheck({ state: "idle" });
+      setOfferSwap(null);
+    } catch (err) {
+      setError(err instanceof Error ? `Nie udało się wczytać oferty: ${err.message}` : "Nie udało się wczytać oferty.");
+    } finally {
+      setOfferSwapBusy(false);
+    }
   };
 
   /** Błąd edytora okresów (zła data, ujemna liczba kamer) blokuje krok „Zakres”. */
@@ -792,62 +1383,64 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
   const handleNext = () => {
     const result = validateCurrentStep();
     if (!result.ok) {
-      setError(result.message ?? "Uzupełnij wymagane pola.");
+      showStepError(result);
       return;
     }
     if (wizard.currentStep.id === "scope" && servicesError) {
       setError(servicesError);
       return;
     }
+    if (wizard.currentStep.id === "scope") {
+      const total = num(form.monthlyAmount) ?? 0;
+      const lines = (hasGiLine ? num(monthlyGi) ?? 0 : 0) + (hasOfiLine ? num(monthlyOfi) ?? 0 : 0);
+      if (lines > total) {
+        showStepError({ ok: false, field: "monthlyAmount", message: "Abonament łączny jest mniejszy niż suma „w tym GI” i „w tym OFI” — popraw kwoty." });
+        return;
+      }
+    }
     setError(null);
+    setFieldError(null);
     wizard.next();
   };
 
   const handleBack = () => {
     setError(null);
+    setFieldError(null);
     wizard.back();
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-
-    // If not on the last step, "Enter" acts as Dalej.
-    if (!wizard.isLast) {
-      handleNext();
-      return;
-    }
-
-    const result = validateCurrentStep();
-    if (!result.ok) {
-      setError(result.message ?? "Uzupełnij wymagane pola.");
-      return;
-    }
-    if (!expanding && !validateNIP(form.payerNip)) {
-      setError("Podaj prawidłowy NIP płatnika (10 cyfr).");
-      return;
-    }
-    if (servicesError) {
-      setError(servicesError);
-      return;
-    }
-    if (scopeLoading) {
-      setError("Wczytuję usługi obiektu — zapis będzie możliwy za chwilę.");
-      return;
-    }
-    if (amountsStale) {
-      setError("Zmieniono obiekt — sprawdź zakres i kwoty: wyczyść je albo potwierdź „Zostaw” w ramce u góry formularza.");
-      return;
-    }
-    {
-      const total = num(form.monthlyAmount) ?? 0;
-      const lines = (hasGiLine ? num(monthlyGi) ?? 0 : 0) + (hasOfiLine ? num(monthlyOfi) ?? 0 : 0);
-      if (lines > total) {
-        setError("Abonament łączny jest mniejszy niż suma „w tym GI” i „w tym OFI” — popraw kwoty.");
-        return;
+  /**
+   * A4 (ankieta 2026-11-28): czy wysłanie formularza z szansy może zamknąć ją jako wygraną WSPÓLNĄ ścieżką
+   * `POST /leads/:id/win` (ta sama transakcja co arkusz „Wygrana — utwórz zlecenie”: etap „wygrany”, wybrana oferta
+   * zaakceptowana, pozostałe zamknięte, zlecenie powiązane, wpis na osi czasu). Tylko gdy formularz dotyczy TEGO
+   * SAMEGO klienta i obiektu co szansa — inaczej wygrana założyłaby zlecenie na obiekt szansy, nie na ten z formularza.
+   * Wtedy zapis idzie po staremu (`POST /orders` z `leadId`), a ekran potwierdzenia mówi, dlaczego szansa została.
+   */
+  const winTarget = ((): { ok: true } | { ok: false; reason: string } => {
+    if (!lead) return { ok: false, reason: "" };
+    if (!leadWin?.possible) return { ok: false, reason: leadWin?.reason ?? "Szansy nie da się teraz oznaczyć jako wygranej" };
+    if (!canEdit("handlowy/leady")) return { ok: false, reason: "Nie masz prawa edycji szans — szansę zamknie jej handlowiec na karcie szansy" };
+    if (leadObjectDropped) return { ok: false, reason: "Zlecenie zakłada nowy obiekt, a szansa wskazuje obiekt z kartoteki" };
+    if (expanding) {
+      if (!expandObj || expandObj.id !== leadObjectId) return { ok: false, reason: "Wybrano inny obiekt z kartoteki niż wskazany w szansie" };
+    } else {
+      if (leadObjectId != null) return { ok: false, reason: "Szansa wskazuje obiekt z kartoteki, a zlecenie zakłada nowy" };
+      if (leadContractorId == null && leadPayerNip && normalizeNIP(form.payerNip) !== leadPayerNip) {
+        return { ok: false, reason: "NIP płatnika w zleceniu jest inny niż w szansie" };
       }
     }
-    setError(null);
+    // R4: próba wygranej odmówiła z powodu, którego formularz nie naprawi (403, braki wcześniejszych etapów).
+    if (winCheck.state === "blocked") return { ok: false, reason: winCheck.message };
+    if (skipWin) return { ok: false, reason: "wybrano zapis bez zamykania szansy" };
+    return { ok: true };
+  })();
+  /** R9: szansa przegrana — zlecenia nie wiążemy (backend: 409 LEAD_LOST); wyjście: wznów szansę albo zapisz bez powiązania. */
+  const leadLost = !!lead && leadStage === "przegrany";
+  /** R3: ofert do wyboru więcej niż jedna — formularz pokazuje wybór, a wygrana zamknie pozostałe. */
+  const offerChoice = !!lead && leadOffers.length > 1;
 
+  /** Payload `POST /orders` z bieżącego stanu (także baza body wygranej i próby R4). */
+  const buildPayload = (): OrderInput => {
     // Flagi `objectHas*` zostają w payloadzie dla zgodności (starszy backend nie
     // zna okresów), ale liczymy je z listy — nie odwrotnie. Źródłem prawdy są
     // okresy, flagi to ich stan „na dziś” (`activeServiceFlagsOf` = lustro
@@ -860,6 +1453,8 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
     const payerContractorId =
       leadContractorId ??
       (existingPayer && normalizeNIP(existingPayer.nip) === normalizeNIP(form.payerNip) ? existingPayer.id : null);
+    // A8: dane z wykazu VAT (gdy dotyczą wpisanego NIP-u) i mail do faktur — u NOWEGO kontrahenta.
+    const reg = registry && normalizeNIP(registry.nip) === normalizeNIP(form.payerNip) ? registry : null;
 
     const payload: OrderInput = {
       requesterName: form.requesterName,
@@ -879,9 +1474,8 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
       isCameraInstallation: form.isCameraInstallation,
       cameraCount: num(form.cameraCount),
       megaphoneCount: num(form.megaphoneCount),
-      vtoolsOfferNumber: form.isCameraInstallation
-        ? form.vtoolsOfferNumber || undefined
-        : undefined,
+      // U5: nr V-Tools bywa też przy samym abonamencie — wysyłamy, jeśli jest wpisany (z oferty albo ręcznie).
+      vtoolsOfferNumber: form.vtoolsOfferNumber.trim() || undefined,
       monthlyAmount: num(form.monthlyAmount),
       monthlyGi: hasGiLine ? num(monthlyGi) : undefined,
       monthlyOfi: hasOfiLine ? num(monthlyOfi) : undefined,
@@ -910,6 +1504,14 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
       objectId: leadObjectId ?? undefined,
       createContractor: payerContractorId === null,
       createObject: leadObjectId === null,
+      ...(payerContractorId === null
+        ? {
+            contractorAddress: reg?.address || undefined,
+            contractorCity: reg?.city || undefined,
+            contractorPostalCode: reg?.postalCode || undefined,
+            contractorEmail: form.payerInvoiceEmail.trim() || undefined,
+          }
+        : {}),
       // Usługi obiektu jako OKRESY — handlowiec ułożył je w kroku „Zakres”
       // (podpowiedziane z odpowiedzi o montaż kamer i wideorecepcję).
       objectServices: form.objectServices,
@@ -921,7 +1523,8 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
       objectHasVideoverification: !!flags.hasVideoverification,
       objectHasKd: !!flags.hasKd,
       objectHasGi: !!flags.hasGi,
-      objectInstallationType: "new",
+      // A13: typ instalacji z formularza (dotąd na sztywno „new”).
+      objectInstallationType: form.objectInstallationType === "takeover" ? "takeover" : "new",
     };
     if (expanding && expandObj) {
       /*
@@ -935,6 +1538,10 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
         payerNip: normalizeNIP(expandObj.contractorNip || form.payerNip),
         payerContractorId: expandObj.contractorId,
         createContractor: false,
+        contractorAddress: undefined,
+        contractorCity: undefined,
+        contractorPostalCode: undefined,
+        contractorEmail: undefined,
         objectId: expandObj.id,
         createObject: false,
         objectName: expandObj.name,
@@ -956,34 +1563,298 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
       } satisfies Partial<OrderInput>);
     }
 
+    return payload;
+  };
+
+  /** R4: braki z bramki wygranej → pola formularza (tylko te, które formularz ma w widocznych krokach). */
+  const winFieldsOf = (missing: string[]) =>
+    missing
+      .filter((m): m is keyof OrderIntakeFormState => m in WIN_FIELD_LABELS && m in FIELD_STEP)
+      .filter((m) => wizard.visibleSteps.some((st) => st.id === FIELD_STEP[m]))
+      .map((m) => ({ field: m, label: WIN_FIELD_LABELS[m] ?? String(m) }));
+
+  /**
+   * R4: klasyfikacja odmowy wygranej. `data` = braki/błędy pól formularza (pokazujemy przy polach; użytkownik
+   * uzupełni albo jawnie zapisze bez zamykania szansy); `blocked` = wszystko inne (403, braki etapów spoza
+   * formularza, reguły kartoteki) — zapis idzie starą ścieżką `POST /orders` z `leadId`, jak przed naprawą A4.
+   */
+  const classifyWinError = (err: unknown):
+    | { kind: "data"; message: string; fields: { field: keyof OrderIntakeFormState; label: string }[] }
+    | { kind: "blocked"; message: string }
+    | { kind: "has-order"; message: string; orderId: number; orderNumber: string | null } => {
+    const message = err instanceof Error ? err.message : "Wygrana szansy nie przeszła";
+    const raw = (err as { rawMessage?: string })?.rawMessage ?? message;
+    const code = apiErrorCode(err);
+    const body = apiErrorBody(err);
+    if (code === "LEAD_HAS_ORDER" && typeof body?.orderId === "number") {
+      return { kind: "has-order", message: raw, orderId: body.orderId, orderNumber: typeof body.orderNumber === "string" ? body.orderNumber : null };
+    }
+    if (apiErrorStatus(err) === 403) return { kind: "blocked", message: raw };
+    const missing = apiErrorMissing(err);
+    if (code === "WIN_MISSING") {
+      const fields = winFieldsOf(missing);
+      // Brak, którego nie ma w formularzu (wcześniejsze etapy szansy), blokuje wygraną, ale nie zapis zlecenia.
+      if (fields.length === missing.length && fields.length > 0) return { kind: "data", message: raw, fields };
+      return { kind: "blocked", message: raw };
+    }
+    const field = fieldFromServerError(raw, missing);
+    if (field && FIELD_STEP[field] && wizard.visibleSteps.some((st) => st.id === FIELD_STEP[field])) {
+      return { kind: "data", message: raw, fields: [{ field, label: WIN_FIELD_LABELS[field] ?? String(field) }] };
+    }
+    return { kind: "blocked", message: raw };
+  };
+
+  /*
+   * R4 (a): próba wygranej przed „Wyślij” — na kroku podsumowania (i po każdej zmianie danych na nim) formularz pyta
+   * `POST /leads/:id/win` z `dryRun`. Braki pokazuje przy polach i w podsumowaniu, zanim ktoś kliknie „Wyślij”.
+   */
+  const winPossible = !!lead && !!leadWin?.possible && canEdit("handlowy/leady") && !leadObjectDropped && !leadLost;
+  const checkSeq = useRef(0);
+  const onSummary = wizard.currentStep.id === "summary";
+  const formSig = JSON.stringify(form) + `|${mode}|${expandObj?.id ?? ""}|${selectedOfferId ?? ""}|${scope.targetKeys.join(",")}`;
+  useEffect(() => {
+    if (!onSummary || !winPossible || !lead || skipWin) return;
+    if (expanding && (!expandObj || expandObj.id !== leadObjectId)) return;
+    if (!expanding && leadContractorId == null && leadPayerNip && normalizeNIP(form.payerNip) !== leadPayerNip) return;
+    const seq = ++checkSeq.current;
+    const leadId = lead.id;
+    setWinCheck({ state: "checking" });
+    const t = window.setTimeout(() => {
+      leadsApi
+        .winCheck(leadId, buildWinBody(buildPayload()))
+        .then(() => {
+          if (checkSeq.current === seq) setWinCheck({ state: "ok" });
+        })
+        .catch((err) => {
+          if (checkSeq.current !== seq) return;
+          const r = classifyWinError(err);
+          if (r.kind === "data") setWinCheck({ state: "data", message: r.message, fields: r.fields });
+          else if (r.kind === "blocked") setWinCheck({ state: "blocked", message: r.message });
+          else setWinCheck({ state: "idle" });
+        });
+    }, 350);
+    return () => window.clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onSummary, winPossible, lead?.id, formSig, skipWin]);
+  /** R4: braki wygranej przy polu (bursztynowa notka; nie blokuje „Dalej” — zapis bez wygranej jest możliwy). */
+  const winHint = (k: keyof OrderIntakeFormState) =>
+    winCheck.state === "data" && !skipWin && !fieldMsg(k) && winCheck.fields.some((f) => f.field === k) ? (
+      <p className="text-xs text-amber-700" data-testid={`intake-win-hint-${k}`}>
+        Wymagane, żeby wysłanie zamknęło szansę jako wygraną.
+      </p>
+    ) : null;
+  const winMissingInStep = (stepId: OrderIntakeStep["id"]) =>
+    winCheck.state === "data" && !skipWin ? winCheck.fields.filter((f) => FIELD_STEP[f.field] === stepId) : [];
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+
+    // If not on the last step, "Enter" acts as Dalej.
+    if (!wizard.isLast) {
+      handleNext();
+      return;
+    }
+
+    // U2: „Wyślij” sprawdza CAŁOŚĆ — błąd z wcześniejszego kroku przenosi do tego kroku i podświetla pole.
+    const result = validateSteps(wizard.visibleSteps, form, validateIntakeStep);
+    if (!result.ok) {
+      showStepError(result);
+      return;
+    }
+    if (!expanding && !validateNIP(form.payerNip)) {
+      showStepError({ ok: false, stepId: "payer", field: "payerNip", message: "Podaj prawidłowy NIP płatnika (10 cyfr)." });
+      return;
+    }
+    if (servicesError) {
+      wizard.goTo("scope");
+      setError(servicesError);
+      return;
+    }
+    if (scopeLoading) {
+      setError("Wczytuję usługi obiektu — zapis będzie możliwy za chwilę.");
+      return;
+    }
+    if (amountsStale) {
+      setError("Zmieniono obiekt — sprawdź zakres i kwoty: wyczyść je albo potwierdź „Zostaw” w ramce u góry formularza.");
+      return;
+    }
+    {
+      const total = num(form.monthlyAmount) ?? 0;
+      const lines = (hasGiLine ? num(monthlyGi) ?? 0 : 0) + (hasOfiLine ? num(monthlyOfi) ?? 0 : 0);
+      if (lines > total) {
+        showStepError({ ok: false, stepId: "scope", field: "monthlyAmount", message: "Abonament łączny jest mniejszy niż suma „w tym GI” i „w tym OFI” — popraw kwoty." });
+        return;
+      }
+    }
+    // R9: przegranej szansy nie wiążemy — jasna droga wyjścia zamiast zapisu, który i tak zostanie odrzucony.
+    if (leadLost) {
+      setError(`Szansa „${lead?.title}” jest przegrana — zlecenia nie można z nią powiązać. Wznów szansę na jej karcie albo zapisz zlecenie bez powiązania z szansą (przyciski w podsumowaniu).`);
+      return;
+    }
+    setError(null);
+    setFieldError(null);
+    setErrorLeadLink(false);
+    setErrorOrder(null);
+
+    const payload = buildPayload();
+
     setLoading(true);
     try {
-      const res = await createOrder(payload);
-      clearDraft();
+      let orderId: number | null = null;
+      let orderNumber = "";
+      let objectId: number | null = null;
+      let warns: string[] = [];
+      let leadOutcome: { id: number; title: string; won: boolean; reason: string | null } | null = null;
+      /** R4 (b): powód, dla którego wygrana nie przeszła, a zlecenie poszło starą ścieżką. */
+      let fallbackReason: string | null = null;
+      if (lead && winTarget.ok) {
+        // A4: wspólna ścieżka wygranej z danymi formularza (bez własnych reguł — bramki i transakcja są tam).
+        try {
+          const res = await leadsApi.win(lead.id, buildWinBody(payload));
+          orderId = res.data?.orderId ?? null;
+          orderNumber = res.data?.orderNumber ?? "";
+          objectId = res.data?.objectId ?? null;
+          warns = warningsOf(res.data);
+          leadOutcome = { id: lead.id, title: lead.title, won: true, reason: null };
+        } catch (err) {
+          const r = classifyWinError(err);
+          if (r.kind !== "blocked") throw err;
+          // R4 (b): odmowa, która nie jest błędem danych formularza — zapis jak przed A4 (`POST /orders` z `leadId`).
+          fallbackReason = r.message;
+          setWinCheck({ state: "blocked", message: r.message });
+        }
+      }
+      if (orderId == null && !orderNumber) {
+        const res = await createOrder(payload);
+        orderId = res.data?.id ?? null;
+        orderNumber = res.data?.orderNumber ?? "";
+        objectId = res.data?.objectId ?? null;
+        warns = warningsOf(res.data);
+        if (lead) {
+          leadOutcome = {
+            id: lead.id,
+            title: lead.title,
+            won: false,
+            reason: fallbackReason ?? (winTarget.ok ? null : winTarget.reason),
+          };
+        }
+      }
+      // A3: po udanym zapisie czyścimy CAŁY stan (pola, tryb, obiekt, szansa) i `?leadId=` z adresu.
+      resetFormState();
       onCreated?.();
       /*
-       * Zlecenie z szansy wraca NA KARTĘ ZLECENIA: handlowiec przyszedł tu
-       * z lejka po konkretny dokument i chce zobaczyć jego numer, powiązania
-       * i przyciski maila, a nie pusty kreator „dodaj kolejne".
+       * Zlecenie z szansy, która została WYGRANA, wraca NA KARTĘ ZLECENIA: handlowiec przyszedł tu z lejka po
+       * konkretny dokument. R9 (ADV3-3): z ostrzeżeniami zostajemy na ekranie potwierdzenia (z „Otwórz zlecenie”).
+       * A4: szansa NIE zamknięta — ekran potwierdzenia mówi dlaczego i prowadzi do karty szansy.
        */
-      const warns = warningsOf(res.data);
-      // R9 (ADV3-3): z ostrzeżeniami zostajemy na ekranie potwierdzenia (z „Otwórz zlecenie”) —
-      // przejście na kartę zlecenia zgubiłoby je, zanim ktoś je przeczyta.
-      if (lead && res.data?.id && warns.length === 0) {
-        navigate(`/orders/${res.data.id}`);
+      if (leadOutcome?.won && orderId && warns.length === 0) {
+        navigate(`/orders/${orderId}`);
         return;
       }
       setCreatedWarnings(warns);
-      setCreatedNumber(res.data?.orderNumber ?? "");
-      setCreatedId(res.data?.id ?? null);
+      setCreatedNumber(orderNumber);
+      setCreatedId(orderId);
+      setCreatedObjectId(objectId);
+      setCreatedLead(leadOutcome);
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Wystąpił błąd podczas tworzenia zlecenia."
-      );
+      const message = err instanceof Error ? err.message : "Wystąpił błąd podczas tworzenia zlecenia.";
+      const code = apiErrorCode(err);
+      const body = apiErrorBody(err);
+      // H1: szansa ma już zlecenie (np. poprzednie „Wyślij” zapisało, a odpowiedź nie dotarła) — prowadzimy do niego.
+      if (code === "LEAD_HAS_ORDER" && typeof body?.orderId === "number") {
+        setErrorOrder({ id: body.orderId, number: typeof body.orderNumber === "string" ? body.orderNumber : null });
+        setError(`${(err as { rawMessage?: string })?.rawMessage ?? message}. Jeśli to Twoje poprzednie wysłanie — zlecenie jest zapisane.`);
+        return;
+      }
+      // R9: szansa przegrana / w koszu (zmieniona w międzyczasie) — komunikat serwera ma drogę wyjścia.
+      if (code === "LEAD_LOST" || code === "LEAD_DELETED") {
+        if (code === "LEAD_LOST") setLeadStage("przegrany");
+        setError((err as { rawMessage?: string })?.rawMessage ?? message);
+        return;
+      }
+      // A9/U3: błąd serwera przypisany do pola → przejście do jego kroku i podświetlenie.
+      const field = fieldFromServerError((err as { rawMessage?: string })?.rawMessage ?? message, apiErrorMissing(err));
+      const missing = apiErrorMissing(err);
+      let msg = message;
+      if (code === "WIN_MISSING") {
+        // R4 (a): braki wygranej w polach formularza — przy polach, z wyborem „Zapisz bez zamykania szansy”.
+        const fields = winFieldsOf(missing);
+        setWinCheck({ state: "data", message: (err as { rawMessage?: string })?.rawMessage ?? message, fields });
+        msg = `${message}. Uzupełnij pola (zaznaczone w krokach) albo w podsumowaniu wybierz „Zapisz zlecenie bez zamykania szansy”.`;
+      }
+      const stepId = field ? FIELD_STEP[field] : undefined;
+      if (field && stepId && wizard.visibleSteps.some((st) => st.id === stepId)) {
+        showStepError({ ok: false, field, stepId, message: msg });
+      } else {
+        setError(msg);
+      }
+      // Braki z wcześniejszych etapów szansy (bramka wygranej) uzupełnia się na karcie szansy.
+      setErrorLeadLink(!!lead && missing.some((m) => !(m in FIELD_STEP)));
     } finally {
       setLoading(false);
+    }
+  };
+
+  /** A4: payload formularza → body `POST /leads/:id/win` (te same nazwy pól; puste = jawnie puste). */
+  const buildWinBody = (p: OrderInput): LeadWinInput => {
+    const today = new Date();
+    const todayIso = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+    const body: Partial<LeadWinInput> & Record<string, unknown> = {
+      requesterName: p.requesterName,
+      requesterPhone: p.requesterPhone,
+      requesterEmail: p.requesterEmail,
+      payerName: p.payerName,
+      payerNip: p.payerNip,
+      payerInvoiceEmail: form.payerInvoiceEmail,
+      objectName: p.objectName,
+      ...(expanding ? {} : { objectKind: form.objectKind, objectAddress: form.objectAddress, objectCity: form.objectCity, objectLocationUrl: form.objectLocationUrl }),
+      contactPerson: p.contactPerson,
+      contactPhone: p.contactPhone,
+      contactEmail: form.contactEmail,
+      isCameraInstallation: p.isCameraInstallation ?? false,
+      cameraCount: p.cameraCount ?? null,
+      megaphoneCount: p.megaphoneCount ?? null,
+      internetIncluded: p.internetIncluded ?? false,
+      interventionGroup: p.interventionGroup ?? false,
+      videoReception: p.videoReception ?? false,
+      vtoolsOfferNumber: form.vtoolsOfferNumber,
+      monthlyAmount: p.monthlyAmount ?? null,
+      monthlyGi: p.monthlyGi ?? null,
+      monthlyOfi: p.monthlyOfi ?? null,
+      contractLengthMonths: p.contractLengthMonths ?? null,
+      rentalAmount: p.rentalAmount ?? null,
+      rentalLengthMonths: p.rentalLengthMonths ?? null,
+      invoiceIssuer: form.invoiceIssuer,
+      // Rozszerzenie: „puste = od dziś” (jak przy `POST /orders`) — wygrana wymaga jawnej daty.
+      serviceStartDate: form.serviceStartDate || (expanding ? todayIso : ""),
+      installationStartDate: form.isCameraInstallation ? form.installationStartDate : "",
+      notes: form.notes,
+      objectServices: (p.objectServices ?? []) as LeadWinInput["objectServices"],
+      ...(expanding ? {} : { objectInstallationType: p.objectInstallationType === "takeover" ? "takeover" : "new" }),
+      ...(p.createContractor
+        ? {
+            contractorAddress: p.contractorAddress ?? "",
+            contractorCity: p.contractorCity ?? "",
+            contractorPostalCode: p.contractorPostalCode ?? "",
+            contractorEmail: p.contractorEmail ?? "",
+          }
+        : {}),
+    };
+    // R3: wygrana z ofertą WYBRANĄ w formularzu (domyślnie ta, którą wskazuje szansa); bez oferty — „bez oferty”.
+    return (selectedOfferId != null ? { ...body, offerId: selectedOfferId } : { ...body, noOffer: true }) as LeadWinInput;
+  };
+
+  /** U10: podgląd maila do klienta z ekranu potwierdzenia (ten sam dialog co ikona na liście zleceń). */
+  const openMailPreview = async () => {
+    if (createdId == null) return;
+    setMailLoading(true);
+    try {
+      const res = await getOrder(createdId);
+      if (res.data) setMailOrder(res.data);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Nie udało się wczytać zlecenia do podglądu maila.");
+    } finally {
+      setMailLoading(false);
     }
   };
 
@@ -1002,6 +1873,40 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
               Zlecenie zostało zapisane i pojawi się na liście zleceń.
             </p>
           </div>
+          {createdLead && (
+            <div
+              className={`w-full rounded-md border px-3 py-2 text-left text-sm ${
+                createdLead.won ? "border-green-200 bg-green-50 text-green-900" : "border-amber-300 bg-amber-50 text-amber-900"
+              }`}
+              data-testid="order-created-lead"
+            >
+              {createdLead.won ? (
+                <p className="flex items-start gap-2">
+                  <Trophy className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>
+                    Szansa{" "}
+                    <Link to={`/handlowy/leady/${createdLead.id}`} className="font-semibold underline underline-offset-2">
+                      {createdLead.title}
+                    </Link>{" "}
+                    oznaczona jako <strong>wygrana</strong> — oferta zaakceptowana, pozostałe zamknięte.
+                  </span>
+                </p>
+              ) : (
+                <p className="flex items-start gap-2">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>
+                    Zlecenie powiązano z szansą{" "}
+                    <Link to={`/handlowy/leady/${createdLead.id}`} className="font-semibold underline underline-offset-2">
+                      {createdLead.title}
+                    </Link>
+                    , ale <strong>szansa nie zmieniła etapu</strong>
+                    {createdLead.reason ? ` (${createdLead.reason})` : ""}. Jeśli sprzedaż jest domknięta, oznacz ją na
+                    karcie szansy.
+                  </span>
+                </p>
+              )}
+            </div>
+          )}
           <WarningsList
             warnings={createdWarnings}
             title="Zlecenie zapisane — sprawdź przed dalszą pracą:"
@@ -1015,12 +1920,67 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                 Otwórz zlecenie
               </Button>
             )}
+            {createdObjectId !== null && canView("objects") && (
+              <Button variant="outline" onClick={() => navigate(`/objects/${createdObjectId}`)} data-testid="order-created-object">
+                <Building2 className="mr-2 h-4 w-4" />
+                Otwórz obiekt
+              </Button>
+            )}
+            {createdId !== null && (
+              <Button variant="outline" onClick={() => void openMailPreview()} disabled={mailLoading} data-testid="order-created-mail">
+                <Mail className="mr-2 h-4 w-4" />
+                {mailLoading ? "Wczytuję…" : "Podgląd maila do klienta"}
+              </Button>
+            )}
             <Button
               onClick={resetForm}
               className="bg-indigo-600 hover:bg-indigo-700 text-white"
             >
               <Plus className="mr-2 h-4 w-4" />
               Dodaj kolejne zlecenie
+            </Button>
+          </div>
+          {error && <p className="text-sm text-red-600">{error}</p>}
+          <OrderMailPreviewDialog
+            order={mailOrder}
+            open={mailOrder !== null}
+            onClose={() => setMailOrder(null)}
+            canSend={canEdit("orders")}
+          />
+        </CardContent>
+      </Card>
+    );
+  }
+
+  // A2: szkic z innego kontekstu — pytanie, zanim cokolwiek się zmiesza.
+  if (draftConflict) {
+    return (
+      <Card>
+        <CardContent className="space-y-4 p-6" data-testid="intake-draft-conflict">
+          <div className="flex items-start gap-3 rounded-md border border-amber-300 bg-amber-50 px-4 py-3 text-amber-900">
+            <AlertCircle className="mt-0.5 h-5 w-5 shrink-0" />
+            <div className="space-y-1">
+              <p className="font-semibold">Masz niedokończony szkic dla {draftConflict.label} — wczytać czy zacząć od nowa?</p>
+              <p className="text-sm">
+                {draftConflict.fromPicker
+                  ? "Wybrałeś inną szansę, a formularz jest wypełniony danymi poprzedniej — nie mieszamy danych dwóch klientów."
+                  : draftConflict.targetLeadId != null
+                    ? "Otwierasz formularz dla innej szansy. Szkic jej nie dotyczy — nie mieszamy danych dwóch klientów."
+                    : "Otwierasz formularz bez szansy, a szkic dotyczy innego zlecenia."}{" "}
+                {draftConflict.fromPicker
+                  ? "„Zacznij od nowa” usuwa wpisane dane i wczytuje wybraną szansę."
+                  : "„Wczytaj szkic” wraca do szkicu (bez danych z innej szansy), „Zacznij od nowa” usuwa szkic."}
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" onClick={keepDraft} data-testid="intake-draft-keep">
+              {draftConflict.fromPicker
+                ? "Zostań przy wpisanych danych"
+                : `Wczytaj szkic${draftConflict.other?.leadId != null ? ` (szansa „${draftConflict.other.leadTitle ?? `#${draftConflict.other.leadId}`}”)` : ""}`}
+            </Button>
+            <Button onClick={startFresh} className="bg-indigo-600 text-white hover:bg-indigo-700" data-testid="intake-draft-fresh">
+              Zacznij od nowa
             </Button>
           </div>
         </CardContent>
@@ -1031,9 +1991,160 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
   const { currentStep, stepIndex, totalSteps, isFirst, isLast } = wizard;
   const progress = ((stepIndex + 1) / totalSteps) * 100;
 
+  /** U2: wiersze podsumowania (etykieta, wartość) per krok — tylko kroki widoczne w tym przebiegu. */
+  const yn = (b: boolean) => (b ? "Tak" : "Nie");
+  const zl = (t: string) => {
+    const n = num(t);
+    return n == null ? "" : formatCurrency(n);
+  };
+  const plDate = (iso: string) => (/^\d{4}-\d{2}-\d{2}$/.test(iso) ? `${iso.slice(8, 10)}.${iso.slice(5, 7)}.${iso.slice(0, 4)}` : iso);
+  const summaryGroups: { step: OrderIntakeStep["id"]; title: string; rows: [string, string][] }[] = [
+    { step: "requester" as const, title: "Osoba zlecająca", rows: [["Osoba", form.requesterName], ["Telefon", form.requesterPhone], ["Email", form.requesterEmail]] as [string, string][] },
+    {
+      step: "payer" as const,
+      title: "Płatnik",
+      rows: [
+        ["Nazwa", expanding ? expandObj?.contractorName ?? "" : form.payerName],
+        ["NIP", expanding ? expandObj?.contractorNip ?? "" : form.payerNip],
+        ["Mail do faktur", form.payerInvoiceEmail],
+        ["Faktury wystawia", form.invoiceIssuer],
+      ] as [string, string][],
+    },
+    {
+      step: "questions" as const,
+      title: "Pytania",
+      rows: [
+        ["Montaż", yn(form.isCameraInstallation)],
+        ["Internet", yn(form.internetIncluded)],
+        ["Grupa interwencyjna", yn(form.interventionGroup)],
+        ["Wideo recepcja", yn(form.videoReception)],
+      ] as [string, string][],
+    },
+    {
+      step: (expanding ? "location" : "object") as OrderIntakeStep["id"],
+      title: "Obiekt",
+      rows: [
+        ["Nazwa", expanding ? expandObj?.name ?? "" : form.objectName],
+        ["Adres", expanding ? [expandObj?.address, expandObj?.city].filter(Boolean).join(", ") : [form.objectAddress, form.objectCity].filter(Boolean).join(", ")],
+        ...(expanding
+          ? []
+          : ([
+              ["Pinezka", form.objectLocationUrl ? "ustawiona" : ""],
+              ["Rodzaj", form.objectKind],
+              ["Typ instalacji", installationTypeLabels[form.objectInstallationType] ?? form.objectInstallationType],
+            ] as [string, string][])),
+        ["Kontakt na miejscu", [form.contactPerson, form.contactPhone, form.contactEmail].filter(Boolean).join(" · ")],
+      ] as [string, string][],
+    },
+    {
+      step: "scope" as const,
+      title: "Zakres i warunki",
+      rows: [
+        ["Nr oferty V-Tools", form.vtoolsOfferNumber],
+        ["Kamery / megafony", [form.cameraCount, form.megaphoneCount].map((v) => v.trim() || "—").join(" / ")],
+        [expanding ? "Abonament łącznie po zmianie" : "Abonament", zl(form.monthlyAmount)],
+        ...(hasGiLine && monthlyGi.trim() ? ([["w tym GI", zl(monthlyGi)]] as [string, string][]) : []),
+        ...(hasOfiLine && monthlyOfi.trim() ? ([["w tym OFI", zl(monthlyOfi)]] as [string, string][]) : []),
+        ["Dzierżawa", form.rentalAmount.trim() ? `${zl(form.rentalAmount)}${form.rentalLengthMonths.trim() ? ` · ${form.rentalLengthMonths} mies.` : ""}` : ""],
+        ["Kontrakt", form.contractLengthMonths.trim() ? `${form.contractLengthMonths} mies.` : ""],
+        [
+          "Usługi",
+          (expanding ? scope.targetKeys.map((k) => objectServiceLabels[k] ?? String(k)) : form.objectServices.map((sv) => `${objectServiceLabels[sv.service] ?? sv.service} od ${plDate(sv.startDate)}${sv.endDate ? ` do ${plDate(sv.endDate)}` : ""}`)).join(", "),
+        ],
+      ] as [string, string][],
+    },
+    {
+      step: "terms" as const,
+      title: "Terminy i uwagi",
+      rows: [
+        ...(form.isCameraInstallation ? ([["Montaż od", plDate(form.installationStartDate)]] as [string, string][]) : []),
+        [expanding ? "Data zmiany" : "Start usługi", plDate(form.serviceStartDate) || (expanding ? "od dziś" : "")],
+        ["Uwagi", form.notes.length > 200 ? `${form.notes.slice(0, 200)}…` : form.notes],
+      ] as [string, string][],
+    },
+  ];
+
+  /** R3: wybór oferty, wg której jest zlecenie (krok „Zakres” i podsumowanie). */
+  const offerChoiceEl = offerChoice ? (
+    <div className="space-y-2 rounded-md border border-indigo-200 bg-indigo-50/60 p-3" data-testid="intake-offer-choice">
+      <Label htmlFor="intake-offer-select" className="text-slate-700">
+        Zlecenie wg oferty
+      </Label>
+      <select
+        id="intake-offer-select"
+        className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm"
+        value={offerSwap?.id ?? selectedOfferId ?? ""}
+        disabled={offerSwapBusy}
+        onChange={(e) => {
+          const id = Number(e.target.value);
+          const o = leadOffers.find((x) => x.id === id) ?? null;
+          setOfferSwap(o && o.id !== selectedOfferId ? o : null);
+        }}
+        data-testid="intake-offer-select"
+      >
+        {selectedOfferId == null && <option value="">— wybierz ofertę —</option>}
+        {leadOffers.map((o) => (
+          <option key={o.id} value={o.id}>
+            {o.label}
+            {o.monthlyNet ? ` · abonament ${formatCurrency(o.monthlyNet)}` : ""}
+            {o.oneTimeNet ? ` · jednorazowo ${formatCurrency(o.oneTimeNet)}` : ""}
+            {o.contractMonths ? ` · ${o.contractMonths} mies.` : ""}
+          </option>
+        ))}
+      </select>
+      {offerSwap ? (
+        <div className="space-y-2 text-sm text-slate-800" data-testid="intake-offer-swap">
+          <p>Podmienić kwoty na wartości z oferty {offerSwap.label}? (abonament, kamery, długość umowy, dzierżawa, nr V-Tools i linia „Z oferty …” w uwagach)</p>
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" size="sm" onClick={() => void applyOfferSwap(true)} disabled={offerSwapBusy} className="bg-indigo-600 text-white hover:bg-indigo-700" data-testid="intake-offer-swap-yes">
+              {offerSwapBusy ? "Wczytuję…" : "Podmień kwoty"}
+            </Button>
+            <Button type="button" size="sm" variant="outline" onClick={() => void applyOfferSwap(false)} disabled={offerSwapBusy} data-testid="intake-offer-swap-keep">
+              Zostaw moje kwoty
+            </Button>
+            <Button type="button" size="sm" variant="ghost" onClick={() => setOfferSwap(null)} disabled={offerSwapBusy}>
+              Anuluj
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <p className="text-xs text-slate-600">
+          Szansa ma {leadOffers.length} oferty do wyboru. Wygrana zaakceptuje wybraną, a pozostałe zostaną oznaczone jako
+          odrzucone.
+        </p>
+      )}
+    </div>
+  ) : null;
+
+  /** R9: szansa przegrana — droga wyjścia zamiast zapisu, który backend odrzuci. */
+  const leadLostEl = leadLost && lead ? (
+    <div className="space-y-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900" data-testid="intake-lead-lost">
+      <p>
+        Szansa „{lead.title}” jest <strong>przegrana</strong> — zlecenia nie można z nią powiązać. Jeśli klient wrócił,
+        wznów szansę na jej karcie („Wznów”) i otwórz formularz ponownie; jeśli to inne zlecenie — zapisz je bez powiązania.
+      </p>
+      <div className="flex flex-wrap gap-2">
+        <Button type="button" size="sm" variant="outline" onClick={() => navigate(`/handlowy/leady/${lead.id}`)} data-testid="intake-lead-lost-open">
+          <Handshake className="mr-2 h-4 w-4" />
+          Wznów szansę (karta szansy)
+        </Button>
+        <Button type="button" size="sm" variant="outline" onClick={() => { unlinkLead(); setError(null); }} data-testid="intake-lead-lost-unlink">
+          Zapisz bez powiązania z szansą
+        </Button>
+      </div>
+    </div>
+  ) : null;
+
   return (
     <Card>
       <CardContent className="p-6">
+        {/* U1 (ankieta 2026-11-28): co to za formularz i co się stanie po wysłaniu. */}
+        <p className="mb-4 text-sm text-slate-600" data-testid="intake-intro">
+          Ankieta przyjęcia zlecenia: przejdź kroki, sprawdź podsumowanie i wyślij. Zapis zakłada zlecenie (status „Nowe”)
+          {expanding ? " na obiekcie z kartoteki" : ", a w razie potrzeby kontrahenta i obiekt w kartotece"} — usługi
+          i kwoty obiektu zmieniają się dopiero po „Wprowadź do kartoteki” na karcie zlecenia. Szkic zapisuje się sam na tym
+          urządzeniu.
+        </p>
         {/* Pochodzenie zlecenia — widoczne w KAŻDYM kroku, bo decyduje o tym,
             skąd wzięły się wypełnione pola i dokąd wróci zapis. */}
         {lead && (
@@ -1055,6 +2166,23 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
             {leadNotice && (
               <span className="w-full text-xs font-medium text-amber-700">{leadNotice}</span>
             )}
+            {leadOffer && (
+              <span className="w-full text-xs text-indigo-800" data-testid="zlecenie-lead-offer">
+                {offerChoice ? "Zlecenie wg oferty (do zmiany w kroku „Zakres”): " : "Kwoty i warunki z oferty: "}
+                <strong>{leadOffer.label}</strong>
+                {leadOffer.monthlyNet ? ` · abonament ${formatCurrency(leadOffer.monthlyNet)}` : ""}
+                {leadOffer.oneTimeNet ? ` · jednorazowo ${formatCurrency(leadOffer.oneTimeNet)}` : ""}
+              </span>
+            )}
+            {!leadNotice && !leadLost && (
+              <span className="w-full text-xs text-indigo-800" data-testid="zlecenie-lead-win">
+                {winTarget.ok
+                  ? winCheck.state === "data"
+                    ? "Wysłanie zamknie szansę jako wygraną po uzupełnieniu braków (lista w podsumowaniu) — albo zapiszesz zlecenie bez zamykania szansy."
+                    : "Wysłanie zamknie szansę jako wygraną (oferta zaakceptowana, pozostałe zamknięte)."
+                  : `Wysłanie NIE zmieni etapu szansy${"reason" in winTarget && winTarget.reason ? ` — ${winTarget.reason}` : ""}.`}
+              </span>
+            )}
             {leadObjectDropped && !expanding && (
               <span className="w-full text-xs text-indigo-800" data-testid="zlecenie-lead-object-dropped">
                 Szansa wskazuje obiekt „{leadObjectDropped.name}” — przełączono na „Nowy obiekt”, więc zapis założy NOWY
@@ -1069,6 +2197,7 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
             )}
           </div>
         )}
+        {leadLostEl && <div className="mb-4">{leadLostEl}</div>}
 
         {/* Ekipa F: co przyjmujemy — nowy obiekt czy rozszerzenie usługi na obiekcie z kartoteki. */}
         <div className="mb-4 space-y-3" data-testid="intake-mode">
@@ -1157,6 +2286,13 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                           : ""}
                       </p>
                     )
+                  ) : leadObjectAmounts && expandObj.id === leadObjectId ? (
+                    <p className="text-xs text-slate-700" data-testid="intake-object-amounts-lead">
+                      Obecnie (z szansy): abonament <strong>{formatCurrency(leadObjectAmounts.monthlyTotal ?? 0)}</strong>
+                      {leadObjectAmounts.monthlyGi ? ` (GI ${formatCurrency(leadObjectAmounts.monthlyGi)})` : ""}
+                      {leadObjectAmounts.monthlyRental ? ` · dzierżawa ${formatCurrency(leadObjectAmounts.monthlyRental)}` : ""}
+                      {leadObjectAmounts.cameraCount != null ? ` · kamery ${leadObjectAmounts.cameraCount}` : ""}
+                    </p>
                   ) : (
                     <p className="text-xs text-slate-500" data-testid="intake-object-amounts-hidden">
                       Kwot obiektu nie pokazujemy bez dostępu do kartoteki Obiektów — zmianę kwot zobaczysz na karcie
@@ -1365,8 +2501,24 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
           {error && (
             <Alert variant="destructive">
               <AlertCircle className="h-4 w-4" />
-              <AlertDescription>{error}</AlertDescription>
+              <AlertDescription>
+                {error}
+                {errorOrder && (
+                  <span className="mt-2 block">
+                    <Button type="button" size="sm" variant="outline" onClick={() => navigate(`/orders/${errorOrder.id}`)} data-testid="intake-error-open-order">
+                      <ExternalLink className="mr-2 h-4 w-4" />
+                      Otwórz zlecenie {errorOrder.number ?? ""}
+                    </Button>
+                  </span>
+                )}
+              </AlertDescription>
             </Alert>
+          )}
+          {/* R4: braki wygranej z tego kroku (po próbie w podsumowaniu) — nie blokują „Dalej”. */}
+          {currentStep.id !== "summary" && winMissingInStep(currentStep.id).length > 0 && (
+            <p className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900" data-testid="intake-win-missing-step">
+              Żeby wysłanie zamknęło szansę jako wygraną, uzupełnij tu: {winMissingInStep(currentStep.id).map((f) => f.label).join(", ")}.
+            </p>
           )}
 
           {/* Step 1: Osoba zlecająca */}
@@ -1384,18 +2536,9 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                     value={lead}
                     includeClosed
                     placeholder="Szukaj szansy sprzedaży…"
-                    onPick={(picked) => void loadPrefill(picked.id)}
-                    onClear={() => {
-                      // Odpięcie szansy NIE czyści pól: to, co już wpisane,
-                      // jest teraz treścią zlecenia, a nie kopią szansy.
-                      setLead(null);
-                      setLeadContractorId(null);
-                      setLeadObjectId(null);
-                      setLeadSalespersonId(null);
-                      setLeadNotice(null);
-                      setLeadKind(null);
-                      setLeadObjectDropped(null);
-                    }}
+                    onPick={(picked) => pickLead(picked)}
+                    // Odpięcie szansy NIE czyści pól: to, co już wpisane, jest teraz treścią zlecenia bez szansy.
+                    onClear={unlinkLead}
                   />
                   <p className="text-xs text-slate-500">
                     Uzupełni tylko puste pola formularza; po zapisie szansa dostanie
@@ -1411,10 +2554,12 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                   </Label>
                   <Input
                     id="requesterName"
+                    aria-invalid={fieldError?.field === "requesterName" || undefined}
                     value={form.requesterName}
                     onChange={handleInput("requesterName")}
-                    className={inputCls}
+                    className={inputCls + errCls("requesterName")}
                   />
+                  {fieldMsgEl("requesterName")}
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="requesterPhone" className="text-slate-700">
@@ -1424,12 +2569,14 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                     <Phone className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                     <Input
                       id="requesterPhone"
+                      aria-invalid={fieldError?.field === "requesterPhone" || undefined}
                       type="tel"
                       value={form.requesterPhone}
                       onChange={handleInput("requesterPhone")}
-                      className={`pl-10 ${inputCls}`}
+                      className={`pl-10 ${inputCls}${errCls("requesterPhone")}`}
                     />
                   </div>
+                    {fieldMsgEl("requesterPhone")}
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="requesterEmail" className="text-slate-700">
@@ -1439,12 +2586,14 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                     <Mail className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                     <Input
                       id="requesterEmail"
+                      aria-invalid={fieldError?.field === "requesterEmail" || undefined}
                       type="email"
                       value={form.requesterEmail}
                       onChange={handleInput("requesterEmail")}
-                      className={`pl-10 ${inputCls}`}
+                      className={`pl-10 ${inputCls}${errCls("requesterEmail")}`}
                     />
                   </div>
+                    {fieldMsgEl("requesterEmail")}
                 </div>
               </div>
             </section>
@@ -1478,12 +2627,31 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                   setExistingPayer({ id: contractor.id, name: contractor.name, nip: contractor.nip });
                   set("payerName", contractor.name);
                 }}
-                onCompanyFound={(company) => {
+                onCompanyFound={(company: CompanyData) => {
                   if (company.name) set("payerName", company.name);
+                  // A8: adres siedziby z wykazu VAT trafi do NOWEGO kontrahenta (dotąd ginął).
+                  setRegistry({
+                    nip: normalizeNIP(company.nip || form.payerNip),
+                    address: company.address ?? "",
+                    city: company.city ?? "",
+                    postalCode: company.postalCode ?? "",
+                    source: "vat",
+                  });
                 }}
                 label="NIP Płatnika"
                 id="payerNip"
               />
+              {registry &&
+                normalizeNIP(registry.nip) === normalizeNIP(form.payerNip) &&
+                leadContractorId === null &&
+                !(existingPayer && normalizeNIP(existingPayer.nip) === normalizeNIP(form.payerNip)) &&
+                (registry.address || registry.city) && (
+                  <p className="text-xs text-slate-600 md:max-w-md" data-testid="intake-payer-registry">
+                    {registry.source === "lead" ? "Siedziba z danych klienta w szansie" : "Siedziba z wykazu VAT"}:{" "}
+                    {[registry.address, [registry.postalCode, registry.city].filter(Boolean).join(" ")].filter(Boolean).join(", ")}{" "}
+                    — zapiszemy ją u nowego kontrahenta razem z mailem do faktur.
+                  </p>
+                )}
               {leadContractorId === null &&
                 existingPayer &&
                 normalizeNIP(existingPayer.nip) === normalizeNIP(form.payerNip) && (
@@ -1510,10 +2678,12 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                 </Label>
                 <Input
                   id="payerName"
+                  aria-invalid={fieldError?.field === "payerName" || undefined}
                   value={form.payerName}
                   onChange={handleInput("payerName")}
-                  className={inputCls}
+                  className={inputCls + errCls("payerName")}
                 />
+                {fieldMsgEl("payerName")}
               </div>
               </>)}
               <div className="space-y-2 md:max-w-md">
@@ -1522,12 +2692,14 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                 </Label>
                 <Input
                   id="payerInvoiceEmail"
+                  aria-invalid={fieldError?.field === "payerInvoiceEmail" || undefined}
                   type="email"
                   value={form.payerInvoiceEmail}
                   onChange={handleInput("payerInvoiceEmail")}
                   placeholder="faktury@firma.pl"
-                  className={inputCls}
+                  className={inputCls + errCls("payerInvoiceEmail")}
                 />
+                {fieldMsgEl("payerInvoiceEmail")}
               </div>
               <div className="space-y-2 md:max-w-md">
                 <Label htmlFor="invoiceIssuer" className="text-slate-700">
@@ -1609,16 +2781,51 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
           {currentStep.id === "location" && !expanding && (
             <section className="space-y-4">
               <SectionHeader icon={MapPin}>Lokalizacja obiektu</SectionHeader>
+              {/* A14/U4: jak postawić pinezkę — wyszukiwarka, link albo klik na mapie. */}
+              <p className="text-sm text-slate-600" data-testid="intake-location-help">
+                Wpisz adres i wybierz podpowiedź (albo Enter), wklej link z Google Maps lub współrzędne — albo kliknij miejsce
+                obiektu na mapie. Pinezka jest wymagana; adres i miejscowość poprawisz w następnym kroku.
+              </p>
               <LocationPicker
                 variant="light"
                 value={form.objectLocationUrl}
                 initialAddress={form.objectAddress}
                 onChange={(url) => set("objectLocationUrl", url)}
                 onAddress={(address, city) => {
-                  set("objectAddress", address);
-                  set("objectCity", city);
+                  // A6: adres z pinezki wypełnia tylko PUSTE pola — wpisany ręcznie nie znika bez pytania.
+                  const curA = form.objectAddress.trim();
+                  const curC = form.objectCity.trim();
+                  if ((!curA || curA === address) && (!curC || curC === city)) {
+                    setForm((prev) => ({ ...prev, objectAddress: address || prev.objectAddress, objectCity: city || prev.objectCity }));
+                    setGeoAddress(null);
+                  } else {
+                    setGeoAddress({ address, city });
+                  }
                 }}
               />
+              {fieldMsgEl("objectLocationUrl")}
+              {geoAddress && (
+                <div className="flex flex-wrap items-center gap-2 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-sm" data-testid="intake-geo-address">
+                  <span>
+                    Adres z pinezki: <strong>{[geoAddress.address, geoAddress.city].filter(Boolean).join(", ")}</strong> — w formularzu
+                    jest „{[form.objectAddress, form.objectCity].filter(Boolean).join(", ")}”.
+                  </span>
+                  <button
+                    type="button"
+                    className="text-xs font-medium text-indigo-600 underline"
+                    onClick={() => {
+                      setForm((prev) => ({ ...prev, objectAddress: geoAddress.address, objectCity: geoAddress.city }));
+                      setGeoAddress(null);
+                    }}
+                    data-testid="intake-geo-address-use"
+                  >
+                    Użyj adresu z mapy
+                  </button>
+                  <button type="button" className="text-xs text-slate-500 underline" onClick={() => setGeoAddress(null)}>
+                    Zostaw mój
+                  </button>
+                </div>
+              )}
             </section>
           )}
 
@@ -1634,11 +2841,13 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                   </Label>
                   <Input
                     id="objectName"
+                    aria-invalid={fieldError?.field === "objectName" || undefined}
                     value={expanding ? expandObj?.name ?? "" : form.objectName}
                     onChange={handleInput("objectName")}
                     readOnly={expanding}
-                    className={expanding ? `${inputCls} bg-slate-100 text-slate-600` : inputCls}
+                    className={(expanding ? `${inputCls} bg-slate-100 text-slate-600` : inputCls) + errCls("objectName")}
                   />
+                  {fieldMsgEl("objectName")}
                   {expanding && <p className="text-xs text-slate-500">Nazwa z kartoteki obiektu (tylko do odczytu).</p>}
                 </div>
                 {!expanding && (
@@ -1663,6 +2872,58 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                   </Select>
                 </div>
                 )}
+                {!expanding && (
+                  <>
+                    {/* A6: adres i miejscowość edytowalne (dotąd tylko z pinezki, bez możliwości poprawki). */}
+                    <div className="space-y-2">
+                      <Label htmlFor="objectAddress" className="text-slate-700">
+                        Adres (ulica i numer)
+                      </Label>
+                      <Input
+                        id="objectAddress"
+                        aria-invalid={fieldError?.field === "objectAddress" || undefined}
+                        value={form.objectAddress}
+                        onChange={handleInput("objectAddress")}
+                        placeholder="np. ul. Długa 5"
+                        className={inputCls + errCls("objectAddress")}
+                        data-testid="intake-object-address"
+                      />
+                      {fieldMsgEl("objectAddress")}
+                    </div>
+                    <div className="space-y-2">
+                      <Label htmlFor="objectCity" className="text-slate-700">
+                        Miejscowość
+                      </Label>
+                      <Input
+                        id="objectCity"
+                        aria-invalid={fieldError?.field === "objectCity" || undefined}
+                        value={form.objectCity}
+                        onChange={handleInput("objectCity")}
+                        className={inputCls + errCls("objectCity")}
+                        data-testid="intake-object-city"
+                      />
+                      {fieldMsgEl("objectCity")}
+                    </div>
+                    {/* A13: typ instalacji — dotąd zawsze „nowa”. */}
+                    <div className="space-y-2">
+                      <Label htmlFor="objectInstallationType" className="text-slate-700">
+                        Typ instalacji
+                      </Label>
+                      <Select
+                        value={form.objectInstallationType === "takeover" ? "takeover" : "new"}
+                        onValueChange={(value) => set("objectInstallationType", value)}
+                      >
+                        <SelectTrigger id="objectInstallationType" className="bg-white border-slate-300" data-testid="intake-installation-type">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="new">{installationTypeLabels.new}</SelectItem>
+                          <SelectItem value="takeover">{installationTypeLabels.takeover} (instalacja po innej firmie)</SelectItem>
+                        </SelectContent>
+                      </Select>
+                    </div>
+                  </>
+                )}
               </div>
 
               <div className="pt-2">
@@ -1677,10 +2938,12 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                   </Label>
                   <Input
                     id="contactPerson"
+                    aria-invalid={fieldError?.field === "contactPerson" || undefined}
                     value={form.contactPerson}
                     onChange={handleInput("contactPerson")}
-                    className={inputCls}
+                    className={inputCls + errCls("contactPerson")}
                   />
+                  {fieldMsgEl("contactPerson")}
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="contactPhone" className="text-slate-700">
@@ -1690,12 +2953,14 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                     <Phone className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                     <Input
                       id="contactPhone"
+                      aria-invalid={fieldError?.field === "contactPhone" || undefined}
                       type="tel"
                       value={form.contactPhone}
                       onChange={handleInput("contactPhone")}
-                      className={`pl-10 ${inputCls}`}
+                      className={`pl-10 ${inputCls}${errCls("contactPhone")}`}
                     />
                   </div>
+                    {fieldMsgEl("contactPhone")}
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="contactEmail" className="text-slate-700">
@@ -1705,12 +2970,14 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                     <Mail className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
                     <Input
                       id="contactEmail"
+                      aria-invalid={fieldError?.field === "contactEmail" || undefined}
                       type="email"
                       value={form.contactEmail}
                       onChange={handleInput("contactEmail")}
-                      className={`pl-10 ${inputCls}`}
+                      className={`pl-10 ${inputCls}${errCls("contactEmail")}`}
                     />
                   </div>
+                    {fieldMsgEl("contactEmail")}
                 </div>
               </div>
             </section>
@@ -1727,10 +2994,12 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                 </Label>
                 <Input
                   id="vtoolsOfferNumber"
+                  aria-invalid={fieldError?.field === "vtoolsOfferNumber" || undefined}
                   value={form.vtoolsOfferNumber}
                   onChange={handleInput("vtoolsOfferNumber")}
-                  className={inputCls}
+                  className={inputCls + errCls("vtoolsOfferNumber")}
                 />
+                {fieldMsgEl("vtoolsOfferNumber")}
               </div>
             </section>
           )}
@@ -1741,20 +3010,23 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
               <SectionHeader icon={Wallet}>
                 Zakres i warunki usługi
               </SectionHeader>
+              {offerChoiceEl}
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                 <div className="space-y-2">
                   <Label htmlFor="cameraCount" className="text-slate-700">
                     <Camera className="mr-1 inline h-3 w-3" />
                     {expanding ? "Ilość kamer (łącznie po zmianie)" : "Ilość kamer"}
                   </Label>
-                  <Input
+                  <DecimalField
                     id="cameraCount"
-                    type="number"
-                    min="0"
+                    integer
+                    rules={COUNT_RULES}
+                    error={fieldMsg("cameraCount")}
                     value={form.cameraCount}
-                    onChange={(e) => {
+                    onChange={(v) => {
                       touchAmounts();
-                      setCameraCount(e.target.value);
+                      setFieldError((cur) => (cur?.field === "cameraCount" ? null : cur));
+                      setCameraCount(v);
                     }}
                     placeholder={
                       expanding && scope.linkedState.cameraCount != null
@@ -1768,18 +3040,20 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                       Łączna liczba kamer po zleceniu (puste = bez zmiany).
                     </p>
                   )}
+                  {winHint("cameraCount")}
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="megaphoneCount" className="text-slate-700">
                     <Megaphone className="mr-1 inline h-3 w-3" />
                     Ilość megafonów
                   </Label>
-                  <Input
+                  <DecimalField
                     id="megaphoneCount"
-                    type="number"
-                    min="0"
+                    integer
+                    rules={COUNT_RULES}
+                    error={fieldMsg("megaphoneCount")}
                     value={form.megaphoneCount}
-                    onChange={handleInput("megaphoneCount")}
+                    onChange={(v) => set("megaphoneCount", v)}
                     className={inputCls}
                   />
                 </div>
@@ -1787,21 +3061,29 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                   <Label htmlFor="monthlyAmount" className="text-slate-700">
                     {expanding ? "Abonament łącznie po zmianie (zł netto)" : "Abonament (zł netto)"}
                   </Label>
-                  <Input
+                  <DecimalField
                     id="monthlyAmount"
-                    type="number"
-                    step="0.01"
-                    min="0"
+                    rules={AMOUNT_RULES}
+                    error={fieldMsg("monthlyAmount")}
                     value={form.monthlyAmount}
-                    onChange={(e) => {
+                    onChange={(v) => {
                       touchAmounts();
-                      set("monthlyAmount", e.target.value);
+                      set("monthlyAmount", v);
                     }}
+                    placeholder="np. 1 234,56"
                     className={inputCls}
                   />
                   {expanding && (
                     <p className="text-xs text-slate-500" data-testid="intake-monthly-hint">
                       Nowa łączna kwota abonamentu obiektu (przyrost policzy system). Puste = kwota bez zmiany.
+                    </p>
+                  )}
+                  {winHint("monthlyAmount")}
+                  {/* R4 (b): odmowa wygranej (np. kwota inna niż w ofercie — zatwierdza biuro) widoczna przed „Wyślij”. */}
+                  {lead && winCheck.state === "blocked" && (
+                    <p className="text-xs text-amber-700" data-testid="intake-win-blocked-hint">
+                      Wygrana szansy z tymi warunkami nie przejdzie: {winCheck.message}. Zlecenie zapisze się bez zamykania
+                      szansy — albo wróć do wartości z oferty.
                     </p>
                   )}
                 </div>
@@ -1810,15 +3092,14 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                     <Label htmlFor="monthlyGi" className="text-slate-700">
                       w tym grupa interwencyjna (zł netto)
                     </Label>
-                    <Input
+                    <DecimalField
                       id="monthlyGi"
-                      type="number"
-                      step="0.01"
-                      min="0"
+                      rules={AMOUNT_RULES}
+                      error={fieldMsg("monthlyGi")}
                       value={monthlyGi}
-                      onChange={(e) => {
+                      onChange={(v) => {
                         touchAmounts();
-                        setMonthlyGi(e.target.value);
+                        setMonthlyGi(v);
                       }}
                       className={inputCls}
                       data-testid="intake-monthly-gi"
@@ -1836,15 +3117,14 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                     <Label htmlFor="monthlyOfi" className="text-slate-700">
                       w tym ochrona fizyczna (zł netto)
                     </Label>
-                    <Input
+                    <DecimalField
                       id="monthlyOfi"
-                      type="number"
-                      step="0.01"
-                      min="0"
+                      rules={AMOUNT_RULES}
+                      error={fieldMsg("monthlyOfi")}
                       value={monthlyOfi}
-                      onChange={(e) => {
+                      onChange={(v) => {
                         touchAmounts();
-                        setMonthlyOfi(e.target.value);
+                        setMonthlyOfi(v);
                       }}
                       className={inputCls}
                       data-testid="intake-monthly-ofi"
@@ -1855,15 +3135,14 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                   <Label htmlFor="rentalAmount" className="text-slate-700">
                     Dzierżawa (zł netto)
                   </Label>
-                  <Input
+                  <DecimalField
                     id="rentalAmount"
-                    type="number"
-                    step="0.01"
-                    min="0"
+                    rules={AMOUNT_RULES}
+                    error={fieldMsg("rentalAmount")}
                     value={form.rentalAmount}
-                    onChange={(e) => {
+                    onChange={(v) => {
                       touchAmounts();
-                      set("rentalAmount", e.target.value);
+                      set("rentalAmount", v);
                     }}
                     className={inputCls}
                   />
@@ -1872,29 +3151,48 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                   <Label htmlFor="contractLengthMonths" className="text-slate-700">
                     Długość kontraktu (mies.)
                   </Label>
-                  <Input
+                  <DecimalField
                     id="contractLengthMonths"
-                    type="number"
-                    min="0"
+                    integer
+                    rules={MONTHS_RULES}
+                    error={fieldMsg("contractLengthMonths")}
                     value={form.contractLengthMonths}
-                    onChange={handleInput("contractLengthMonths")}
+                    onChange={(v) => set("contractLengthMonths", v)}
                     className={inputCls}
                   />
+                  {winHint("contractLengthMonths")}
                 </div>
                 <div className="space-y-2">
                   <Label htmlFor="rentalLengthMonths" className="text-slate-700">
                     Długość dzierżawy (mies.)
                   </Label>
-                  <Input
+                  <DecimalField
                     id="rentalLengthMonths"
-                    type="number"
-                    min="0"
+                    integer
+                    rules={MONTHS_RULES}
+                    error={fieldMsg("rentalLengthMonths")}
                     value={form.rentalLengthMonths}
-                    onChange={handleInput("rentalLengthMonths")}
+                    onChange={(v) => set("rentalLengthMonths", v)}
                     className={inputCls}
                   />
                 </div>
               </div>
+
+              {!form.isCameraInstallation && (
+                <div className="space-y-2 md:max-w-md">
+                  <Label htmlFor="vtoolsOfferNumber" className="text-slate-700">
+                    <FileText className="mr-1 inline h-3 w-3" />
+                    Nr oferty V-Tools (jeśli jest)
+                  </Label>
+                  <Input
+                    id="vtoolsOfferNumber"
+                    value={form.vtoolsOfferNumber}
+                    onChange={handleInput("vtoolsOfferNumber")}
+                    className={inputCls}
+                    maxLength={100}
+                  />
+                </div>
+              )}
 
               {/* Usługi zakładanego obiektu — ten sam edytor, co w kartotece
                   (`ObjectServicesEditor`), tylko w trybie kompaktowym. Kamery
@@ -1962,11 +3260,13 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                     </Label>
                     <Input
                       id="installationStartDate"
+                      aria-invalid={fieldError?.field === "installationStartDate" || undefined}
                       type="date"
                       value={form.installationStartDate}
                       onChange={handleInput("installationStartDate")}
-                      className={inputCls}
+                      className={inputCls + errCls("installationStartDate")}
                     />
+                    {fieldMsgEl("installationStartDate")}
                   </div>
                 )}
                 <div className="space-y-2">
@@ -1980,11 +3280,19 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                   </Label>
                   <Input
                     id="serviceStartDate"
+                    aria-invalid={fieldError?.field === "serviceStartDate" || undefined}
                     type="date"
                     value={form.serviceStartDate}
                     onChange={handleInput("serviceStartDate")}
-                    className={inputCls}
+                    className={inputCls + errCls("serviceStartDate")}
                   />
+                  {fieldMsgEl("serviceStartDate")}
+                  {winHint("serviceStartDate")}
+                  {!fieldMsg("serviceStartDate") && startDateWarning(form.serviceStartDate) && (
+                    <p className="text-xs text-amber-700" data-testid="intake-start-date-warning">
+                      {startDateWarning(form.serviceStartDate)}
+                    </p>
+                  )}
                   {expanding && <p className="text-xs text-slate-500">Puste = od dziś.</p>}
                 </div>
               </div>
@@ -1997,9 +3305,113 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                   value={form.notes}
                   onChange={handleInput("notes")}
                   rows={4}
-                  className={inputCls}
+                  aria-invalid={fieldError?.field === "notes" || undefined}
+                  className={inputCls + errCls("notes")}
                 />
+                {fieldMsgEl("notes")}
               </div>
+            </section>
+          )}
+
+          {/* U2 (ankieta 2026-11-28): podsumowanie całości przed „Wyślij”, z „Zmień” do kroku. */}
+          {currentStep.id === "summary" && (
+            <section className="space-y-3" data-testid="intake-summary">
+              <SectionHeader icon={Check}>Sprawdź i wyślij</SectionHeader>
+              {summaryGroups.map((g) => (
+                <div key={g.step} className="rounded-lg border border-slate-200 bg-white p-3" data-testid={`intake-summary-${g.step}`}>
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <h4 className="text-sm font-semibold text-slate-900">{g.title}</h4>
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:underline"
+                      onClick={() => {
+                        setError(null);
+                        setFieldError(null);
+                        wizard.goTo(g.step);
+                      }}
+                      data-testid={`intake-summary-edit-${g.step}`}
+                    >
+                      <Pencil className="h-3 w-3" /> Zmień
+                    </button>
+                  </div>
+                  <dl className="grid grid-cols-1 gap-x-4 gap-y-0.5 text-sm sm:grid-cols-[minmax(0,12rem)_1fr]">
+                    {g.rows.map(([label, value]) => (
+                      <div key={label} className="contents">
+                        <dt className="text-slate-500">{label}</dt>
+                        <dd className="break-words text-slate-900">{value || "—"}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </div>
+              ))}
+              {offerChoiceEl}
+              {leadLostEl}
+              {lead && !leadLost && (
+                <p
+                  className={`rounded-md border px-3 py-2 text-sm ${winTarget.ok && winCheck.state !== "data" ? "border-green-200 bg-green-50 text-green-900" : "border-amber-300 bg-amber-50 text-amber-900"}`}
+                  data-testid="intake-summary-lead"
+                >
+                  {winTarget.ok
+                    ? winCheck.state === "data"
+                      ? `Szansa „${lead.title}” nie zostanie zamknięta jako wygrana, dopóki nie uzupełnisz pól poniżej.`
+                      : `Wysłanie zamknie szansę „${lead.title}” jako wygraną${leadOffer ? ` (oferta ${leadOffer.label})` : ""}.${
+                          offerChoice ? ` Pozostałe oferty (${leadOffers.length - 1}) zostaną oznaczone jako odrzucone.` : ""
+                        }${winCheck.state === "checking" ? " Sprawdzam warunki wygranej…" : ""}`
+                    : `Zlecenie zostanie zapisane i powiązane z szansą „${lead.title}”, ale jej etap się nie zmieni${"reason" in winTarget && winTarget.reason ? ` — ${winTarget.reason}` : ""}. Szansę zamkniesz potem na jej karcie.`}
+                </p>
+              )}
+              {/* R4 (a): braki wygranej z próby — przy polach (Zmień) albo zapis bez zamykania szansy. */}
+              {lead && !leadLost && winTarget.ok && winCheck.state === "data" && (
+                <div className="space-y-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900" data-testid="intake-win-missing">
+                  <p>Do zamknięcia szansy jako wygranej brakuje:</p>
+                  <ul className="list-disc pl-5">
+                    {winCheck.fields.map((f) => (
+                      <li key={f.field}>
+                        {f.label}{" "}
+                        <button
+                          type="button"
+                          className="text-xs font-medium text-indigo-700 underline"
+                          onClick={() => {
+                            // Do kroku z polem i fokus — bursztynowa notka przy polu mówi, czego brakuje (bez czerwonego błędu).
+                            setError(null);
+                            setFieldError(null);
+                            const stepId = FIELD_STEP[f.field];
+                            if (stepId) wizard.goTo(stepId);
+                            window.setTimeout(() => {
+                              const el = document.getElementById(String(f.field));
+                              el?.scrollIntoView({ block: "center", behavior: "smooth" });
+                              (el as HTMLInputElement | null)?.focus?.();
+                            }, 80);
+                          }}
+                          data-testid={`intake-win-missing-go-${f.field}`}
+                        >
+                          Zmień
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                  <Button type="button" size="sm" variant="outline" onClick={() => setSkipWin(true)} data-testid="intake-skip-win">
+                    Zapisz zlecenie bez zamykania szansy
+                  </Button>
+                </div>
+              )}
+              {lead && !leadLost && skipWin && (
+                <p className="text-xs text-slate-600">
+                  Zlecenie zapisze się bez zamykania szansy.{" "}
+                  <button type="button" className="font-medium text-indigo-700 underline" onClick={() => setSkipWin(false)} data-testid="intake-skip-win-undo">
+                    Jednak zamknij szansę
+                  </button>
+                </p>
+              )}
+              {errorLeadLink && lead && (
+                <p className="text-sm">
+                  Braki z wcześniejszych etapów uzupełnisz na{" "}
+                  <Link to={`/handlowy/leady/${lead.id}`} className="font-medium text-indigo-600 underline">
+                    karcie szansy
+                  </Link>
+                  .
+                </p>
+              )}
             </section>
           )}
 

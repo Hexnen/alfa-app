@@ -63,6 +63,32 @@ export interface VersionUpdate {
  */
 export const UPDATES_CURRENT: VersionUpdate[] = [
   {
+    version: "1.26.3",
+    date: "2026-11-30",
+    entries: [
+      {
+        text: "Kwoty z przecinkiem w ankiecie zlecenia zapisują się poprawnie, a zapis „1.500” prosi o doprecyzowanie, zamiast po cichu zmieniać kwotę",
+        type: "fix",
+        module: "kadry",
+      },
+      {
+        text: "Zlecenie wysłane formularzem z szansy od razu zamyka ją jako wygraną, bez osobnego klikania na karcie",
+        type: "feat",
+        module: "handlowy",
+      },
+      {
+        text: "Ankieta zlecenia pokazuje błędy przy polach i podsumowanie przed wysłaniem",
+        type: "tweak",
+        module: "kadry",
+      },
+      {
+        text: "„Nowa oferta” nie zużywa numeru, dopóki nic w niej nie wpiszesz, a sprawdzoną cenę w magazynie potwierdza się jednym kliknięciem",
+        type: "fix",
+        module: "techniczny",
+      },
+    ],
+  },
+  {
     version: "1.26.1–1.26.2",
     date: "2026-11-28",
     title: "Karta szansy w nowym układzie",

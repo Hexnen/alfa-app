@@ -1016,7 +1016,14 @@ export function Layout({ children }: LayoutProps) {
           klikalna dzięki `pointer-events-none` na kontenerze. */}
       {/* Poniżej md badge przykrywał ostatni wiersz treści (kalendarz, listy) —
           na telefonie każdy piksel u dołu jest zajęty, a „Co nowego” jest w menu. */}
-      <div className="pointer-events-none fixed bottom-2 right-3 z-30 hidden md:block print:hidden">
+      {/* U12 (retest ankiety 2026-11-28): na formularzu zlecenia plakietka nachodziła na kartę kreatora
+          (przyciski „Dalej/Wyślij” u dołu) — tam jej nie pokazujemy; „Co nowego” jest w menu. */}
+      <div
+        className={`pointer-events-none fixed bottom-2 right-3 z-30 hidden print:hidden ${
+          location.pathname.startsWith("/orders/formularz") ? "" : "md:block"
+        }`}
+        data-testid="app-version-badge"
+      >
         <Link
           to="/co-nowego"
           title="Co nowego"

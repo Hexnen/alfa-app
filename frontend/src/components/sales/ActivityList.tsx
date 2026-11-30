@@ -360,6 +360,12 @@ export function markActivityDone(ev: CalendarEvent) {
   return calendarApi.update(ev.id, { ...toSalesEventInput(ev), status: "done" }, ev.seriesId ? "this" : undefined);
 }
 
+/** Odwołanie zaplanowanej aktywności (status „Anulowane”) — T5: zamknięta szansa sprząta swoje terminy. */
+// eslint-disable-next-line react-refresh/only-export-components
+export function cancelActivity(ev: CalendarEvent) {
+  return calendarApi.update(ev.id, { ...toSalesEventInput(ev), status: "cancelled" }, ev.seriesId ? "this" : undefined);
+}
+
 /**
  * Przełożenie na wskazany dzień z zachowaniem godziny i długości (PATCH `/move`,
  * ta sama ścieżka co „+1 dzień” i drag&drop w kalendarzu).
@@ -388,6 +394,7 @@ export function ActivityStreamRow({
   onOpen,
   onDone,
   onPostpone,
+  compact = false,
 }: {
   ev: CalendarEvent;
   group: ActivityGroup;
@@ -395,6 +402,12 @@ export function ActivityStreamRow({
   onOpen: (ev: CalendarEvent) => void;
   onDone?: (ev: CalendarEvent) => void;
   onPostpone?: (ev: CalendarEvent) => void;
+  /**
+   * Bugfixy po 1.26.2 (pkt 4): wiersz jednolinijkowy dla „Zaplanowanych” karty szansy —
+   * tytuł · typ, termin i akcje „Zrobione” / „+1 dzień” w tej samej linii (opis w dymku).
+   * Domyślnie false — pełny wiersz bez zmian.
+   */
+  compact?: boolean;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -417,6 +430,86 @@ export function ActivityStreamRow({
   // Notatka szansy (K5) jest całodniowa — „kiedy” to chwila zapisu, nie północ (fmtRelative bierze UTC jak w dzienniku).
   const doneAt = ev.allDay && ev.type === "notatka" && ev.createdAt ? ev.createdAt : ev.startAt;
   const term = group === "done" ? fmtRelative(doneAt) : group === "overdue" ? `zaległe · ${fmtRelative(ev.startAt)}` : fmtRange(ev.startAt, ev.endAt, ev.allDay);
+  const doneBtn = planned && onDone && (
+    <button
+      type="button"
+      disabled={busy}
+      data-testid={`${testIdPrefix}-done-${ev.id}`}
+      onClick={() => void run(() => markActivityDone(ev), onDone)}
+      className={cn(
+        "inline-flex items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-muted disabled:opacity-50",
+        compact ? "h-9 md:h-6" : "h-9 md:h-7"
+      )}
+    >
+      <Check className="h-3.5 w-3.5" aria-hidden /> Zrobione
+    </button>
+  );
+  const postponeBtn = planned && onPostpone && (
+    <button
+      type="button"
+      disabled={busy}
+      data-testid={`${testIdPrefix}-postpone-${ev.id}`}
+      {...tip("Przełóż termin o jeden dzień")}
+      onClick={() =>
+        void run(
+          () =>
+            calendarApi.move(ev.id, {
+              startAt: shiftDays(ev.startAt, 1, ev.allDay),
+              endAt: shiftDays(ev.endAt, 1, ev.allDay),
+              allDay: ev.allDay,
+            }),
+          onPostpone
+        )
+      }
+      className={cn(
+        "inline-flex items-center gap-1 rounded-md px-2 text-xs text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50",
+        compact ? "h-9 md:h-6" : "h-9 md:h-7"
+      )}
+    >
+      <Timer className="h-3.5 w-3.5" aria-hidden /> +1 dzień
+    </button>
+  );
+  if (compact) {
+    const details = [ev.description, people.join(", "), ev.contactName, ev.location].filter(Boolean).join(" · ");
+    return (
+      <li data-testid={`${testIdPrefix}-row-${ev.id}`} data-compact="1" className="py-1">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <span className={cn("flex h-6 w-6 shrink-0 items-center justify-center rounded-full", EVENT_TYPE_UI[ev.type]?.soft ?? "bg-muted")} aria-hidden>
+            <Icon className="h-3 w-3" />
+          </span>
+          <button
+            type="button"
+            onClick={() => onOpen(ev)}
+            data-testid={`${testIdPrefix}-open-${ev.id}`}
+            className="min-w-0 flex-1 truncate rounded text-left text-sm hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            {...(details ? tip(details) : {})}
+          >
+            <span className={cn("font-medium", ev.status === "cancelled" && "line-through")}>{ev.title}</span>
+            <span className="text-muted-foreground"> · {(meta?.label ?? ev.type).toLowerCase()}</span>
+          </button>
+          <span
+            className={cn("shrink-0 whitespace-nowrap text-xs tabular-nums", group === "overdue" ? "font-medium text-destructive" : "text-muted-foreground")}
+            {...tip(fmtRange(ev.startAt, ev.endAt, ev.allDay))}
+          >
+            {group === "overdue" && <AlertTriangle className="mr-1 inline h-3 w-3 align-[-1px]" aria-hidden />}
+            {term}
+          </span>
+          {(doneBtn || postponeBtn) && (
+            <span className="ml-auto flex shrink-0 items-center gap-1">
+              {doneBtn}
+              {postponeBtn}
+              {busy && <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" aria-hidden />}
+            </span>
+          )}
+        </div>
+        {error && (
+          <p className="pl-8 text-xs text-destructive" role="alert">
+            {error}
+          </p>
+        )}
+      </li>
+    );
+  }
   return (
     <li data-testid={`${testIdPrefix}-row-${ev.id}`} className="flex gap-3 py-2.5">
       <span
@@ -473,39 +566,8 @@ export function ActivityStreamRow({
         )}
         {planned && (onDone || onPostpone) && (
           <div className="flex items-center gap-1.5 pt-1">
-            {onDone && (
-              <button
-                type="button"
-                disabled={busy}
-                data-testid={`${testIdPrefix}-done-${ev.id}`}
-                onClick={() => void run(() => markActivityDone(ev), onDone)}
-                className="inline-flex h-9 items-center gap-1 rounded-md border px-2 text-xs font-medium hover:bg-muted disabled:opacity-50 md:h-7"
-              >
-                <Check className="h-3.5 w-3.5" aria-hidden /> Zrobione
-              </button>
-            )}
-            {onPostpone && (
-              <button
-                type="button"
-                disabled={busy}
-                data-testid={`${testIdPrefix}-postpone-${ev.id}`}
-                {...tip("Przełóż termin o jeden dzień")}
-                onClick={() =>
-                  void run(
-                    () =>
-                      calendarApi.move(ev.id, {
-                        startAt: shiftDays(ev.startAt, 1, ev.allDay),
-                        endAt: shiftDays(ev.endAt, 1, ev.allDay),
-                        allDay: ev.allDay,
-                      }),
-                    onPostpone
-                  )
-                }
-                className="inline-flex h-9 items-center gap-1 rounded-md px-2 text-xs text-muted-foreground hover:bg-muted hover:text-foreground disabled:opacity-50 md:h-7"
-              >
-                <Timer className="h-3.5 w-3.5" aria-hidden /> +1 dzień
-              </button>
-            )}
+            {doneBtn}
+            {postponeBtn}
             {busy && <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" aria-hidden />}
           </div>
         )}

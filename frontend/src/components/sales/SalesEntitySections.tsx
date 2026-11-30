@@ -11,7 +11,7 @@
  * `handlowy/leady` / `handlowy/kontakty` nie renderuje się w ogóle i nie strzela
  * zapytaniem, które i tak wróciłoby 403.
  */
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { Handshake, Mail, Phone, Plus, Star, UserPlus, UserRound } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -366,26 +366,35 @@ export function ContactsSection({
   editable: boolean;
 }) {
   const [items, setItems] = useState<Contact[]>([]);
-  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
 
-  const load = useCallback(() => {
-    setLoading(true);
-    return contactsApi
+  /*
+   * Bugfixy po 1.26.2 (pkt 7, lint): „wczytuję” wyliczane — ostatnio wczytany klucz (kartoteka +
+   * numer przeładowania) różny od bieżącego; efekt tylko pobiera, setState wyłącznie w odpowiedzi.
+   */
+  const scopeKey = `${contractorId ?? ""}|${objectId ?? ""}`;
+  const [reloadN, setReloadN] = useState(0);
+  const [loadedKey, setLoadedKey] = useState<string | null>(null);
+  const loading = loadedKey !== `${scopeKey}#${reloadN}`;
+  const load = () => setReloadN((n) => n + 1);
+
+  useEffect(() => {
+    let alive = true;
+    const doneKey = `${contractorId ?? ""}|${objectId ?? ""}#${reloadN}`;
+    contactsApi
       .list({
         contractorId: contractorId ?? undefined,
         objectId: objectId ?? undefined,
         pageSize: 50,
       })
-      .then((res) => setItems(res.data ?? []))
-      .catch(() => setError("Nie udało się wczytać osób kontaktowych."))
-      .finally(() => setLoading(false));
-  }, [contractorId, objectId]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
+      .then((res) => alive && setItems(res.data ?? []))
+      .catch(() => alive && setError("Nie udało się wczytać osób kontaktowych."))
+      .finally(() => alive && setLoadedKey(doneKey));
+    return () => {
+      alive = false;
+    };
+  }, [contractorId, objectId, reloadN]);
 
   return (
     <Card data-testid="sekcja-kontakty">
@@ -472,7 +481,7 @@ export function ContactsSection({
           defaults={{ contractorId: contractorId ?? null, objectId: objectId ?? null }}
           onSaved={() => {
             setDialogOpen(false);
-            void load();
+            load();
           }}
         />
       )}

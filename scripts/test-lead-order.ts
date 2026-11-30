@@ -14,7 +14,7 @@
  *     `last_activity_at` i dopisuje `linked` do dziennika szansy,
  *   • DRUGIE zlecenie z tej samej szansy → 409, a szansa zostaje nietknięta,
  *   • `GET /orders?salespersonId=&leadId=` — filtry + `salespersonName`/`leadTitle`,
- *   • usunięta szansa → 400 (zlecenie nie powstaje),
+ *   • usunięta szansa → 409 LEAD_DELETED, przegrana → 409 LEAD_LOST (zlecenie nie powstaje, R9),
  *   • publiczny formularz ZDW z PODRZUCONYM `leadId` — zlecenie powstaje, ale
  *     lejek jest nietknięty (`leads.order_id` dalej puste, brak wpisu w dzienniku),
  *   • oferta: `leadId` w create/list/detail + prefill klienta i handlowca z szansy,
@@ -34,6 +34,7 @@ import offersRoutes from "../src/routes/offers.js";
 import publicRoutes from "../src/routes/public.js";
 import { tabPermissionGuard } from "../src/middleware/auth.js";
 import { validateNIP } from "../src/utils/nip.js";
+import { syncObjectServiceFlags } from "../src/lib/object-services.js";
 import type { PermissionMap } from "../src/lib/auth/permissions.js";
 import type { User } from "../src/db/schema.js";
 
@@ -539,7 +540,8 @@ try {
     objectName: `${PREFIX} Obiekt ducha`,
     leadId: ghostId,
   });
-  ok("zlecenie z usuniętej szansy → 400", ghostOrder.status === 400, ghostOrder);
+  // R9 (retest ankiety 2026-11-28): szansa w koszu → 409 LEAD_DELETED z drogą wyjścia (dotąd 400 „nie istnieje”).
+  ok("zlecenie z usuniętej szansy → 409 LEAD_DELETED", ghostOrder.status === 409 && (ghostOrder as { code?: string }).code === "LEAD_DELETED" && /przywróć/.test(ghostOrder.error ?? ""), ghostOrder);
   ok(
     "odrzucone zlecenie nie założyło kontrahenta",
     !db.select().from(schema.contractors).where(eq(schema.contractors.nip, ghostNip)).get(),
@@ -673,6 +675,8 @@ try {
   const pfDraft = dataOf<WinPrefill>(await S("GET", `/leads/${offerLeadId}/win-prefill`));
   const w1Draft = pfDraft.offers.find((o) => o.id === offer.id);
   ok("R1/R3: przy samym szkicu w2 wersja w1 dalej do wybrania", w1Draft?.selectable === true && !w1Draft?.supersededBy, w1Draft);
+  const cardW1Draft = dataOf<{ offers: { id: number; status: string; supersededBy: unknown }[] }>(await S("GET", `/leads/${offerLeadId}`)).offers.find((o) => o.id === offer.id);
+  ok("pkt 1: karta szansy — przy samym szkicu w2 w1 dalej „sent”, bez supersededBy", cardW1Draft?.status === "sent" && cardW1Draft?.supersededBy === null, cardW1Draft);
   const v2Send = await S("POST", `/offers/${v2.id}/send`);
   ok("R1: w2 wysłana", v2Send.status === 200, v2Send);
   const pfSent = dataOf<WinPrefill>(await S("GET", `/leads/${offerLeadId}/win-prefill`));
@@ -680,6 +684,14 @@ try {
   ok("R1: win-prefill: zastąpiona w1 → selectable false z powodem i supersededBy = w2",
     w1Opt?.selectable === false && /Zastąpiona/.test(w1Opt?.reason ?? "") && w1Opt?.supersededBy?.id === v2.id, w1Opt);
   ok("R1: win-prefill domyślnie proponuje aktualną w2", pfSent.selectedOfferId === v2.id, pfSent.selectedOfferId);
+  // Bugfixy po 1.26.2 (pkt 1): karta szansy pokazuje zastąpioną w1 jako `superseded` (jak zakładka Oferty).
+  type CardOffer = { id: number; status: string; supersededBy: { id: number; number: string } | null };
+  const cardSent = dataOf<{ offers: CardOffer[] }>(await S("GET", `/leads/${offerLeadId}`)).offers;
+  ok("pkt 1: karta szansy — w1 zastąpiona przez w2 (status superseded, supersededBy = w2)",
+    cardSent.find((o) => o.id === offer.id)?.status === "superseded" &&
+      cardSent.find((o) => o.id === offer.id)?.supersededBy?.id === v2.id, cardSent);
+  ok("pkt 1: karta szansy — aktualna w2 wysłana, bez supersededBy",
+    cardSent.find((o) => o.id === v2.id)?.status === "sent" && cardSent.find((o) => o.id === v2.id)?.supersededBy === null, cardSent);
   const wrongWin = await S("POST", `/leads/${offerLeadId}/win`, {
     offerId: offer.id,
     requesterName: "Maria Główna",
@@ -732,6 +744,318 @@ try {
   ok("wybrana oferta (aktualna w2) → accepted z orderId", offerAfter?.status === "accepted" && offerAfter.orderId === afterAccept.orderId, offerAfter);
   const w1After = db.select().from(schema.offers).where(eq(schema.offers.id, offer.id)).get();
   ok("R1: zastąpiona w1 zamknięta po wygranej (odrzucona), bez zlecenia", w1After?.status === "rejected" && w1After.orderId === null, w1After);
+
+  // =========================================================================
+  // ANKIETA ZLECENIA (2026-11-28) — A5: prefill formularza z wybranej oferty; A4: formularz z szansy
+  // wysyła przez wspólną ścieżkę wygranej (`POST /leads/:id/win`) z danymi formularza.
+  // =========================================================================
+  {
+    const fLead = db
+      .insert(schema.leads)
+      .values({
+        title: `${PREFIX} Ankieta A4 — CCTV`,
+        stage: "negocjacje",
+        kind: "nowy_obiekt",
+        contractorId: contractor.id,
+        salespersonId: salesperson.id,
+        services: ["kamery"] as never,
+        estimatedMonthly: 2300,
+        address: "ul. Słoneczna 5",
+        city: "Opole",
+        objectKind: "Budowa",
+        installationType: "new",
+        mapsUrl: "https://www.google.com/maps?q=50.67,17.92",
+        plannedObjectName: `${PREFIX} Ankieta budowa Opole`,
+        invoiceEmail: "faktury-a4@example.invalid",
+      })
+      .returning()
+      .get();
+    db.insert(schema.contacts)
+      .values({ leadId: fLead.id, contractorId: contractor.id, firstName: "Anna", lastName: `${PREFIX}Nowak`, phone: "600700800", email: "anna@example.invalid" })
+      .run();
+    const extOld = db
+      .insert(schema.leadExternalOffers)
+      .values({ leadId: fLead.id, number: "VT/2026/11/0400", offerDate: "2026-11-01", monthlyNet: 999, setupNet: 1000, contractMonths: 24, cameraCount: 4, status: "sent" })
+      .returning()
+      .get();
+    const extNew = db
+      .insert(schema.leadExternalOffers)
+      .values({ leadId: fLead.id, number: "VT/2026/11/0457", offerDate: "2026-11-20", monthlyNet: 1850.5, setupNet: 12500, contractMonths: 36, cameraCount: 8, status: "sent" })
+      .returning()
+      .get();
+
+    type FormPrefill = {
+      monthlyAmount: string; contractLengthMonths: string; cameraCount: string; notes: string; vtoolsOfferNumber: string;
+      serviceStartDate: string; objectInstallationType: string; requesterName: string; payerInvoiceEmail: string;
+      offer: { id: number; source: string; label: string } | null; win: { possible: boolean; reason: string | null };
+      objectServices: { service: string; startDate: string; cameraCount?: number | null }[];
+    };
+    const fp = dataOf<FormPrefill>(await S("GET", `/leads/${fLead.id}/order-prefill`));
+    ok("A5: prefill — abonament z wybranej oferty V-Tools, nie szacunek szansy", fp.monthlyAmount === "1850.5", fp);
+    ok("A5: prefill — numer V-Tools wybranej oferty", fp.vtoolsOfferNumber === "VT/2026/11/0457", fp.vtoolsOfferNumber);
+    ok("A5: prefill — linia „Wdrożenie wg oferty …” w uwagach", /Wdrożenie wg oferty V-Tools.*0457: 12 500,00 zł netto/.test(fp.notes), fp.notes);
+    ok("A5: prefill — długość umowy i kamery z oferty", fp.contractLengthMonths === "36" && fp.cameraCount === "8", fp);
+    ok("A5: prefill — wybrana oferta opisana (V-Tools, id ujemne)", fp.offer?.source === "vtools" && fp.offer.id === -extNew.id, fp.offer);
+    ok("A4: prefill — wysłanie formularza może zamknąć szansę (win.possible)", fp.win?.possible === true, fp.win);
+    ok("A13: prefill — typ instalacji z szansy", fp.objectInstallationType === "new", fp.objectInstallationType);
+
+    // Payload formularza (OrderIntakeForm → buildWinBody) przez wspólną ścieżkę wygranej.
+    const formWin = await S("POST", `/leads/${fLead.id}/win`, {
+      offerId: fp.offer!.id,
+      requesterName: fp.requesterName,
+      requesterPhone: "600700800",
+      requesterEmail: "anna@example.invalid",
+      payerName: contractor.name,
+      payerNip: leadNip,
+      payerInvoiceEmail: fp.payerInvoiceEmail,
+      objectName: `${PREFIX} Ankieta budowa Opole`,
+      objectKind: "Budowa",
+      objectAddress: "ul. Słoneczna 5",
+      objectCity: "Opole",
+      objectLocationUrl: "https://www.google.com/maps?q=50.67,17.92",
+      contactPerson: "Anna Nowak",
+      contactPhone: "600700800",
+      contactEmail: "",
+      isCameraInstallation: true,
+      cameraCount: 8,
+      megaphoneCount: 2,
+      internetIncluded: true,
+      interventionGroup: false,
+      videoReception: false,
+      vtoolsOfferNumber: "VT/2026/11/0457",
+      monthlyAmount: 1850.5,
+      monthlyGi: null,
+      monthlyOfi: null,
+      contractLengthMonths: 36,
+      rentalAmount: null,
+      rentalLengthMonths: null,
+      invoiceIssuer: "ALFA GROUP SP Z O.O.",
+      serviceStartDate: fp.serviceStartDate || new Date().toISOString().slice(0, 10),
+      installationStartDate: "",
+      notes: fp.notes,
+      objectInstallationType: "new",
+      objectServices: fp.objectServices.map((s) => ({ ...s, startDate: fp.serviceStartDate || new Date().toISOString().slice(0, 10) })),
+    });
+    ok("A4: POST /win z danymi formularza → 201", formWin.status === 201, formWin);
+    const fl = leadRow(fLead.id);
+    ok("A4: szansa „wygrany” i powiązana ze zleceniem", fl.stage === "wygrany" && fl.orderId != null, { stage: fl.stage, orderId: fl.orderId });
+    const fo = fl.orderId != null ? db.select().from(schema.orders).where(eq(schema.orders.id, fl.orderId)).get() : undefined;
+    ok("A4: zlecenie niesie pola formularza (megafony, internet, nr V-Tools)",
+      fo?.megaphoneCount === 2 && fo?.internetIncluded === true && fo?.vtoolsOfferNumber === "VT/2026/11/0457", fo);
+    ok("A4: kwota z oferty, linia wdrożenia raz w uwagach",
+      fo?.monthlyAmount === 1850.5 && ((fo?.notes ?? "").match(/Wdrożenie wg oferty/g) ?? []).length === 1, { m: fo?.monthlyAmount, notes: fo?.notes });
+    const eNew = db.select().from(schema.leadExternalOffers).where(eq(schema.leadExternalOffers.id, extNew.id)).get();
+    const eOld = db.select().from(schema.leadExternalOffers).where(eq(schema.leadExternalOffers.id, extOld.id)).get();
+    ok("A4: wybrana oferta V-Tools zaakceptowana, druga zamknięta (ta sama logika co wygrana)", eNew?.status === "accepted" && eOld?.status === "rejected", { eNew: eNew?.status, eOld: eOld?.status });
+    ok("A4: oś czasu szansy — wpis „won”", leadLog(fLead.id).some((e) => e.action === "won" && (e.summary ?? "").includes("0457")), leadLog(fLead.id).map((e) => e.summary));
+    const fp2 = dataOf<FormPrefill>(await S("GET", `/leads/${fLead.id}/order-prefill`));
+    ok("A4: po wygranej prefill mówi, że drugiej wygranej nie będzie", fp2.win?.possible === false, fp2.win);
+    db.delete(schema.leadExternalOffers).where(eq(schema.leadExternalOffers.leadId, fLead.id)).run();
+  }
+
+  // =========================================================================
+  // RETEST ANKIETY (2026-11-28, docs/RETEST-2026-11-28-ANKIETA.md) — R3 wybór oferty, R4 próba wygranej
+  // (`dryRun`) i stara ścieżka jako wyjście, R5 siedziba, R9 przegrana, H1 409 z numerem zlecenia,
+  // E2E: rozszerzenie obiektu z kartoteki z szansy przez ścieżkę wygranej.
+  // =========================================================================
+  {
+    const today = new Date().toISOString().slice(0, 10);
+    type FP = {
+      requesterName: string; payerName: string; payerNip: string; objectName: string; objectKind: string; objectAddress: string;
+      objectCity: string; cameraCount: string; monthlyAmount: string; contractLengthMonths: string; vtoolsOfferNumber: string; notes: string;
+      contractorAddress: string; contractorCity: string; selectedOfferId: number | null;
+      offers: { id: number; label: string; monthlyNet: number }[];
+      offer: { id: number } | null; win: { possible: boolean; reason: string | null };
+      objectServices: { service: string; startDate: string; cameraCount?: number | null }[];
+    };
+    const mkLead = (title: string, extra: Partial<typeof schema.leads.$inferInsert> = {}) => {
+      const l = db
+        .insert(schema.leads)
+        .values({
+          title: `${PREFIX} ${title}`,
+          stage: "negocjacje",
+          kind: "nowy_obiekt",
+          contractorId: contractor.id,
+          salespersonId: salesperson.id,
+          services: ["kamery"] as never,
+          estimatedMonthly: 800,
+          address: "ul. Kwiatowa 3",
+          city: "Opole",
+          objectKind: "Biuro",
+          installationType: "new",
+          mapsUrl: "https://www.google.com/maps?q=50.67,17.92",
+          plannedObjectName: `${PREFIX} ${title} obiekt`,
+          invoiceEmail: "fv-rt@example.invalid",
+          ...extra,
+        })
+        .returning()
+        .get();
+      db.insert(schema.contacts)
+        .values({ leadId: l.id, contractorId: contractor.id, firstName: "Jan", lastName: `${PREFIX}Retest`, phone: "600700801", email: "jan-rt@example.invalid" })
+        .run();
+      return l;
+    };
+    const ext = (leadId: number, number: string, monthlyNet: number, cameraCount: number, contractMonths: number, offerDate: string) =>
+      db.insert(schema.leadExternalOffers).values({ leadId, number, offerDate, monthlyNet, setupNet: 1000, contractMonths, cameraCount, status: "sent" }).returning().get();
+    const num = (t: string) => (t.trim() ? Number(t) : null);
+    /** Body `POST /leads/:id/win` w kształcie `OrderIntakeForm.buildWinBody` (nowy obiekt). */
+    const winBody = (fp: FP, over: Record<string, unknown> = {}) => ({
+      requesterName: fp.requesterName || "Jan Retest",
+      requesterPhone: "600700801",
+      requesterEmail: "jan-rt@example.invalid",
+      payerName: fp.payerName,
+      payerNip: fp.payerNip,
+      payerInvoiceEmail: "fv-rt@example.invalid",
+      objectName: fp.objectName,
+      objectKind: fp.objectKind || "Biuro",
+      objectAddress: fp.objectAddress || "ul. Kwiatowa 3",
+      objectCity: fp.objectCity || "Opole",
+      objectLocationUrl: "https://www.google.com/maps?q=50.67,17.92",
+      contactPerson: "Jan Retest",
+      contactPhone: "600700801",
+      contactEmail: "",
+      isCameraInstallation: true,
+      cameraCount: num(fp.cameraCount),
+      megaphoneCount: null,
+      internetIncluded: false,
+      interventionGroup: false,
+      videoReception: false,
+      vtoolsOfferNumber: fp.vtoolsOfferNumber,
+      monthlyAmount: num(fp.monthlyAmount),
+      monthlyGi: null,
+      monthlyOfi: null,
+      contractLengthMonths: num(fp.contractLengthMonths),
+      rentalAmount: null,
+      rentalLengthMonths: null,
+      invoiceIssuer: "",
+      serviceStartDate: today,
+      installationStartDate: "",
+      notes: fp.notes,
+      objectInstallationType: "new",
+      objectServices: fp.objectServices.map((sv) => ({ ...sv, startDate: today })),
+      ...(fp.selectedOfferId != null ? { offerId: fp.selectedOfferId } : { noOffer: true }),
+      ...over,
+    });
+    const ordersOfLead = (id: number) => db.select({ id: schema.orders.id }).from(schema.orders).where(eq(schema.orders.leadId, id)).all();
+
+    // --- R3: dwie oferty V-Tools — lista wyboru, prefill wskazanej oferty, wygrana WYBRANĄ (nie domyślną) ---
+    const r3 = mkLead("R3 warianty");
+    const vtA = ext(r3.id, "VT/RT/A-1000", 1000, 4, 24, "2026-11-20");
+    const vtB = ext(r3.id, "VT/RT/B-1500", 1500.5, 6, 36, "2026-11-25");
+    const r3def = dataOf<FP>(await S("GET", `/leads/${r3.id}/order-prefill`));
+    ok("R3: prefill — obie oferty do wyboru (ta sama lista co arkusz wygranej)",
+      r3def.offers?.length === 2 && r3def.offers.some((o) => o.id === -vtA.id) && r3def.offers.some((o) => o.id === -vtB.id), r3def.offers);
+    ok("R3: prefill — domyślnie najnowsza (jak `chosenOffer`/arkusz)", r3def.selectedOfferId === -vtB.id && r3def.monthlyAmount === "1500.5", { sel: r3def.selectedOfferId, m: r3def.monthlyAmount });
+    const r3a = dataOf<FP>(await S("GET", `/leads/${r3.id}/order-prefill?offerId=${-vtA.id}`));
+    ok("R3: prefill ?offerId= — kwoty, kamery, długość i nr z WYBRANEJ oferty",
+      r3a.selectedOfferId === -vtA.id && r3a.monthlyAmount === "1000" && r3a.cameraCount === "4" && r3a.contractLengthMonths === "24" && r3a.vtoolsOfferNumber === "VT/RT/A-1000" && r3a.notes.includes("VT/RT/A-1000"),
+      r3a);
+    const r3bad = await S("GET", `/leads/${r3.id}/order-prefill?offerId=-999999`);
+    ok("R3: prefill z ofertą spoza szansy → 400 (bez cichego wyboru domyślnej)", r3bad.status === 400, r3bad);
+    // R4: próba (`dryRun`) — 200 i NIC nie zapisuje.
+    const r3dry = await S("POST", `/leads/${r3.id}/win`, { ...winBody(r3a), dryRun: true });
+    const extStatus = (id: number) => db.select().from(schema.leadExternalOffers).where(eq(schema.leadExternalOffers.id, id)).get()?.status;
+    ok("R4: dryRun z kompletnymi danymi → 200 ok", r3dry.status === 200 && (r3dry.data as { dryRun?: boolean })?.dryRun === true, r3dry);
+    ok("R4: dryRun niczego nie zapisał (etap, oferty, zlecenie)",
+      leadRow(r3.id).stage === "negocjacje" && leadRow(r3.id).orderId == null && ordersOfLead(r3.id).length === 0 && extStatus(vtA.id) === "sent" && extStatus(vtB.id) === "sent",
+      { lead: leadRow(r3.id), a: extStatus(vtA.id), b: extStatus(vtB.id) });
+    const r3win = await S("POST", `/leads/${r3.id}/win`, winBody(r3a));
+    ok("R3: wygrana z wybraną ofertą A → 201", r3win.status === 201, r3win);
+    ok("R3: zaakceptowana WYBRANA (A), pozostała (B) odrzucona", extStatus(vtA.id) === "accepted" && extStatus(vtB.id) === "rejected", { a: extStatus(vtA.id), b: extStatus(vtB.id) });
+    const r3order = leadRow(r3.id).orderId != null ? db.select().from(schema.orders).where(eq(schema.orders.id, leadRow(r3.id).orderId!)).get() : undefined;
+    ok("R3: zlecenie z kwotą i numerem oferty A", r3order?.monthlyAmount === 1000 && r3order?.vtoolsOfferNumber === "VT/RT/A-1000", r3order);
+    // H1: ponowne „Wyślij” po utraconej odpowiedzi → 409 z id i numerem istniejącego zlecenia.
+    const r3again = await S("POST", `/leads/${r3.id}/win`, winBody(r3a));
+    const again = r3again as Res & { code?: string; orderId?: number; orderNumber?: string };
+    ok("H1: druga wygrana → 409 LEAD_HAS_ORDER z id i numerem zlecenia",
+      again.status === 409 && again.code === "LEAD_HAS_ORDER" && again.orderId === r3order?.id && again.orderNumber === r3order?.orderNumber, r3again);
+    ok("H1: bez duplikatu zlecenia", ordersOfLead(r3.id).length === 1, ordersOfLead(r3.id));
+
+    // --- R4 (a): bramka wygranej ostrzejsza niż kroki — braki widać w próbie, a stara ścieżka nadal zapisuje ---
+    const r4 = mkLead("R4 bez oferty", { estimatedMonthly: 640, contractMonths: null, cameraCount: null });
+    const r4p = dataOf<FP>(await S("GET", `/leads/${r4.id}/order-prefill`));
+    const r4dry = await S("POST", `/leads/${r4.id}/win`, { ...winBody(r4p, { cameraCount: null, contractLengthMonths: null, objectServices: [{ service: "kamery", startDate: today }] }), dryRun: true });
+    const r4m = (r4dry as Res & { missing?: string[]; code?: string });
+    ok("R4: dryRun bez kamer i długości umowy → 400 WIN_MISSING z polami formularza",
+      r4dry.status === 400 && r4m.code === "WIN_MISSING" && (r4m.missing ?? []).includes("cameraCount") && (r4m.missing ?? []).includes("contractLengthMonths"), r4dry);
+    ok("R4: odrzucona próba niczego nie zapisała", leadRow(r4.id).stage === "negocjacje" && ordersOfLead(r4.id).length === 0, leadRow(r4.id));
+    // Formularz: „Zapisz zlecenie bez zamykania szansy” = `POST /orders` z `leadId` (jak przed A4) — przechodzi.
+    const r4old = await S("POST", "/orders", {
+      requesterName: "Jan Retest", requesterPhone: "600700801", requesterEmail: "jan-rt@example.invalid",
+      payerName: contractor.name, payerNip: leadNip, payerContractorId: contractor.id, createContractor: false,
+      objectName: `${PREFIX} R4 obiekt starą ścieżką`, objectAddress: "ul. Kwiatowa 3", objectCity: "Opole",
+      contactPerson: "Jan Retest", contactPhone: "600700801", createObject: true, objectInstallationType: "new",
+      objectServices: [{ service: "kamery", startDate: today }], monthlyAmount: 640, leadId: r4.id,
+    });
+    ok("R4: stara ścieżka z tymi samymi brakami → 201, szansa powiązana, etap bez zmian",
+      r4old.status === 201 && leadRow(r4.id).orderId != null && leadRow(r4.id).stage === "negocjacje", { r4old, lead: leadRow(r4.id) });
+
+    // --- R5: siedziba nowego kontrahenta tylko z danych prospekta (wykaz VAT), nigdy adres obiektu ---
+    const r5a = mkLead("R5 bez siedziby", { contractorId: null, prospectName: `${PREFIX} R5 sp. z o.o.`, prospectNip: freshNip() });
+    const r5ap = dataOf<FP>(await S("GET", `/leads/${r5a.id}/order-prefill`));
+    ok("R5: prospekt bez siedziby — prefill bez adresu kontrahenta (adres obiektu NIE jest siedzibą)",
+      r5ap.contractorAddress === "" && r5ap.contractorCity === "" && r5ap.objectAddress === "ul. Kwiatowa 3", r5ap);
+    const r5b = mkLead("R5 z siedzibą", { contractorId: null, prospectName: `${PREFIX} R5b sp. z o.o.`, prospectNip: freshNip(), prospectAddress: "ul. Siedzibowa 9", prospectCity: "Wrocław", prospectPostalCode: "50-001" });
+    const r5bp = dataOf<FP>(await S("GET", `/leads/${r5b.id}/order-prefill`));
+    ok("R5: prospekt z siedzibą (wykaz VAT) — prefill niesie ją", r5bp.contractorAddress === "ul. Siedzibowa 9" && r5bp.contractorCity === "Wrocław", r5bp);
+
+    // --- R9: przegrana szansa — `POST /orders` z `leadId` → 409 LEAD_LOST, zlecenie nie powstaje ---
+    const r9 = mkLead("R9 przegrana", { stage: "przegrany", lostReason: "cena" as never });
+    const r9res = await S("POST", "/orders", {
+      requesterName: "Jan Retest", requesterPhone: "600700801", requesterEmail: "jan-rt@example.invalid",
+      payerName: contractor.name, payerNip: leadNip, payerContractorId: contractor.id, createContractor: false,
+      objectName: `${PREFIX} R9 obiekt`, objectAddress: "ul. Kwiatowa 3", objectCity: "Opole",
+      contactPerson: "Jan Retest", contactPhone: "600700801", createObject: true, objectInstallationType: "new",
+      objectServices: [{ service: "kamery", startDate: today }], monthlyAmount: 300, leadId: r9.id,
+    });
+    ok("R9: zlecenie do przegranej szansy → 409 LEAD_LOST z drogą wyjścia („Wznów” / bez powiązania)",
+      r9res.status === 409 && (r9res as { code?: string }).code === "LEAD_LOST" && /Wznów/.test(r9res.error ?? "") && /bez powiązania/.test(r9res.error ?? ""), r9res);
+    ok("R9: szansa przegrana bez zlecenia, obiekt nie powstał",
+      leadRow(r9.id).orderId == null && !db.select().from(schema.objects).where(eq(schema.objects.name, `${PREFIX} R9 obiekt`)).get(), leadRow(r9.id));
+
+    // --- E2E: rozszerzenie usługi na obiekcie z kartoteki z szansy przez ścieżkę wygranej (formularz, tryb „Rozszerzenie”) ---
+    const eObj = db
+      .insert(schema.objects)
+      .values({ contractorId: contractor.id, name: `${PREFIX} E2E obiekt rozbudowa`, type: "monitoring", installationType: "new", status: "active", address: "ul. Stała 1", city: "Opole", monthlyZdw: 500, salespersonId: salesperson.id })
+      .returning()
+      .get();
+    db.insert(schema.objectServices).values({ objectId: eObj.id, service: "kamery", startDate: "2024-01-01", cameraCount: 2 }).run();
+    syncObjectServiceFlags(db, eObj.id);
+    const objBefore = db.select().from(schema.objects).where(eq(schema.objects.id, eObj.id)).get()!;
+    const periodsOf = () => db.select().from(schema.objectServices).where(eq(schema.objectServices.objectId, eObj.id)).all().map((r) => ({ id: r.id, service: r.service, startDate: r.startDate, endDate: r.endDate, cameraCount: r.cameraCount }));
+    const periodsBefore = JSON.stringify(periodsOf());
+    const eLead = mkLead("E2E rozbudowa", { kind: "rozbudowa", objectId: eObj.id, plannedObjectName: null, address: null, city: null, estimatedMonthly: 700 });
+    const eExt = ext(eLead.id, "VT/RT/ROZ", 700, 2, 24, "2026-11-25");
+    const ep = dataOf<FP & { objectId: number | null }>(await S("GET", `/leads/${eLead.id}/order-prefill`));
+    ok("E2E: prefill rozbudowy — obiekt z kartoteki, kamery docelowo 2+2, abonament z oferty", ep.objectId === eObj.id && ep.cameraCount === "4" && ep.monthlyAmount === "700", ep);
+    // Body formularza w trybie „Rozszerzenie” (buildWinBody bez pól obiektu; objectServices = scope.buildTargetPeriods()).
+    const expandBody = (over: Record<string, unknown> = {}) => {
+      const b: Record<string, unknown> = { ...winBody(ep), objectName: eObj.name, payerName: contractor.name, payerNip: leadNip, objectServices: [{ service: "kamery", startDate: "2024-01-01", endDate: null, cameraCount: 4 }], ...over };
+      for (const k of ["objectKind", "objectAddress", "objectCity", "objectLocationUrl", "objectInstallationType"]) delete b[k];
+      return b;
+    };
+    // R4 (b): handlowiec zmienia kwotę ponad ofertę — próba i zapis odmawiają 403 (nie błąd danych formularza)…
+    const eDry403 = await S("POST", `/leads/${eLead.id}/win`, { ...expandBody({ monthlyAmount: 750.5 }), dryRun: true });
+    ok("R4(b): dryRun z kwotą inną niż oferta → 403 CHANGES_NEED_OBJECTS_EDIT (formularz zapisze starą ścieżką)",
+      eDry403.status === 403 && (eDry403 as { code?: string }).code === "CHANGES_NEED_OBJECTS_EDIT", eDry403);
+    ok("R4(b): odmowa niczego nie zapisała", ordersOfLead(eLead.id).length === 0 && extStatus(eExt.id) === "sent", ordersOfLead(eLead.id));
+    // …a zgodna z ofertą wygrana zakłada zlecenie „zmiana” bez ruszania kartoteki.
+    const eWin = await S("POST", `/leads/${eLead.id}/win`, expandBody());
+    ok("E2E: wygrana rozbudowy z formularza → 201", eWin.status === 201, eWin);
+    const eOrderId = leadRow(eLead.id).orderId;
+    const eOrder = eOrderId != null ? db.select().from(schema.orders).where(eq(schema.orders.id, eOrderId)).get() : undefined;
+    ok("E2E: zlecenie „zmiana” na TYM obiekcie (bez nowego obiektu)", eOrder?.kind === "zmiana" && eOrder?.objectId === eObj.id, { kind: eOrder?.kind, objectId: eOrder?.objectId });
+    const sc = eOrder?.serviceChanges ? (JSON.parse(eOrder.serviceChanges) as { before: { cameraCount: number | null }; after: { cameraCount: number | null; monthlyZdw: number | null } }) : null;
+    ok("E2E: „było → będzie” — kamery 2 → 4, abonament ZDW → 700", sc?.before.cameraCount === 2 && sc?.after.cameraCount === 4 && sc?.after.monthlyZdw === 700, sc);
+    const objAfter = db.select().from(schema.objects).where(eq(schema.objects.id, eObj.id)).get()!;
+    ok("E2E: obiekt w kartotece NIENADPISANY (nazwa, adres, ZDW, kamery, kontrahent)",
+      objAfter.name === objBefore.name && objAfter.address === objBefore.address && objAfter.city === objBefore.city && objAfter.monthlyZdw === 500 && objAfter.cameraCount === objBefore.cameraCount && objAfter.contractorId === contractor.id,
+      { before: objBefore, after: objAfter });
+    ok("E2E: okresy usług obiektu bez zmian do „Wprowadź do kartoteki”", JSON.stringify(periodsOf()) === periodsBefore, { before: periodsBefore, after: periodsOf() });
+    ok("E2E: szansa wygrana, oferta zaakceptowana", leadRow(eLead.id).stage === "wygrany" && extStatus(eExt.id) === "accepted", { stage: leadRow(eLead.id).stage, ext: extStatus(eExt.id) });
+
+    for (const l of [r3, r4, r5a, r5b, r9, eLead]) db.delete(schema.leadExternalOffers).where(eq(schema.leadExternalOffers.leadId, l.id)).run();
+  }
 } finally {
   cleanup();
 }

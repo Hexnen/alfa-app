@@ -8,7 +8,9 @@
  * klawiaturę numeryczną na telefonie), a tekst czyta ten sam parser co Kadry
  * (`fieldToNum`): przecinek albo kropka dziesiętna, spacje jako separator
  * tysięcy („1 234,56"), dopisek „zł". Niczego nie zgaduje — „1.234,56", „12h"
- * czy „abc" to błąd pola, a nie liczba z prefiksu.
+ * czy „abc" to błąd pola, a nie liczba z prefiksu. Pola KWOTOWE (`amount`:
+ * cena, koszt) odrzucają też niejednoznaczne „1.500" (1500 czy 1,50?) — R6,
+ * ta sama reguła co formularz zlecenia (`ambiguousAmountError`).
  *
  * ZAPIS NA BLUR (albo Enter), tylko gdy wartość jest poprawna i inna niż
  * zapisana. Błędny wpis zostaje w polu z komunikatem pod spodem — nic nie
@@ -57,6 +59,7 @@ export function DecimalInput({
   max,
   integer,
   empty,
+  amount,
   id,
   className,
   wrapperClassName,
@@ -71,7 +74,7 @@ export function DecimalInput({
   const focused = useRef(false);
   /** Licznik zakończonych zapisów — po każdym wracamy do wartości z propsa. */
   const [synced, setSynced] = useState(0);
-  const rules: DecimalRules = { min, max, integer, empty };
+  const rules: DecimalRules = { min, max, integer, empty, amount };
 
   // Wartość z serwera zmieniła się (przeliczenie, inna oferta, cofnięty zapis):
   // przejmujemy ją, chyba że ktoś właśnie pisze w tym polu.

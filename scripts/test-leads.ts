@@ -578,7 +578,21 @@ try {
   );
   const trash = await S("GET", `/leads?q=${encodeURIComponent(PREFIX)}&includeClosed=1&includeDeleted=1`);
   ok("includeDeleted=1 pokazuje kosz", listItems(trash).some((i) => i.id === otherId), listItems(trash).map((i) => i.id));
-  ok("GET usuniętej szansy → 404", (await S("GET", `/leads/${otherId}`)).status === 404);
+  // Domknięcie 2026-11-28 (pkt 3): karta szansy z kosza — 410 `LEAD_IN_TRASH` z nazwą i „kto/kiedy”.
+  const inTrash = (await S("GET", `/leads/${otherId}`)) as Res & { code?: string; lead?: { id: number; title: string; deletedAt: string | null; deletedBy: string | null } };
+  ok(
+    "GET usuniętej szansy → 410 LEAD_IN_TRASH (nazwa, kto, kiedy)",
+    inTrash.status === 410 &&
+      inTrash.code === "LEAD_IN_TRASH" &&
+      inTrash.lead?.id === otherId &&
+      typeof inTrash.lead?.title === "string" &&
+      inTrash.lead.title.includes(PREFIX) &&
+      !!inTrash.lead?.deletedAt &&
+      !!inTrash.lead?.deletedBy,
+    inTrash
+  );
+  ok("410 z kosza nie niesie danych karty (oferty, kontakty, kwoty)", inTrash.data === undefined && !("offers" in (inTrash.lead ?? {})), inTrash);
+  ok("konto bez handlowy/* : GET szansy z kosza → 403", (await X("GET", `/leads/${otherId}`)).status === 403);
   const restored = await S("POST", `/leads/${otherId}/restore`);
   ok("POST /leads/:id/restore → 200", restored.status === 200 && leadOf(restored).deletedAt === null, restored);
   ok("drugie przywrócenie → 409", (await S("POST", `/leads/${otherId}/restore`)).status === 409);
@@ -604,6 +618,13 @@ try {
   const rivalList = await R("GET", `/leads?q=${encodeURIComponent(PREFIX)}&includeClosed=1`);
   ok("inny handlowiec: nie widzi szansy Anny na liście", !listItems(rivalList).some((i) => i.id === leadId), listItems(rivalList).map((i) => i.id));
   ok("inny handlowiec: GET /leads/:id Anny → 404", (await R("GET", `/leads/${leadId}`)).status === 404);
+  // Pkt 3 (domknięcie 2026-11-28): cudza szansa w koszu — nadal 404 bez nazwy (żadnego wycieku przez 410).
+  db.update(schema.leads).set({ deletedAt: new Date().toISOString() }).where(eq(schema.leads.id, leadId)).run();
+  const rivalTrash = (await R("GET", `/leads/${leadId}`)) as Res & { code?: string; lead?: unknown };
+  ok("inny handlowiec: szansa Anny w koszu → 404, bez nazwy i kodu", rivalTrash.status === 404 && rivalTrash.lead === undefined && rivalTrash.code === undefined, rivalTrash);
+  const ownTrash = (await S("GET", `/leads/${leadId}`)) as Res & { code?: string };
+  ok("właścicielka: własna szansa w koszu → 410 LEAD_IN_TRASH", ownTrash.status === 410 && ownTrash.code === "LEAD_IN_TRASH", ownTrash);
+  db.update(schema.leads).set({ deletedAt: null }).where(eq(schema.leads.id, leadId)).run();
   ok("inny handlowiec: PUT szansy Anny → 404", (await R("PUT", `/leads/${leadId}`, { title: `${PREFIX} hack` })).status === 404);
   ok("inny handlowiec: PATCH /stage Anny → 404", (await R("PATCH", `/leads/${leadId}/stage`, { stage: "oferta" })).status === 404);
   ok("inny handlowiec: /leads/pick?id= Anny → pusto", ((await R("GET", `/leads/pick?id=${leadId}`)).data as unknown[]).length === 0);

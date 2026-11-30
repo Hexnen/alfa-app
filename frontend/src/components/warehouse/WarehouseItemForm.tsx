@@ -74,6 +74,8 @@ interface WarehouseItemFormProps {
   initialImport?: ShopImportParseResult | null;
   /** „Otwórz istniejący” z listy dopasowań importu. */
   onOpenExisting?: (id: number) => void;
+  /** „Cena aktualna — potwierdź” przy wskaźniku wieku ceny (tylko z prawem edycji). */
+  onConfirmPrice?: () => Promise<void>;
 }
 
 const CUSTOM_UNIT = "__custom__";
@@ -136,6 +138,7 @@ export function WarehouseItemForm({
   initialImportOpen = false,
   initialImport = null,
   onOpenExisting,
+  onConfirmPrice,
 }: WarehouseItemFormProps) {
   const [loading, setLoading] = useState(false);
   const initialUnit = item?.unit || "szt";
@@ -1009,6 +1012,19 @@ export function WarehouseItemForm({
                     >
                       {priceAgeLabel(item.priceUpdatedAt, "warehouse")}
                     </span>
+                    {onConfirmPrice && !item.isArchived && isPriceStale(item.priceUpdatedAt, "warehouse") && (
+                      <>
+                        {" "}
+                        <button
+                          type="button"
+                          className="font-medium text-primary underline-offset-2 hover:underline"
+                          data-testid="magazyn-form-confirm-price"
+                          onClick={() => void onConfirmPrice()}
+                        >
+                          Cena aktualna — potwierdź
+                        </button>
+                      </>
+                    )}
                   </>
                 )}
               </p>

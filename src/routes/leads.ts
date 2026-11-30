@@ -1024,9 +1024,35 @@ app.get("/:id{[0-9]+}", async (c) => {
     const id = idParam(c);
     const user = getUser(c);
     const now = zonedNow();
-    // `leadRow` odsiewa szanse z kosza (404) — `loadLeads` czyta po id i o soft
-    // delete nic nie wie, bo obsługuje też listę z `includeDeleted=1`.
-    leadRow(id, user);
+    /*
+     * Domknięcie 2026-11-28 (pkt 3): szansa w koszu — 410 `LEAD_IN_TRASH` z minimum do ekranu
+     * „Ta szansa jest w koszu” (nazwa, kto/kiedy usunął). Tylko dla konta, które i tak ją widzi
+     * (`leadRow` z `includeDeleted` sprawdza zasięg — cudza = 404 jak dotąd, bez wycieku nazwy).
+     * Przywraca ten, kto może `POST /:id/restore` (zapis `handlowy/leady` + zasięg) — front liczy
+     * to z tych samych uprawnień.
+     */
+    const trashed = leadRow(id, user, true);
+    if (trashed.deletedAt) {
+      const del = db
+        .select({ userLabel: schema.activityLog.userLabel, createdAt: schema.activityLog.createdAt })
+        .from(schema.activityLog)
+        .where(and(eq(schema.activityLog.entityType, ENTITY), eq(schema.activityLog.entityId, id), eq(schema.activityLog.action, "deleted")))
+        .orderBy(desc(schema.activityLog.id))
+        .get();
+      // 410 jest „heurystycznie cache'owalne” — bez `no-store` przeglądarka po „Przywróć” podawała
+      // z pamięci podręcznej starą odpowiedź „w koszu” (sprawdzone w Chromium).
+      c.header("Cache-Control", "no-store");
+      return c.json(
+        {
+          success: false,
+          error: "Ta szansa jest w koszu",
+          code: "LEAD_IN_TRASH",
+          lead: { id, title: trashed.title, deletedAt: trashed.deletedAt, deletedBy: del?.userLabel ?? null },
+        },
+        410
+      );
+    }
+    // `loadLeads` czyta po id i o soft delete nic nie wie (obsługuje też `includeDeleted=1`).
     const lead = loadLead(db, id, now);
     if (!lead) throw new ApiError(404, "Szansa nie istnieje");
 
@@ -1055,7 +1081,18 @@ app.get("/:id{[0-9]+}", async (c) => {
     // Oferty i zlecenia szansy: pełne wiersze (na karcie jest ich kilka, nie tysiące).
     // Sumy ofert niosą koszty i marżę — te same pola, które /offers przycina bez
     // klucza `technical/oferty-koszty` (docs/AUDYT-UPRAWNIEN-B.md #2).
-    const offers = canSeeOfferCosts(c) ? offerRows(id) : redactOfferCosts(offerRows(id));
+    /*
+     * Bugfixy po 1.26.2 (pkt 1): wersja ZASTĄPIONA (w rodzinie nowsza wysłana/zaakceptowana —
+     * ta sama reguła co win-prefill i zakładka Oferty, `offerSupersededBySync`) ma na karcie
+     * status `superseded` + `supersededBy`, jak w `/offers`. Wtedy wszystkie filtry karty
+     * „wysłana” same ją pomijają (wyróżniona, akcja wygranej, „Wygrana z tą ofertą”).
+     * Wyłącznie odpowiedź karty — `offerRows` (win-prefill, kwoty) bez zmian.
+     */
+    const offerList = offerRows(id).map((r) => {
+      const supersededBy = offerSupersededBySync(db, r);
+      return supersededBy ? { ...r, status: "superseded" as const, supersededBy } : { ...r, supersededBy: null };
+    });
+    const offers = canSeeOfferCosts(c) ? offerList : redactOfferCosts(offerList);
     const orders = db
       .select()
       .from(schema.orders)
@@ -2051,11 +2088,54 @@ app.get("/:id{[0-9]+}/order-prefill", async (c) => {
     const lat = objectHasCoords ? object!.latitude : lead.lat;
     const lng = objectHasCoords ? object!.longitude : lead.lng;
 
+    /*
+     * A5 (ankieta zlecenia 2026-11-28): warunki handlowe z TEJ SAMEJ funkcji co arkusz wygranej (`buildWinContext`,
+     * domyślnie wybrana oferta szansy — CRM albo V-Tools): kwoty i linie GI/OFI z oferty zamiast szacunku, długość
+     * umowy, dzierżawa, liczba kamer, numer V-Tools, linia „Wdrożenie wg oferty …” w uwagach, kontakt na obiekcie,
+     * termin startu i typ instalacji z szansy. Osoby, płatnik i lokalizacja zostają jak dotąd (niżej).
+     * A4: `win` mówi formularzowi, czy wysłanie może zamknąć szansę wspólną ścieżką `POST /leads/:id/win`.
+     */
+    /*
+     * R3 (retest ankiety 2026-11-28): `?offerId=` (ujemne = V-Tools, jak w arkuszu wygranej) — formularz z kilkoma
+     * ofertami szansy daje wybór „Zlecenie wg oferty: …” i po zmianie pobiera warunki WYBRANEJ oferty. Bez parametru —
+     * wybór domyślny arkusza (`pickLeadOffer`, ta sama reguła co `chosenOffer` karty szansy).
+     */
+    const rawOfferChoice = c.req.query("offerId");
+    const offerChoice = rawOfferChoice ? optInt(rawOfferChoice, "offerId") ?? undefined : undefined;
+    let winCtx: WinContext | null = null;
+    try {
+      winCtx = buildWinContext(user, lead, offerChoice);
+    } catch (e) {
+      if (!(e instanceof ApiError)) throw e;
+      // Oferta spoza szansy (np. usunięta w międzyczasie) — 400 jak w arkuszu, a nie cichy wybór domyślny.
+      if (offerChoice !== undefined) throw e;
+    }
+    const wv = winCtx?.prefill.values;
+    const numStr = (v: number | null | undefined) => (v != null && Number.isFinite(v) ? String(v) : "");
+    const selectedOffer = winCtx?.prefill.offers.find((o) => o.id === winCtx!.prefill.selectedOfferId) ?? null;
+    const winBlock =
+      lead.orderId != null
+        ? "Szansa ma już zlecenie"
+        : lead.wonChanges != null
+          ? "Szansa jest już wygrana (odnowienie bez zlecenia)"
+          : lead.stage === "przegrany"
+            ? "Szansa jest przegrana"
+            : lead.kind === "odnowienie"
+              ? "Odnowienie zapisuje się wygraną na karcie szansy (bez zlecenia)"
+              : !winCtx
+                ? "Nie udało się przygotować wygranej"
+                : null;
+    // A10: kwoty obiektu szansy (jak karta szansy — obiekt szansy jest „mój” w sales-scope), bez klucza Obiektów.
+    const objSum = lead.objectId != null ? objectSummary(lead.objectId) : null;
+    const siteFromLead = lead.siteContactId != null && !!wv;
+
     return c.json({
       success: true,
       data: {
         leadId: lead.id,
         leadTitle: lead.title,
+        leadStage: lead.stage,
+        leadKind: lead.kind ?? null,
         // Szansa z już założonym zleceniem: formularz ma o tym powiedzieć ZANIM
         // ktoś wypełni siedem kroków — backend i tak odrzuci zapis (409).
         leadOrderId: lead.orderId,
@@ -2086,6 +2166,76 @@ app.get("/:id{[0-9]+}/order-prefill", async (c) => {
         interventionGroup: services.includes("gi"),
         monthlyAmount: lead.estimatedMonthly != null ? String(lead.estimatedMonthly) : "",
         objectServices: uniq.map((service) => ({ service, startDate: today, startEstimated: true })),
+        ...(wv
+          ? {
+              isCameraInstallation: wv.isCameraInstallation || services.includes("kamery"),
+              videoReception: wv.videoReception || services.includes("wideorecepcja"),
+              interventionGroup: wv.interventionGroup || services.includes("gi"),
+              monthlyAmount: numStr(wv.monthlyAmount),
+              monthlyGi: numStr(wv.monthlyGi),
+              monthlyOfi: numStr(wv.monthlyOfi),
+              contractLengthMonths: numStr(wv.contractLengthMonths),
+              rentalAmount: numStr(wv.rentalAmount),
+              rentalLengthMonths: numStr(wv.rentalLengthMonths),
+              cameraCount: numStr(wv.cameraCount),
+              serviceStartDate: wv.serviceStartDate || "",
+              invoiceIssuer: wv.invoiceIssuer || "",
+              notes: wv.notes || "",
+              vtoolsOfferNumber: winCtx?.ext?.number ?? "",
+              objectInstallationType: wv.objectInstallationType,
+              objectServices: wv.objectServices.length
+                ? wv.objectServices
+                : uniq.map((service) => ({ service, startDate: today, startEstimated: true })),
+              ...(siteFromLead
+                ? { contactPerson: wv.contactPerson, contactPhone: wv.contactPhone, contactEmail: wv.contactEmail }
+                : {}),
+            }
+          : {}),
+        /*
+         * A8 + R5 (retest ankiety 2026-11-28): siedziba nowego kontrahenta WYŁĄCZNIE z danych prospekta (wykaz VAT
+         * zapisany w szansie). Bez nich — puste: adres OBIEKTU nie jest siedzibą (arkusz wygranej ma własny
+         * fallback na adres szansy, formularz go nie dziedziczy, bo podpisuje te dane „Siedziba z wykazu VAT”).
+         */
+        contractorAddress: lead.prospectAddress || "",
+        contractorCity: lead.prospectAddress ? lead.prospectCity || "" : "",
+        contractorPostalCode: lead.prospectAddress ? lead.prospectPostalCode || "" : "",
+        offer: selectedOffer
+          ? {
+              id: selectedOffer.id,
+              source: selectedOffer.source,
+              label: selectedOffer.source === "vtools" ? selectedOffer.number : `oferta ${selectedOffer.number}`,
+              monthlyNet: selectedOffer.monthlyNet,
+              oneTimeNet: selectedOffer.oneTimeNet,
+            }
+          : null,
+        /*
+         * R3: oferty do wyboru — TA SAMA lista co arkusz wygranej (`winOfferOptions`), tylko te, które da się
+         * wygrać. Więcej niż jedna = formularz pokazuje wybór i NIE wybiera sam po cichu.
+         */
+        offers: (winCtx?.prefill.offers ?? [])
+          .filter((o) => o.selectable)
+          .map((o) => ({
+            id: o.id,
+            source: o.source,
+            label: o.source === "vtools" ? o.number : `oferta ${o.number}`,
+            status: o.status,
+            date: o.date,
+            monthlyNet: o.monthlyNet,
+            oneTimeNet: o.oneTimeNet,
+            contractMonths: o.contractMonths,
+          })),
+        selectedOfferId: winCtx?.prefill.selectedOfferId ?? null,
+        win: { possible: winBlock == null, reason: winBlock },
+        objectAmounts: objSum
+          ? {
+              monthlyTotal: objSum.monthlyTotal,
+              monthlyZdw: objSum.monthlyZdw,
+              monthlyOfi: objSum.monthlyOfi,
+              monthlyGi: objSum.monthlyGi,
+              monthlyRental: objSum.monthlyRental,
+              cameraCount: objSum.cameraCount,
+            }
+          : null,
       },
     });
   } catch (error) {
@@ -2402,6 +2552,13 @@ interface WinValues {
   contractorPostalCode: string;
   contractorPhone: string;
   contractorEmail: string;
+  /**
+   * A4 (ankieta zlecenia 2026-11-28): pola formularza `/orders/formularz`, którego wysłanie z szansy idzie tą samą
+   * ścieżką wygranej. Arkusz wygranej ich nie pokazuje (prefill ich nie niesie), ale zlecenie je ma.
+   */
+  megaphoneCount?: number | null;
+  vtoolsOfferNumber?: string;
+  internetIncluded?: boolean;
 }
 
 /** Pola, bez których zlecenie nie powstanie (NOT NULL w `orders`). */
@@ -3287,6 +3444,10 @@ const WIN_INPUT_KEYS: (keyof WinValues)[] = [
   "contractorPostalCode",
   "contractorPhone",
   "contractorEmail",
+  // A4 (ankieta zlecenia): formularz z szansy wysyła też te pola zlecenia (nr V-Tools z oferty V-Tools i tak wygrywa niżej).
+  "megaphoneCount",
+  "vtoolsOfferNumber",
+  "internetIncluded",
 ];
 
 /**
@@ -3420,7 +3581,13 @@ app.post("/:id{[0-9]+}/win", async (c) => {
 
     if (lead.orderId != null) {
       const o = db.select({ n: schema.orders.orderNumber }).from(schema.orders).where(eq(schema.orders.id, lead.orderId)).get();
-      throw new ApiError(409, `Szansa ma już zlecenie ${o?.n ?? `#${lead.orderId}`} — wygrana jest zamknięta`);
+      // H1 (retest ankiety 2026-11-28): id i numer zlecenia w odpowiedzi — formularz po utraconej odpowiedzi
+      // (ponowne „Wyślij”) prowadzi wprost do istniejącego zlecenia zamiast zostawiać ślepy błąd.
+      throw new GateError(409, `Szansa ma już zlecenie ${o?.n ?? `#${lead.orderId}`} — wygrana jest zamknięta`, {
+        code: "LEAD_HAS_ORDER",
+        orderId: lead.orderId,
+        orderNumber: o?.n ?? null,
+      });
     }
     if (lead.wonChanges != null) {
       // Odnowienie wygrane bez zlecenia — zmiana warunków już zapisana na obiekcie.
@@ -3606,6 +3773,10 @@ app.post("/:id{[0-9]+}/win", async (c) => {
     if (mode === "renewal") {
       if (!ctx.object || !changes) throw new ApiError(400, "Odnowienie wymaga obiektu z kartoteki — wskaż obiekt w szansie");
       if (lead.wonChanges) throw new ApiError(409, "Zmiana warunków z tej szansy jest już zapisana na obiekcie");
+      // R4: próba (`dryRun`) nigdy nie zapisuje — także odnowienia (formularz zlecenia go nie wysyła, ale API przyjmie).
+      if (b.dryRun === true && !(changes.effectiveDate > zonedNow().slice(0, 10) && b.confirmEarly !== true)) {
+        return c.json({ success: true, data: { dryRun: true, ok: true, mode, offerId: ctx.offer?.id ?? (ctx.ext ? -ctx.ext.id : null) } });
+      }
       /*
        * T1-Ś2 (ekipa L4): odnowienie z datą zmiany w przyszłości — to samo jawne potwierdzenie co „Wprowadź do
        * kartoteki” zlecenia (`APPLY_BEFORE_EFFECTIVE` + `confirmEarly: true`, src/routes/orders.ts). Kwoty obiektu
@@ -3769,6 +3940,16 @@ app.post("/:id{[0-9]+}/win", async (c) => {
     } catch (err) {
       if (err instanceof ValidationError) throw new ApiError(400, err.message);
       throw err;
+    }
+
+    /*
+     * R4 (retest ankiety 2026-11-28): `dryRun: true` = te same bramki co zapis (braki WIN_MISSING, zakresy, 403
+     * CHANGES_NEED_OBJECTS_EDIT, walidacja zlecenia) BEZ transakcji — formularz `/orders/formularz` sprawdza wygraną
+     * przed „Wyślij”, pokazuje braki przy polach i (przy odmowie, która nie jest błędem danych) zapisuje zlecenie starą
+     * ścieżką zamiast kończyć ślepym błędem. Nic nie jest zapisywane.
+     */
+    if (b.dryRun === true) {
+      return c.json({ success: true, data: { dryRun: true, ok: true, mode, offerId: ctx.offer?.id ?? (ctx.ext ? -ctx.ext.id : null) } });
     }
 
     const result = db.transaction((tx) => {

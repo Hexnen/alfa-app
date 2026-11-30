@@ -137,6 +137,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const logout = useCallback(async () => {
     await postJson("/api/auth/logout", {}).catch(() => {});
+    /*
+     * R7 (retest ankiety zlecenia 2026-11-28): szkice formularza zlecenia (`orderIntakeDraft…`, także stare
+     * `orderIntakeExpandDraft`) z danymi klientów nie przeżywają wylogowania. Klucz szkicu i tak zawiera id
+     * użytkownika (inne konto go nie odczyta) — to drugi bezpiecznik: dane nie zostają na wspólnym komputerze.
+     */
+    try {
+      for (let i = localStorage.length - 1; i >= 0; i--) {
+        const k = localStorage.key(i);
+        if (k && k.startsWith("orderIntake")) localStorage.removeItem(k);
+      }
+    } catch {
+      /* storage niedostępny — nic do sprzątania */
+    }
     setUser(null);
     // Twardy reset stanu apki po wylogowaniu.
     window.location.reload();

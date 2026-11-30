@@ -17,11 +17,39 @@
 
 const DECIMAL_RE = /^-?(?:\d+(?:[.,]\d*)?|[.,]\d+)$/;
 
+/*
+ * R6 (retest ankiety 2026-11-28): kwota przysłana jako STRING „1.500” jest niejednoznaczna — w Polsce kropka
+ * bywa separatorem tysięcy (1500), a parser czytał ją jako kropkę dziesiętną (1,50). Reguła jak na froncie
+ * (`ambiguousAmountError` w frontend/src/components/kadry/shared.ts): kropka z DOKŁADNIE trzema cyframi po niej,
+ * bez przecinka, przy 1–3 cyfrach przed nią (pierwsza nie-zero). „1.5”, „1.50”, „1,500”, „0.125”, „1500”
+ * przechodzą jak dotąd; liczby JSON (typ number) nie podlegają regule — tam nie ma czego zgadywać.
+ * Tylko dla KWOT — ilości i mnożniki („1.500” m kabla) czytają się po staremu.
+ */
+const AMBIGUOUS_THOUSANDS_RE = /^-?[1-9]\d{0,2}\.\d{3}$/;
+
+/**
+ * Komunikat błędu dla niejednoznacznej kwoty-stringu („Abonament: niejednoznaczne „1.500” — wpisz 1500 albo
+ * 1,50”) albo `null`. Białe znaki są pomijane (parsery tras i tak je zdejmują).
+ */
+export function ambiguousAmountError(raw: unknown, label: string): string | null {
+  if (typeof raw !== "string") return null;
+  const t = raw.replace(/\s/g, "");
+  if (!AMBIGUOUS_THOUSANDS_RE.test(t)) return null;
+  const thousands = t.replace(".", "");
+  const decimal = Number(t).toFixed(2).replace(".", ",");
+  return `${label}: niejednoznaczne „${raw.trim()}” — wpisz ${thousands} albo ${decimal}`;
+}
+
 export interface ParseMoneyOptions {
   /** Dolna granica (włącznie). Domyślnie 0. */
   min?: number;
   /** Zaokrąglenie do grosza (domyślnie tak). `false` = surowa wartość. */
   round?: boolean;
+  /**
+   * Kwota (domyślnie tak) — string „1.500” to błąd (R6, `ambiguousAmountError`). `false` dla pól, które
+   * nie są kwotą (np. stawka VAT).
+   */
+  amount?: boolean;
 }
 
 export type ParseMoneyResult =
@@ -47,6 +75,8 @@ export function parseMoney(
     if (!DECIMAL_RE.test(t)) {
       return { error: `${label} musi być liczbą (np. 1234,56 — bez spacji)` };
     }
+    const ambiguous = opts.amount === false ? null : ambiguousAmountError(t, label);
+    if (ambiguous) return { error: ambiguous };
     n = Number(t.replace(",", "."));
   } else {
     return { error: `${label} musi być liczbą` };

@@ -10,6 +10,7 @@ import type {
 } from "../db/schema.js";
 import { getUser } from "../middleware/auth.js";
 import { getCompanyConfig } from "../lib/company-config.js";
+import { logActivity } from "../lib/activity-log.js";
 import { pricingFor } from "../lib/margin.js";
 import { parseMoney } from "../lib/money.js";
 import {
@@ -679,6 +680,65 @@ app.put("/items/:id", async (c) => {
 });
 
 /**
+ * „CENA AKTUALNA — POTWIERDŹ” (bugfixy po 1.26.2). Wiek ceny przestawiała wyłącznie
+ * ZMIANA kwoty, więc sprawdzona i poprawna cena świeciła „do odświeżenia”, dopóki
+ * ktoś jej sztucznie nie zmienił. Ta akcja odświeża stempel `price_updated_at` bez
+ * ruszania kwot i zostawia ślad w dzienniku (`entity_type = 'warehouse_item'`,
+ * `field = 'price_confirmed'`): kto i kiedy potwierdził, z kwotami w chwili
+ * potwierdzenia. Uprawnienie jak przy edycji ceny (zapis w `technical/magazyn`,
+ * pilnuje strażnik zakładek). Ustawia też `updated_by` — to zapis kartoteki
+ * (lista „Do przejrzenia” katalogu startowego traktuje go jak potwierdzenie).
+ */
+app.post("/items/:id/confirm-price", async (c) => {
+  const id = parseInt(c.req.param("id"));
+  if (!Number.isInteger(id) || id <= 0) return jsonError(c, 400, "Nieprawidłowy identyfikator towaru");
+  const user = getUser(c);
+  try {
+    const result = db.transaction((tx) => {
+      const cur = tx.select().from(schema.warehouseItems).where(eq(schema.warehouseItems.id, id)).get();
+      if (!cur) throw new ApiError(404, "Nie znaleziono towaru");
+      if (cur.isArchived) throw new ApiError(409, "Towar jest w archiwum — przywróć go, zanim potwierdzisz cenę");
+      if (cur.purchasePrice === null && cur.salePrice === null)
+        throw new ApiError(400, "Towar nie ma ceny — wpisz ją w edycji, potwierdzać nie ma czego");
+      const now = nowISO();
+      const updated = tx
+        .update(schema.warehouseItems)
+        .set({ priceUpdatedAt: now, updatedBy: user?.email ?? null, updatedAt: now })
+        .where(eq(schema.warehouseItems.id, id))
+        .returning()
+        .get();
+      const fmt = (v: number | null) => (v === null ? "—" : `${String(v).replace(".", ",")} zł`);
+      logActivity(tx, {
+        entityType: "warehouse_item",
+        entityId: id,
+        user,
+        action: "updated",
+        field: "price_confirmed",
+        oldValue: cur.priceUpdatedAt,
+        newValue: now,
+        // H2 (test 2026-11-28): bez ceny zakupu — jak przy usługach (dziennik bywa czytany
+        // przez konta bez wglądu w koszty); kwoty i tak się nie zmieniły.
+        summary: `Potwierdzono aktualność ceny towaru „${cur.name}” bez zmiany (sprzedaż ${fmt(cur.salePrice)})`,
+      });
+      return updated;
+    });
+    const label = userLabelByEmail();
+    return c.json({
+      success: true,
+      data: {
+        ...itemWithoutPhoto(result),
+        createdByLabel: label(result.createdBy),
+        updatedByLabel: label(result.updatedBy),
+      },
+      message: "Cena potwierdzona jako aktualna",
+    });
+  } catch (err) {
+    if (err instanceof ApiError) return jsonError(c, err.status, err.message);
+    throw err;
+  }
+});
+
+/**
  * Przywrócenie z archiwum — lustro DELETE: zmienia WYŁĄCZNIE flagę archiwum
  * (+ stempel edycji). Wcześniej front robił to PUT-em z odtworzonym body i po
  * drodze gubił ceny, producenta i wiek ceny — pełna podmiana kartoteki to nie
@@ -837,7 +897,7 @@ function parseSourceFields(
   if (net.error) return { error: net.error };
   const gross = parseMoney(body.lastPriceGross, `${label}: cena brutto`);
   if (gross.error) return { error: gross.error };
-  const vat = parseMoney(body.vatRate, `${label}: stawka VAT`);
+  const vat = parseMoney(body.vatRate, `${label}: stawka VAT`, { amount: false });
   if (vat.error) return { error: vat.error };
   // `?? null` nie jest ozdobą: w typie `parseMoney` gałąź błędu ma `error: string`,
   // a puste `""` jest falsy — po `if (error)` TypeScript nie zwęża unii do końca

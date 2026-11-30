@@ -276,8 +276,10 @@ export function stageStep(lead: Pick<LeadDetail, "stage" | "kind">): { n: number
 }
 
 /** Jedno zdanie prowadzenia pod paskiem etapu (wygrana bez zlecenia — inaczej). */
-function guideText(lead: LeadDetail): string {
+function guideText(lead: LeadDetail, editable: boolean): string {
   const g = STAGE_GUIDE[lead.stage];
+  // T11 (test 2026-11-28): konto z podglądem nie ma „Wznów” — nie obiecujemy przycisku, którego nie widzi.
+  if (lead.stage === "przegrany" && !editable) return `${g.what} Jeśli klient wróci, szansę wznowi jej opiekun.`;
   if (lead.stage === "wygrany" && lead.orderId == null && lead.kind !== "odnowienie") {
     return "Klient się zgodził, ale zlecenie jeszcze nie powstało — kliknij „Dokończ zlecenie”.";
   }
@@ -402,7 +404,7 @@ function StageBar({
         })}
       </div>
       <p className="mt-1 text-[13px] leading-snug text-muted-foreground" data-testid="lead-stage-guide">
-        {guideText(lead)}
+        {guideText(lead, editable)}
         {!closed && editable && !hasOrder && LEAD_OPEN_STAGES.some((s) => s !== lead.stage && (blockedCount(lead, s) ?? 0) > 0) && (
           <span className="hidden text-xs md:inline"> (Kłódka z liczbą przy etapie = tyle jeszcze brakuje, żeby do niego przejść.)</span>
         )}

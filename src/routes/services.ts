@@ -26,6 +26,7 @@ import {
   type ServiceSystem,
 } from "../db/schema.js";
 import { marginOf } from "../lib/margin.js";
+import { logActivity } from "../lib/activity-log.js";
 import { parseMoney } from "../lib/money.js";
 
 const app = new Hono();
@@ -293,6 +294,58 @@ app.put("/:id", async (c) => {
       updatedByLabel: label(result[0].updatedBy),
     },
     message: "Usługa zaktualizowana",
+  });
+});
+
+/**
+ * „CENA AKTUALNA — POTWIERDŹ” (bugfixy po 1.26.2) — lustro akcji z Magazynu
+ * (`POST /warehouse/items/:id/confirm-price`): odświeża stempel `price_updated_at`
+ * BEZ zmiany kosztu i ceny, ustawia `updated_by` i zapisuje w dzienniku
+ * (`entity_type = 'service'`, `field = 'price_confirmed'`), kto i kiedy potwierdził.
+ * Uprawnienie jak edycja stawki: własny zapis w katalogu Usług.
+ */
+app.post("/:id/confirm-price", async (c) => {
+  if (!canWriteServices(c)) return forbiddenWrite(c);
+  const id = parseInt(c.req.param("id"));
+  if (!Number.isInteger(id) || id <= 0)
+    return c.json<ApiResponse<null>>({ success: false, error: "Nieprawidłowy identyfikator usługi" }, 400);
+  const user = getUser(c);
+  const result = db.transaction((tx) => {
+    const cur = tx.select().from(schema.services).where(eq(schema.services.id, id)).get();
+    if (!cur) return { status: 404 as const, error: "Nie znaleziono usługi" };
+    if (!cur.active) return { status: 409 as const, error: "Usługa jest w archiwum — przywróć ją, zanim potwierdzisz stawkę" };
+    const now = new Date().toISOString();
+    const row = tx
+      .update(schema.services)
+      .set({ priceUpdatedAt: now, updatedBy: user?.email ?? null, updatedAt: now })
+      .where(eq(schema.services.id, id))
+      .returning()
+      .get();
+    const fmt = (v: number) => `${String(v).replace(".", ",")} zł`;
+    logActivity(tx, {
+      entityType: "service",
+      entityId: id,
+      user,
+      action: "updated",
+      field: "price_confirmed",
+      oldValue: cur.priceUpdatedAt,
+      newValue: now,
+      // Koszt bez kwoty — dziennik bywa czytany przez konta bez wglądu w koszty.
+      summary: `Potwierdzono aktualność stawki usługi „${cur.name}” bez zmiany (cena ${fmt(cur.price)}, koszt bez zmian)`,
+    });
+    return { status: 200 as const, row };
+  });
+  if (result.status !== 200)
+    return c.json<ApiResponse<null>>({ success: false, error: result.error }, result.status);
+  const label = userLabelByEmail();
+  return c.json({
+    success: true,
+    data: {
+      ...withMargin(result.row),
+      createdByLabel: label(result.row.createdBy),
+      updatedByLabel: label(result.row.updatedBy),
+    },
+    message: "Stawka potwierdzona jako aktualna",
   });
 });
 

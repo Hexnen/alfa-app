@@ -115,6 +115,14 @@ interface OfferEditorProps {
    * założonej oferty; dalsza operacja idzie już na nią.
    */
   ensureOfferId?: () => Promise<number>;
+  /**
+   * NOWA OFERTA Z LISTY (O11, bugfixy po 1.26.2): zmiany nagłówka niezapisanej oferty
+   * NIE zakładają jej w bazie — trafiają tu (rodzic trzyma je lokalnie i oddaje przy
+   * `ensureOfferId`). Numer nadaje się dopiero przy pierwszej treści (sekcja, pakiet,
+   * opis), więc porzucenie dokumentu nie zostawia szkicu ani luki w numeracji.
+   * Wyjątek: wybór szansy zakłada ofertę od razu (backend uzupełnia z niej klienta).
+   */
+  onDraftHeader?: (patch: Record<string, unknown>) => void;
   /** Zapis do biblioteki (pakiety) — tylko z kluczem `technical/oferty`. Domyślnie tak. */
   libraryEditable?: boolean;
   /** Oferta otwarta z karty szansy: bez pola „Szansa” (oferta zostaje przy szansie). */
@@ -150,6 +158,7 @@ export function OfferEditor({
   onReloadPackages,
   backLabel = "Lista ofert",
   ensureOfferId,
+  onDraftHeader,
   libraryEditable = true,
   leadLocked = false,
   onWin,
@@ -259,9 +268,20 @@ export function OfferEditor({
     notes: offer.notes ?? "",
   });
   const [busy, setBusy] = useState(false);
+  /**
+   * R7 (bugfixy po 1.26.2): informacja po dodaniu/przeliczeniu pakietu — ilości towaru
+   * w jednostce niepodzielnej zaokrąglone w górę (`warnings` z backendu). Zostaje do
+   * zamknięcia, bo dotyczy konkretnych pozycji, które handlowiec ma sprawdzić.
+   */
+  const [notice, setNotice] = useState<string[] | null>(null);
   const [addCategory, setAddCategory] = useState<OfferSectionCategory | null>(null);
   const [repriceOpen, setRepriceOpen] = useState(false);
   const [addTextOpen, setAddTextOpen] = useState(false);
+  /**
+   * „Własny opis” na ofercie jeszcze niezapisanej (T1, test 2026-11-28): pusty blok
+   * żyje tylko na ekranie — oferta (i numer) powstaje dopiero, gdy coś w nim wpiszesz.
+   */
+  const [pendingCustomText, setPendingCustomText] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   /** Współrzędne otwartego menu „Udostępnij"; null = zamknięte. */
   const [shareMenu, setShareMenu] = useState<{ x: number; y: number } | null>(null);
@@ -311,6 +331,7 @@ export function OfferEditor({
     setForm(formFrom(offer));
     setItemErrors({});
     setTrashSeen(false);
+    setNotice(null);
     // Celowo TYLKO `documentKey` — patrz komentarz wyżej.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [documentKey]);
@@ -359,6 +380,10 @@ export function OfferEditor({
       const payload: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(patch)) {
         payload[k] = k === "validUntil" ? (v as string) || null : v;
+      }
+      if (offer.id <= 0 && onDraftHeader && !(payload.leadId != null)) {
+        onDraftHeader(payload);
+        return;
       }
       const res = await offersApi.update(await oid(), payload);
       if (res.data) onChange(res.data);
@@ -815,7 +840,9 @@ export function OfferEditor({
         )}
         {unsaved && (
           <span className={pillClass("neutral")} data-testid="oferta-unsaved">
-            niezapisana — powstanie przy pierwszej zmianie
+            {onDraftHeader
+              ? "niezapisana — numer nada się przy pierwszej sekcji albo wpisanym opisie"
+              : "niezapisana — powstanie przy pierwszej zmianie"}
           </span>
         )}
         {offer.leadId && !leadLocked && canSeeLeads && (
@@ -845,6 +872,25 @@ export function OfferEditor({
           ))}
         <div className="ml-auto">{docActions}</div>
       </div>
+
+      {notice && notice.length > 0 && (
+        <div
+          className="flex items-start gap-2 rounded-md border border-sky-300 bg-sky-50 p-3 text-sm text-sky-900 dark:border-sky-700 dark:bg-sky-950/40 dark:text-sky-200"
+          role="status"
+          data-testid="oferta-notice"
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+          <div className="min-w-0 flex-1 space-y-1">
+            <p className="font-medium">Ilości z pakietu zaokrąglone w górę do całych sztuk — sprawdź pozycje:</p>
+            {notice.map((m) => (
+              <p key={m}>{m}</p>
+            ))}
+          </div>
+          <Button variant="ghost" size="sm" className="h-7 px-2" onClick={() => setNotice(null)} aria-label="Zamknij informację">
+            OK
+          </Button>
+        </div>
+      )}
 
       {/* PO AKCEPTACJI LEJEK ZOSTAJE OTWARTY. Backend świadomie nie przestawia
           etapu szansy — „wygrany” zamyka lejek i wpisuje datę, a to decyzja
@@ -1241,6 +1287,7 @@ export function OfferEditor({
               onReexpand={async (params) => {
                 const res = await offersApi.reexpandSection(offer.id, section.id, params);
                 if (res.data) onChange(res.data);
+                setNotice(res.warnings?.length ? res.warnings : null);
               }}
               onRemoveSection={async () => {
                 const res = await offersApi.removeSection(offer.id, section.id);
@@ -1432,11 +1479,29 @@ onChange={(e) => {
             open={openHead.texts}
             onToggle={() => setOpenHead((p) => ({ ...p, texts: !p.texts }))}
           >
+            {pendingCustomText && unsaved && (
+              <TextBlockRow
+                block={{ id: 0, offerId: 0, textId: null, title: "", body: "", position: 0, createdAt: "", updatedAt: "" }}
+                canEdit={canEdit}
+                isFirst
+                isLast
+                onPatch={async (patch) => {
+                  if (!(patch.title ?? "").trim() && !(patch.body ?? "").trim()) return;
+                  const res = await offersApi.addTextBlock(await oid(), patch);
+                  setPendingCustomText(false);
+                  if (res.data) onChange(res.data);
+                }}
+                onMove={() => undefined}
+                onRemove={() => setPendingCustomText(false)}
+              />
+            )}
             {textBlocks.length === 0 ? (
+              !(pendingCustomText && unsaved) && (
               <p className="text-xs text-muted-foreground">
                 Powtarzalne teksty handlowe — warunki gwarancji, zakres wsparcia,
                 warunki płatności. Wydrukują się na dole oferty, pod uwagami.
               </p>
+              )
             ) : (
               <div className="space-y-2">
                 {textBlocks.map((block, i) => (
@@ -1469,10 +1534,12 @@ onChange={(e) => {
                   size="sm"
                   disabled={busy}
                   onClick={() =>
-                    run(async () => {
-                      const res = await offersApi.addTextBlock(await oid(), {});
-                      if (res.data) onChange(res.data);
-                    })
+                    unsaved
+                      ? setPendingCustomText(true)
+                      : run(async () => {
+                          const res = await offersApi.addTextBlock(await oid(), {});
+                          if (res.data) onChange(res.data);
+                        })
                   }
                   {...tip("Pusty blok do napisania na miejscu — tylko na tej ofercie, bez zapisu do biblioteki")}
                 >
@@ -1700,6 +1767,7 @@ onChange={(e) => {
                 : {}),
             });
             if (res.data) onChange(res.data);
+            setNotice(res.warnings?.length ? res.warnings : null);
           }}
         />
       )}
@@ -1795,15 +1863,25 @@ function TextBlockRow({
 }) {
   const [title, setTitle] = useState(block.title);
   const [body, setBody] = useState(block.body);
-  const titleRef = useRef<HTMLInputElement>(null);
-  const bodyRef = useRef<HTMLTextAreaElement>(null);
-
-  useEffect(() => {
-    if (document.activeElement !== titleRef.current) setTitle(block.title);
-  }, [block.title]);
-  useEffect(() => {
-    if (document.activeElement !== bodyRef.current) setBody(block.body);
-  }, [block.body]);
+  /*
+   * Resynchronizacja bez efektu (lint `set-state-in-effect`, domknięcie 2026-11-28): wzorzec
+   * „dostosuj stan przy zmianie propa” w trakcie renderu. Pamiętamy ostatnio widzianą wartość
+   * z serwera; gdy się zmieni, a pole nie ma fokusu (stan z onFocus/onBlur zamiast
+   * `document.activeElement`), przejmujemy ją. Ta sama semantyka co dawny efekt: zmiana z
+   * serwera przy polu z fokusem jest „zobaczona” i nie nadpisze później tego, co ktoś pisze.
+   */
+  const [seenTitle, setSeenTitle] = useState(block.title);
+  const [seenBody, setSeenBody] = useState(block.body);
+  const [titleFocused, setTitleFocused] = useState(false);
+  const [bodyFocused, setBodyFocused] = useState(false);
+  if (block.title !== seenTitle) {
+    setSeenTitle(block.title);
+    if (!titleFocused) setTitle(block.title);
+  }
+  if (block.body !== seenBody) {
+    setSeenBody(block.body);
+    if (!bodyFocused) setBody(block.body);
+  }
 
   const flush = async (patch: { title?: string; body?: string }) => {
     try {
@@ -1822,11 +1900,14 @@ function TextBlockRow({
           className="h-8 text-sm font-medium"
           placeholder="Nagłówek na wydruku (opcjonalny)"
           aria-label="Nagłówek opisu"
-          ref={titleRef}
           value={title}
           disabled={!canEdit}
           onChange={(e) => setTitle(e.target.value)}
-          onBlur={() => title !== block.title && void flush({ title })}
+          onFocus={() => setTitleFocused(true)}
+          onBlur={() => {
+            setTitleFocused(false);
+            if (title !== block.title) void flush({ title });
+          }}
         />
         {canEdit && (
           <div className="flex shrink-0 items-center">
@@ -1867,11 +1948,14 @@ function TextBlockRow({
         className="font-mono text-sm"
         aria-label="Treść opisu"
         placeholder="Treść w prostym markdownie: ## nagłówek, - lista, **pogrubienie**"
-        ref={bodyRef}
         value={body}
         disabled={!canEdit}
         onChange={(e) => setBody(e.target.value)}
-        onBlur={() => body !== block.body && void flush({ body })}
+        onFocus={() => setBodyFocused(true)}
+        onBlur={() => {
+          setBodyFocused(false);
+          if (body !== block.body) void flush({ body });
+        }}
       />
     </div>
   );

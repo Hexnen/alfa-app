@@ -86,6 +86,20 @@ export const API_ERROR_TEXT: Record<string, string> = {
   REQUEST_NO_PROJECT: "Najpierw załóż albo podepnij projekt — dopiero wtedy można go oznaczyć jako gotowy.",
   PROJECT_EMPTY: "Projekt jest pusty (bez kamer i elementów) — dorysuj go albo potwierdź, że ma zostać przekazany pusty.",
   NETWORK: "Brak połączenia z serwerem — sprawdź internet i spróbuj ponownie.",
+  // Oferty (bugfixy po 1.26.2) — zapas, gdy serwer nie poda zdania (backend daje
+  // konkretny polski komunikat z numerem oferty i ten wygrywa, patrz `apiErrorMessage`).
+  OFFER_FAMILY_ACCEPTED:
+    "W tej rodzinie wersji jest już zaakceptowana oferta i zlecenie — drugiej wersji nie da się zaakceptować. Otwórz zaakceptowaną wersję.",
+  OFFER_FAMILY_HAS_DRAFT:
+    "W tej rodzinie jest już szkic nowej wersji — popraw go zamiast tworzyć kolejną wersję.",
+  OFFER_QTY_NOT_INTEGER:
+    "Towar w sztukach/kompletach musi mieć całą ilość — popraw ilość przy zaznaczonej pozycji.",
+  OFFER_SEND_INCOMPLETE:
+    "Oferty nie da się wysłać — uzupełnij klienta i ceny pozycji (kwota nie może wynosić 0 zł).",
+  LEAD_IN_TRASH:
+    "Szansa tej oferty jest w koszu — przywróć ją na karcie szansy, żeby zmieniać, wysyłać albo akceptować ofertę.",
+  OFFER_SUPERSEDED:
+    "Ta wersja oferty została zastąpiona nowszą wysłaną wersją — otwórz i udostępnij najnowszą wersję.",
 };
 
 const API_ERROR_ENGLISH: [RegExp, string][] = [
@@ -1618,6 +1632,11 @@ export interface PublicOrderIntakeInput {
    * kamer i wideorecepcję. Gdy pole nie przyjdzie, backend liczy je tak samo sam.
    */
   objectServices?: ObjectServiceInput[];
+  /** A8 (ankieta 2026-11-28): dane z wykazu VAT i mail do faktur — tylko dla NOWEGO kontrahenta. */
+  contractorAddress?: string;
+  contractorCity?: string;
+  contractorPostalCode?: string;
+  contractorEmail?: string;
 }
 
 /** Dane firmy dostępne dla formularza publicznego (węższe niż w panelu). */
@@ -3440,6 +3459,11 @@ export const servicesApi = {
   async archive(id: number) {
     return request<ApiResponse<null>>(`/services/${id}`, { method: "DELETE" });
   },
+
+  /** „Cena aktualna — potwierdź”: odświeża datę stawki bez zmiany kwot (wpis w dzienniku). */
+  async confirmPrice(id: number) {
+    return request<ApiResponse<Service>>(`/services/${id}/confirm-price`, { method: "POST" });
+  },
 };
 
 // ---------------------------------------------------------------------------
@@ -4011,10 +4035,22 @@ export const offersApi = {
     return request<ApiResponse<OfferCatalogStock[]>>("/offers/catalog/stock");
   },
 
-  async create(data: Partial<OfferInput> = {}) {
+  /** `origin: "nowa"` — oferta z „Nowa oferta” w module Ofert (wolno ją sprzątnąć, gdy zostanie pusta). */
+  async create(data: Partial<OfferInput> & { origin?: "nowa" } = {}) {
     return request<ApiResponse<Offer>>("/offers", {
       method: "POST",
       body: JSON.stringify(data),
+    });
+  },
+
+  /**
+   * Sprzątanie porzuconych PUSTYCH ofert z „Nowa oferta” tego konta (T1/T2).
+   * Z `ids` — tylko te; bez — wszystkie oznaczone (wejście na listę). Decyduje serwer.
+   */
+  async discardEmpty(ids?: number[]) {
+    return request<ApiResponse<{ deleted: string[] }>>("/offers/discard-empty", {
+      method: "POST",
+      body: JSON.stringify(ids ? { ids } : {}),
     });
   },
 
@@ -4103,7 +4139,8 @@ export const offersApi = {
       isOptional?: boolean;
     }
   ) {
-    return request<ApiResponse<OfferDetail>>(`/offers/${id}/sections`, {
+    // `warnings` (R7): ilości towaru z pakietu zaokrąglone w górę do całych sztuk.
+    return request<ApiResponse<OfferDetail> & { warnings?: string[] }>(`/offers/${id}/sections`, {
       method: "POST",
       body: JSON.stringify(data),
     });
@@ -4132,7 +4169,7 @@ export const offersApi = {
    * pozycje sekcji zgodnie z przepisem pakietu (ręczne zmiany przepadają).
    */
   async reexpandSection(id: number, sectionId: number, params: Record<string, number>) {
-    return request<ApiResponse<OfferDetail>>(`/offers/${id}/sections/${sectionId}/reexpand`, {
+    return request<ApiResponse<OfferDetail> & { warnings?: string[] }>(`/offers/${id}/sections/${sectionId}/reexpand`, {
       method: "POST",
       body: JSON.stringify({ params }),
     });
@@ -4251,14 +4288,14 @@ export const offersApi = {
   },
 
   async createPackage(data: OfferPackageInput) {
-    return request<ApiResponse<OfferPackage>>("/offers/packages", {
+    return request<ApiResponse<OfferPackage> & { warnings?: string[] }>("/offers/packages", {
       method: "POST",
       body: JSON.stringify(data),
     });
   },
 
   async updatePackage(id: number, data: OfferPackageInput) {
-    return request<ApiResponse<OfferPackage>>(`/offers/packages/${id}`, {
+    return request<ApiResponse<OfferPackage> & { warnings?: string[] }>(`/offers/packages/${id}`, {
       method: "PUT",
       body: JSON.stringify(data),
     });
@@ -6441,6 +6478,11 @@ export const warehouseApi = {
       method: "PUT",
       body: JSON.stringify(data),
     });
+  },
+
+  /** „Cena aktualna — potwierdź”: odświeża datę ceny bez zmiany kwot (wpis w dzienniku). */
+  async confirmItemPrice(id: number) {
+    return request<ApiResponse<WarehouseItem>>(`/warehouse/items/${id}/confirm-price`, { method: "POST" });
   },
 
   /** DELETE = archiwizacja towaru (nie usuwa historii) */
@@ -9113,11 +9155,11 @@ export interface CatalogSeedReport {
   after: { towary: number; uslugi: number; pakiety: number; pozycjePakietow: number };
   towary: {
     added: { klucz: string; id: number; name: string; sku: string | null; category: string | null; unit: string; purchasePrice: number | null; salePrice: number | null }[];
-    skipped: { klucz: string; reason: string; existingId: number; name: string }[];
+    skipped: { klucz: string; reason: string; existingId: number; name: string; deleted?: boolean }[];
   };
   uslugi: {
     added: { klucz: string; id: number; name: string; unit: string; cost: number; price: number; billing: "one_time" | "monthly" }[];
-    skipped: { klucz: string; reason: string; existingId: number; name: string }[];
+    skipped: { klucz: string; reason: string; existingId: number; name: string; deleted?: boolean }[];
   };
   pakiety: {
     added: {
@@ -9134,7 +9176,8 @@ export interface CatalogSeedReport {
       expected: number;
       match: boolean;
     }[];
-    skipped: { key: string; reason: string; name: string }[];
+    /** `deleted` — zasiany wcześniej i usunięty ręcznie: pominięty, nie wskrzeszany (T3). */
+    skipped: { key: string; reason: string; name: string; deleted?: boolean }[];
   };
   warnings: string[];
   toVerify: string[];
@@ -11170,6 +11213,10 @@ export interface LeadWinValues {
   contractorPostalCode: string;
   contractorPhone: string;
   contractorEmail: string;
+  /** A4 (ankieta zlecenia): pola formularza `/orders/formularz` wysyłanego przez wspólną ścieżkę wygranej. */
+  megaphoneCount?: number | null;
+  vtoolsOfferNumber?: string;
+  internetIncluded?: boolean;
 }
 
 export interface LeadWinPrefill {
@@ -11443,9 +11490,44 @@ export interface LeadPipelineStats {
  * `GET /leads/:id/order-prefill` — gotowy stan formularza zlecenia. Kierunek
  * jest jednostronny (szansa → zlecenie); formularz publiczny pól nie przyjmuje.
  */
+/** R3: pozycja wyboru „Zlecenie wg oferty: …” w formularzu zlecenia (`id` ujemne = V-Tools). */
+export interface LeadOrderPrefillOffer {
+  id: number;
+  source: "crm" | "vtools";
+  label: string;
+  status: string;
+  date: string;
+  monthlyNet: number;
+  oneTimeNet: number;
+  contractMonths: number | null;
+}
+
 export interface LeadOrderPrefill extends Partial<OrderIntakeFormState> {
   leadId: number;
   leadTitle: string;
+  leadStage?: LeadStage;
+  leadKind?: LeadKind | null;
+  /** A5: wybrana oferta szansy (ta sama co w arkuszu wygranej); `id` ujemne = oferta V-Tools. */
+  offer?: { id: number; source: "crm" | "vtools"; label: string; monthlyNet: number; oneTimeNet: number } | null;
+  /** R3 (retest ankiety): oferty szansy możliwe do wygrania — ta sama lista co arkusz wygranej (`offers` w win-prefill). */
+  offers?: LeadOrderPrefillOffer[];
+  /** R3: oferta wybrana domyślnie (albo wskazana `?offerId=`); `null` = bez oferty. */
+  selectedOfferId?: number | null;
+  /** A4: czy wysłanie formularza zamknie szansę jako wygraną (`POST /leads/:id/win`) — a jeśli nie, dlaczego. */
+  win?: { possible: boolean; reason: string | null };
+  /** A10: kwoty obiektu szansy (widoczne bez klucza Obiektów, jak na karcie szansy). */
+  objectAmounts?: {
+    monthlyTotal: number | null;
+    monthlyZdw: number | null;
+    monthlyOfi: number | null;
+    monthlyGi: number | null;
+    monthlyRental: number | null;
+    cameraCount: number | null;
+  } | null;
+  /** A8: dane nowego kontrahenta z szansy (adres z wykazu VAT). */
+  contractorAddress?: string;
+  contractorCity?: string;
+  contractorPostalCode?: string;
   /**
    * Zlecenie, które ta szansa JUŻ ma. Formularz mówi o tym od razu, zamiast
    * pozwolić wypełnić siedem kroków i dostać 409 przy zapisie.
@@ -11579,8 +11661,21 @@ export const leadsApi = {
   },
 
   /** Stan formularza zlecenia wyliczony z szansy (`/orders/formularz?leadId=`). */
-  async orderPrefill(id: number) {
-    return request<ApiResponse<LeadOrderPrefill>>(`/leads/${id}/order-prefill`);
+  async orderPrefill(id: number, offerId?: number | null) {
+    // R3: `?offerId=` — warunki wskazanej oferty (ujemne = V-Tools); bez — wybór domyślny arkusza wygranej.
+    const q = offerId != null ? `?offerId=${offerId}` : "";
+    return request<ApiResponse<LeadOrderPrefill>>(`/leads/${id}/order-prefill${q}`);
+  },
+
+  /**
+   * R4 (retest ankiety): próba wygranej — te same bramki co `win` (WIN_MISSING, 403, walidacja), bez zapisu.
+   * Rzuca tym samym błędem co `win`; sukces = wygrana z tymi danymi przejdzie.
+   */
+  async winCheck(id: number, data: LeadWinInput) {
+    return request<ApiResponse<{ dryRun: true; ok: true; mode: string; offerId: number | null }>>(`/leads/${id}/win`, {
+      method: "POST",
+      body: JSON.stringify({ ...data, dryRun: true }),
+    });
   },
 
   /** Wartości nowej oferty z szansy — front pokazuje je, a `POST /offers` woła dopiero przy zapisie. */

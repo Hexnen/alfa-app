@@ -11,7 +11,7 @@
  */
 import { Hono } from "hono";
 import { db, schema } from "../src/db/index.js";
-import { like } from "drizzle-orm";
+import { and, eq, inArray, like } from "drizzle-orm";
 import services from "../src/routes/services.js";
 
 let failures = 0;
@@ -67,6 +67,11 @@ async function callOn(a: Hono, method: string, path: string, body?: unknown): Pr
 const call = (method: string, path: string, body?: unknown) => callOn(app, method, path, body);
 
 function cleanup() {
+  const ids = db.select({ id: schema.services.id }).from(schema.services).where(like(schema.services.name, `${PREFIX}%`)).all().map((r) => r.id);
+  if (ids.length)
+    db.delete(schema.activityLog)
+      .where(and(eq(schema.activityLog.entityType, "service"), inArray(schema.activityLog.entityId, ids)))
+      .run();
   db.delete(schema.services)
     .where(like(schema.services.name, `${PREFIX}%`))
     .run();
@@ -123,6 +128,9 @@ try {
     price: "99,99",
   });
   ok("cena z przecinkiem przyjęta", comma.data?.price === 99.99, comma.data);
+  // Parser kwot — ujednolicenie (R6): „1.500” (1500 czy 1,50?) → 400, nie cicha 1,5 zł.
+  const ambig = await call("POST", "/services", { name: `${PREFIX} Kropka`, price: "1.500" });
+  ok("R6: cena „1.500” odrzucona z „1500 albo 1,50”", ambig.status === 400 && /1500 albo 1,50/.test(ambig.error ?? ""), ambig);
 
   // --- Edycja ---------------------------------------------------------------
   const updated = await call("PUT", `/services/${id}`, {
@@ -218,6 +226,31 @@ try {
     .where(like(schema.services.name, `${PREFIX} Przecinek`))
     .all();
   ok("…a pozycja została nietknięta", stillThere[0]?.price === 99.99 && stillThere[0]?.active === true, stillThere[0]);
+
+  // --- „Cena aktualna — potwierdź” (bugfixy po 1.26.2) ----------------------
+  {
+    const OLD = "2024-06-01T08:00:00.000Z";
+    const svc = db.insert(schema.services).values({
+      name: `${PREFIX} Potwierdzana`, category: "montaz", unit: "szt", cost: 40, price: 90, priceUpdatedAt: OLD,
+    } as never).returning().get() as { id: number };
+    const asOffers = await callOn(appOffersOnly, "POST", `/services/${svc.id}/confirm-price`);
+    ok("potwierdzenie stawki z samymi Ofertami → 403", asOffers.status === 403, asOffers);
+    const res = await call("POST", `/services/${svc.id}/confirm-price`);
+    const after = db.select().from(schema.services).where(eq(schema.services.id, svc.id)).get()!;
+    ok("potwierdzenie stawki → 200, stempel odświeżony, kwoty bez zmian",
+      res.status === 200 && after.priceUpdatedAt !== OLD && after.cost === 40 && after.price === 90 && res.data?.priceUpdatedAt === after.priceUpdatedAt, { res, after });
+    ok("updated_by ustawione (zapis kartoteki)", after.updatedBy === "test@example.com", after.updatedBy);
+    const log = db.select().from(schema.activityLog)
+      .where(and(eq(schema.activityLog.entityType, "service"), eq(schema.activityLog.entityId, svc.id))).all();
+    ok("wpis w dzienniku: price_confirmed, kto (user_id) i kiedy; koszt bez kwoty",
+      log.length === 1 && log[0].field === "price_confirmed" && log[0].oldValue === OLD && log[0].userId === realUserId &&
+        /Potwierdzono aktualność stawki/.test(log[0].summary ?? "") && !/40/.test(log[0].summary ?? ""), log);
+    db.update(schema.services).set({ active: false }).where(eq(schema.services.id, svc.id)).run();
+    const arch = await call("POST", `/services/${svc.id}/confirm-price`);
+    ok("usługa w archiwum → 409", arch.status === 409, arch);
+    const miss = await call("POST", "/services/99999999/confirm-price");
+    ok("nieistniejąca usługa → 404", miss.status === 404, miss);
+  }
 } finally {
   cleanup();
 

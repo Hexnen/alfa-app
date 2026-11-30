@@ -72,6 +72,7 @@ import {
   type OfferCatalogItem,
 } from "@/lib/api";
 import { DecimalInput } from "./DecimalInput";
+import { isIntegerUnit } from "@/components/warehouse/warehouseShared";
 import { OfferItemPicker } from "./OfferItemPicker";
 import { ChoiceButton, ValueChip } from "./offersUi";
 import {
@@ -80,6 +81,7 @@ import {
   OFFER_CATEGORY_UI,
   OFFER_ITEM_KIND_LABEL,
   fmtQty,
+  packageFractionWarnings,
 } from "./offersShared";
 
 interface PackageEditorProps {
@@ -197,6 +199,8 @@ export function PackageEditor({
   const [attempted, setAttempted] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [discardOpen, setDiscardOpen] = useState(false);
+  /** R7: okno „pakiet daje ułamkowe sztuki — zapisać mimo to?” przed zapisem. */
+  const [fractionOpen, setFractionOpen] = useState(false);
   const alertRef = useRef<HTMLDivElement>(null);
 
   const slotNames = useMemo(
@@ -304,9 +308,36 @@ export function PackageEditor({
     return out;
   }, [form.name, rows.length, slotIssues.overlaps]);
 
+  /*
+   * R7 (bugfixy po 1.26.2): pozycja w jednostce niepodzielnej (szt, kpl…) bez
+   * zaokrąglenia „w górę”, która przy jakiejś liczbie parametru daje ułamek. Pakiet da
+   * się zapisać, ale przy dodaniu do oferty ilość zostanie zaokrąglona w górę — mówimy
+   * o tym wprost, z przykładowym wynikiem. Jednostka z KARTOTEKI towaru (tę sprawdza
+   * magazyn), a gdy towaru nie ma w słowniku — z wiersza pakietu.
+   */
+  const fractionWarnings = useMemo(() => {
+    const byId = new Map(warehouseItems.map((w) => [w.id, w] as const));
+    return packageFractionWarnings(
+      form.mode,
+      paramLabel,
+      rows.map((r) => ({
+        source: r.source,
+        name: (r.warehouseItemId != null ? byId.get(r.warehouseItemId)?.name : undefined) || r.name || "(bez nazwy)",
+        unit: (r.warehouseItemId != null ? byId.get(r.warehouseItemId)?.unit : undefined) ?? r.unit,
+        qtyBase: r.qtyBase,
+        qtyPerParam: r.qtyPerParam,
+        qtyRound: r.qtyRound,
+        slot: r.slot,
+        paramMin: r.paramMin,
+        paramMax: r.paramMax,
+      })),
+      (r) => isIntegerUnit(r.unit)
+    );
+  }, [rows, form.mode, paramLabel, warehouseItems]);
+
   /** Migawka do wykrywania niezapisanych zmian — tania, bo pozycji są dziesiątki. */
   const snapshot = () =>
-    JSON.stringify([form, paramKey, paramLabel, paramDefault, rows.map(({ key: _k, ...r }) => r)]);
+    JSON.stringify([form, paramKey, paramLabel, paramDefault, rows.map((row) => ({ ...row, key: undefined }))]);
   const initialSnapshot = useRef<string | null>(null);
   if (initialSnapshot.current === null) initialSnapshot.current = snapshot();
   const dirty = snapshot() !== initialSnapshot.current;
@@ -375,7 +406,7 @@ export function PackageEditor({
     setAddTo(null);
   };
 
-  const save = async () => {
+  const save = async (acceptFractions = false) => {
     setAttempted(true);
     if (problems.length) {
       requestAnimationFrame(() =>
@@ -383,6 +414,11 @@ export function PackageEditor({
       );
       return;
     }
+    if (fractionWarnings.length && !acceptFractions) {
+      setFractionOpen(true);
+      return;
+    }
+    setFractionOpen(false);
     setBusy(true);
     setError(null);
     try {
@@ -737,6 +773,21 @@ export function PackageEditor({
         </div>
       )}
 
+      {fractionWarnings.length > 0 && (
+        <div
+          className="space-y-1 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
+          data-testid="package-fraction-warnings"
+        >
+          <p className="font-medium">Ułamkowe sztuki — przy dodaniu do oferty zaokrąglimy w górę</p>
+          {fractionWarnings.map((m) => (
+            <div key={m} className="flex items-start gap-2">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{m}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* --- Dane pakietu --- */}
       <Card>
         <CardContent className="space-y-4 p-4">
@@ -1012,6 +1063,34 @@ export function PackageEditor({
           </p>
         </CardContent>
       </Card>
+
+      <AlertDialog open={fractionOpen} onOpenChange={setFractionOpen}>
+        <AlertDialogContent className="motion-reduce:animate-none" data-testid="package-fraction-confirm">
+          <AlertDialogHeader>
+            <AlertDialogTitle>Pakiet może dać ułamkowe sztuki</AlertDialogTitle>
+            <AlertDialogDescription asChild>
+              <div className="space-y-2">
+                <p>
+                  Towaru w sztukach i kompletach nie wyda się w połowie. Przy dodaniu pakietu do oferty
+                  ilość zostanie zaokrąglona w górę (handlowiec zobaczy informację), ale lepiej poprawić
+                  przepis:
+                </p>
+                <ul className="list-disc space-y-1 pl-5">
+                  {fractionWarnings.map((m) => (
+                    <li key={m}>{m}</li>
+                  ))}
+                </ul>
+              </div>
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Wróć i popraw</AlertDialogCancel>
+            <AlertDialogAction data-testid="package-fraction-save-anyway" onClick={() => void save(true)}>
+              Zapisz mimo to
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <AlertDialog open={discardOpen} onOpenChange={setDiscardOpen}>
         <AlertDialogContent className="motion-reduce:animate-none">

@@ -37,11 +37,21 @@ import { computeServiceChanges, objectServiceState } from "../lib/lead-readiness
 import { normalizeServiceKey, SERVICE_BY_KEY, SERVICE_REGISTRY, type ServiceKey } from "../lib/service-registry.js";
 
 /** W3-3 (R4): data warunków w rozsądnym zakresie (te same granice co szansa/wygrana). */
+/** „2026-11-28” → „28.11.2026” (komunikaty dla użytkownika formularza). */
+function plDateText(iso: string): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(iso);
+  return m ? `${m[3]}.${m[2]}.${m[1]}` : iso;
+}
+
 function termDate(v: string | null | undefined, label: string): string | null | undefined {
   const e = termDateError(v, label, "start");
-  if (e) throw new ValidationError(e);
+  // A12 (ankieta 2026-11-28): zakres w komunikacie po polsku („01.01.2000 – 28.11.2029”), nie w ISO.
+  if (e) throw new ValidationError(e.replace(/\d{4}-\d{2}-\d{2}/g, (d) => plDateText(d)));
   return v;
 }
+
+/** A12: start usługi ponad tyle dni wstecz — ostrzeżenie w odpowiedzi (formularz publiczny ma własny twardy limit). */
+const START_WARN_DAYS = 30;
 
 // Get raw SQLite instance for transactions
 const sqlite = (db as any).$client as Database.Database;
@@ -93,9 +103,9 @@ export function parseOrderFields(raw: unknown) {
     interventionGroup: parseBool(b.interventionGroup, "Grupa interwencyjna"),
     videoReception: parseBool(b.videoReception, "Wideorecepcja"),
     // W3-3 (R4): wspólne granice warunków (src/lib/term-limits.ts) — wcześniej 1200 mies. i 10 mln.
-    monthlyAmount: parseNumber(b.monthlyAmount, { label: "Abonament miesięczny", max: MAX_MONTHLY_NET }),
+    monthlyAmount: parseNumber(b.monthlyAmount, { label: "Abonament miesięczny", max: MAX_MONTHLY_NET, amount: true }),
     contractLengthMonths: parseNumber(b.contractLengthMonths, { label: "Długość umowy (mies.)", integer: true, max: MAX_CONTRACT_MONTHS }),
-    rentalAmount: parseNumber(b.rentalAmount, { label: "Dzierżawa", max: MAX_MONTHLY_NET }),
+    rentalAmount: parseNumber(b.rentalAmount, { label: "Dzierżawa", max: MAX_MONTHLY_NET, amount: true }),
     rentalLengthMonths: parseNumber(b.rentalLengthMonths, { label: "Długość dzierżawy (mies.)", integer: true, max: MAX_CONTRACT_MONTHS }),
     invoiceIssuer: parseString(b.invoiceIssuer, { label: "Wystawca faktury", max: STR.NAME }),
     status: parseEnum(b.status, ORDER_STATUSES, "Status"),
@@ -152,8 +162,8 @@ export function parseOrderInput(raw: unknown): OrderInput {
     interventionGroup: f.interventionGroup,
     videoReception: f.videoReception,
     monthlyAmount: f.monthlyAmount ?? undefined,
-    monthlyGi: parseNumber(b.monthlyGi, { label: "Abonament GI", max: MAX_MONTHLY_NET }) ?? undefined,
-    monthlyOfi: parseNumber(b.monthlyOfi, { label: "Abonament OFI", max: MAX_MONTHLY_NET }) ?? undefined,
+    monthlyGi: parseNumber(b.monthlyGi, { label: "Abonament GI", max: MAX_MONTHLY_NET, amount: true }) ?? undefined,
+    monthlyOfi: parseNumber(b.monthlyOfi, { label: "Abonament OFI", max: MAX_MONTHLY_NET, amount: true }) ?? undefined,
     contractLengthMonths: f.contractLengthMonths ?? undefined,
     rentalAmount: f.rentalAmount ?? undefined,
     rentalLengthMonths: f.rentalLengthMonths ?? undefined,
@@ -479,11 +489,12 @@ export function createOrderInTransactionSync(
    */
   if (leadId !== undefined) {
     const lead = sqlite
-      .prepare("SELECT id, title, order_id, salesperson_id, deleted_at, maps_url, lat, lng FROM leads WHERE id = ? LIMIT 1")
+      .prepare("SELECT id, title, stage, order_id, salesperson_id, deleted_at, maps_url, lat, lng FROM leads WHERE id = ? LIMIT 1")
       .get(leadId) as
       | {
           id: number;
           title: string;
+          stage: string;
           order_id: number | null;
           salesperson_id: number | null;
           deleted_at: string | null;
@@ -493,8 +504,30 @@ export function createOrderInTransactionSync(
         }
       | undefined;
 
-    if (!lead || lead.deleted_at) {
+    if (!lead) {
       return { ok: false, status: 400, error: "Szansa sprzedaży nie istnieje" };
+    }
+    /*
+     * R9 (retest ankiety 2026-11-28): zlecenie NIE przypina się do szansy w koszu ani przegranej — karta szansy
+     * pokazywałaby przegraną ze zleceniem (a kosz: ukrytą). Droga wyjścia w komunikacie: przywrócić / wznowić
+     * szansę albo zapisać zlecenie bez powiązania. Ścieżka wygranej (`POST /leads/:id/win`) ma własną bramkę
+     * przed tą (przegrana → 400), więc tu trafia tylko zwykłe `POST /orders` z `leadId`.
+     */
+    if (lead.deleted_at) {
+      return {
+        ok: false,
+        status: 409,
+        code: "LEAD_DELETED",
+        error: `Szansa „${lead.title}” jest w koszu — przywróć ją na liście szans albo zapisz zlecenie bez powiązania z szansą`,
+      };
+    }
+    if (lead.stage === "przegrany") {
+      return {
+        ok: false,
+        status: 409,
+        code: "LEAD_LOST",
+        error: `Szansa „${lead.title}” jest przegrana — wznów ją na karcie szansy („Wznów”) albo zapisz zlecenie bez powiązania z szansą`,
+      };
     }
     if (lead.order_id !== null) {
       return {
@@ -552,7 +585,18 @@ export function createOrderInTransactionSync(
     createdContractor = true;
   } else {
     // Use existing contractor
-    if (reuseByNip) body.payerContractorId = reuseByNip.id;
+    if (reuseByNip) {
+      body.payerContractorId = reuseByNip.id;
+      // A15 (ankieta 2026-11-28): NIP już w kartotece, a nikt nie kliknął „Użyj tego” — zlecenie dostaje
+      // nazwę płatnika z kartoteki (K2, celowo), ale już nie po cichu.
+      const known = sqlite.prepare("SELECT name FROM contractors WHERE id = ?").get(reuseByNip.id) as { name: string } | undefined;
+      const norm = (s: string | null | undefined) => (s ?? "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+      if (known && norm(known.name) !== norm(body.payerName)) {
+        warnings.push(
+          `NIP ${normalizedNip} jest już w kartotece — zlecenie podpięto pod kontrahenta „${known.name}” (nazwa z kartoteki zamiast wpisanej „${body.payerName}”)`
+        );
+      }
+    }
     if (!body.payerContractorId) {
       return {
         ok: false,
@@ -817,6 +861,27 @@ export function createOrderInTransactionSync(
 
     objectId = body.objectId;
 
+    /*
+     * A11 (ankieta 2026-11-28): drugie zlecenie na tym samym obiekcie, zanim poprzednie „wprowadzono do kartoteki”.
+     * Każde liczy „było” od tego samego stanu kartoteki — nie blokujemy (bywa celowe), ale mówimy to wprost.
+     */
+    if (source === "internal") {
+      const pending = sqlite
+        .prepare(
+          `SELECT order_number FROM orders
+            WHERE object_id = ? AND service_changes IS NOT NULL AND applied_at IS NULL AND status <> 'cancelled'
+            ORDER BY id`
+        )
+        .all(objectId) as { order_number: string }[];
+      if (pending.length) {
+        warnings.push(
+          `Obiekt „${object.name}” ma niewprowadzone do kartoteki ${pending.length === 1 ? "zlecenie" : "zlecenia"} ${pending
+            .map((p) => p.order_number)
+            .join(", ")} — „było” tego zlecenia liczy się od kartoteki bez tamtych zmian; wprowadź je najpierw albo sprawdź „było → będzie”`
+        );
+      }
+    }
+
     // T1-Ś5: obiekt nieaktywny — ostrzeżenie, nie blokada (zlecenie ani „Wprowadź do kartoteki” nie zmieniają statusu).
     if (source === "internal" && !options.skipServiceChanges && object.status === "inactive") {
       warnings.push(
@@ -895,6 +960,17 @@ export function createOrderInTransactionSync(
         if ((err as { status?: unknown }).status === 400) return { ok: false, status: 400, error: (err as Error).message };
         throw err;
       }
+    }
+  }
+
+  // A12 (ankieta 2026-11-28): start usługi sprzed ponad 30 dni — formularz wewnętrzny przyjmuje, ale ostrzega.
+  if (source === "internal" && body.serviceStartDate) {
+    const limit = new Date(`${todayIso()}T12:00:00Z`);
+    limit.setUTCDate(limit.getUTCDate() - START_WARN_DAYS);
+    if (body.serviceStartDate < limit.toISOString().slice(0, 10)) {
+      warnings.push(
+        `Termin rozpoczęcia usługi (${plDateText(body.serviceStartDate)}) jest ponad ${START_WARN_DAYS} dni wstecz — sprawdź datę (od niej liczą się okresy usług i koniec umowy)`
+      );
     }
   }
 

@@ -70,6 +70,7 @@ import {
   apiErrorMissingItems,
   apiErrorStatus,
   leadsApi,
+  offersApi,
   type ReadinessItem,
   type ServiceState,
   type LeadWinInput,
@@ -242,6 +243,7 @@ export function LeadWinSheet({
   initialOfferId,
   onClose,
   onWon,
+  onChanged,
 }: {
   open: boolean;
   leadId: number;
@@ -250,6 +252,12 @@ export function LeadWinSheet({
   onClose: () => void;
   /** Po udanym zapisie — rodzic przeładowuje kartę/tablicę. */
   onWon: (result: LeadWinResult) => void;
+  /**
+   * Pkt 1 (domknięcie 2026-11-28): arkusz zmienił dane szansy bez wygranej (usunięty szkic,
+   * zmiana rodzaju, nieudana próba zapisu) — rodzic przeładowuje kartę pod spodem od razu,
+   * żeby oferty, kroki „Teraz” i akcja główna nie czekały na odświeżenie strony.
+   */
+  onChanged?: () => void;
 }) {
   const { canView } = usePerms();
   const [prefill, setPrefill] = useState<LeadWinPrefill | null>(null);
@@ -631,6 +639,8 @@ export function LeadWinSheet({
       setResult(res.data);
       onWon(res.data);
     } catch (e) {
+      // Odmowa mogła przyjść po częściowym zapisie (np. pola szansy) — karta pod spodem ma być aktualna.
+      onChanged?.();
       const miss = apiErrorMissing(e) as Key[];
       const items = apiErrorMissingItems(e);
       if (miss.length) {
@@ -906,6 +916,7 @@ export function LeadWinSheet({
     setKindFixBusy(true);
     try {
       await leadsApi.update(leadId, { kind: "rozbudowa" });
+      onChanged?.();
       setKindFix(false);
       setError(null);
       // Rodzaj „rozbudowa” = tryb zlecenia: prefill przelicza się od nowa, ręczne poprawki zostają.
@@ -1098,6 +1109,44 @@ export function LeadWinSheet({
                       .join(" · ")}
                   </span>
                   {!o.selectable && o.reason && <span className="block text-xs text-destructive">{o.reason}</span>}
+                  {/* T6 (test 2026-11-28): szkic nie może być ślepą uliczką — wprost: co z nim zrobić. */}
+                  {!vtools && o.status === "draft" && !o.supersededBy && (
+                    <span className="mt-1 block space-y-1 text-xs text-muted-foreground" data-testid={`win-draft-help-${o.id}`}>
+                      <span className="block">
+                        To szkic — klient go jeszcze nie dostał. Wyślij go i wróć tu, usuń, jeśli jest zbędny, albo wybierz
+                        niżej „Bez oferty”, jeśli klient zgodził się bez oferty z CRM.
+                      </span>
+                      <span className="flex flex-wrap gap-x-3 gap-y-1">
+                        <Link
+                          to={`/handlowy/leady/${leadId}/oferta/${o.id}`}
+                          className="font-medium text-primary underline-offset-2 hover:underline"
+                          data-testid={`win-draft-open-${o.id}`}
+                        >
+                          Otwórz szkic i wyślij
+                        </Link>
+                        <button
+                          type="button"
+                          className="font-medium text-destructive underline-offset-2 hover:underline disabled:opacity-50"
+                          disabled={loading || busy}
+                          onClick={(e) => {
+                            e.preventDefault();
+                            if (!window.confirm(`Usunąć szkic oferty ${o.number}? Tego nie da się cofnąć.`)) return;
+                            void offersApi
+                              .remove(o.id)
+                              .then(() => {
+                                // Karta pod arkuszem: oferta znika z bloku Ofert, kroków i akcji głównej od razu.
+                                onChanged?.();
+                                return load(null, true);
+                              })
+                              .catch((err) => setError(err instanceof Error ? err.message : "Nie udało się usunąć szkicu."));
+                          }}
+                          data-testid={`win-draft-delete-${o.id}`}
+                        >
+                          Usuń szkic
+                        </button>
+                      </span>
+                    </span>
+                  )}
                 </span>
               </label>
             );

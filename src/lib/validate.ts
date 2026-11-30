@@ -18,6 +18,7 @@
  */
 import { db, schema } from "../db/index.js";
 import { eq } from "drizzle-orm";
+import { ambiguousAmountError } from "./money.js";
 
 export class ValidationError extends Error {
   readonly status = 400 as const;
@@ -37,6 +38,12 @@ export interface NumberOptions {
   integer?: boolean;
   /** Pole obowiązkowe — `undefined`/`null`/"" → błąd. */
   required?: boolean;
+  /**
+   * Pole KWOTOWE (abonament, dzierżawa, wartość umowy) — string „1.500” (kropka + dokładnie 3 cyfry, bez
+   * przecinka) to błąd „niejednoznaczne — wpisz 1500 albo 1,50” zamiast cichego 1,5 (R6, src/lib/money.ts).
+   * Liczby JSON bez zmian.
+   */
+  amount?: boolean;
 }
 
 /**
@@ -44,7 +51,7 @@ export interface NumberOptions {
  * formularze piszą przecinek); tablica/obiekt/boolean → błąd. `Infinity`/NaN → błąd.
  */
 export function parseNumber(raw: unknown, opts: NumberOptions): number | null | undefined {
-  const { label, min = 0, max, integer = false, required = false } = opts;
+  const { label, min = 0, max, integer = false, required = false, amount = false } = opts;
   if (raw === undefined) {
     if (required) throw new ValidationError(`Pole „${label}” jest wymagane`);
     return undefined;
@@ -62,6 +69,8 @@ export function parseNumber(raw: unknown, opts: NumberOptions): number | null | 
     if (!/^-?\d+(\.\d+)?$/.test(trimmed)) {
       throw new ValidationError(`Pole „${label}” musi być liczbą`);
     }
+    const ambiguous = amount ? ambiguousAmountError(raw, `Pole „${label}”`) : null;
+    if (ambiguous) throw new ValidationError(ambiguous);
     n = Number(trimmed);
   } else {
     throw new ValidationError(`Pole „${label}” musi być liczbą`);

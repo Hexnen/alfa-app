@@ -14,9 +14,11 @@
  */
 import { Hono } from "hono";
 import { db, schema } from "../src/db/index.js";
-import { eq, like, inArray } from "drizzle-orm";
+import { and, eq, like, inArray } from "drizzle-orm";
 import warehouse from "../src/routes/warehouse.js";
 import { getSetting, setSetting, deleteSetting } from "../src/lib/settings.js";
+import { tabPermissionGuard } from "../src/middleware/auth.js";
+import type { User } from "../src/db/schema.js";
 
 let failures = 0;
 function ok(label: string, cond: boolean, extra?: unknown) {
@@ -81,6 +83,9 @@ function cleanup() {
       .run();
   }
   if (itemIds.length) {
+    db.delete(schema.activityLog)
+      .where(and(eq(schema.activityLog.entityType, "warehouse_item"), inArray(schema.activityLog.entityId, itemIds)))
+      .run();
     db.delete(schema.warehouseMovements)
       .where(inArray(schema.warehouseMovements.itemId, itemIds))
       .run();
@@ -207,6 +212,9 @@ try {
   });
   ok("cena z przecinkiem dziesiętnym przyjęta", comma.status === 201, comma);
   ok("przecinek zamieniony na 12.5", comma.data?.purchasePrice === 12.5, comma.data);
+  // Parser kwot — ujednolicenie (R6): „1.500” (1500 czy 1,50?) → 400 z obiema możliwościami.
+  const ambig = await call("POST", "/warehouse/items", { name: `${PREFIX} Kropka`, unit: "szt", salePrice: "1.500" });
+  ok("R6: cena „1.500” odrzucona z „1500 albo 1,50”", ambig.status === 400 && /Cena sprzedaży/.test(ambig.error ?? "") && /1500 albo 1,50/.test(ambig.error ?? ""), ambig);
 
   // --- Podpowiedź z ostatniego PZ ------------------------------------------
   const mainWh = db
@@ -255,6 +263,50 @@ try {
   // --- Konfiguracja cenowa --------------------------------------------------
   const cfg = await call("GET", "/warehouse/pricing-config");
   ok("pricing-config zwraca narzut", cfg.data?.warehouseMarkup === 25, cfg);
+
+  // --- „Cena aktualna — potwierdź” (bugfixy po 1.26.2) ----------------------
+  {
+    const OLD = "2025-01-10 08:00:00";
+    const it = db.insert(schema.warehouseItems).values({
+      name: `${PREFIX} Potwierdzana`, unit: "szt", purchasePrice: 100, salePrice: 150, priceUpdatedAt: OLD,
+    }).returning().get();
+    const res = await call("POST", `/warehouse/items/${it.id}/confirm-price`);
+    const after = db.select().from(schema.warehouseItems).where(eq(schema.warehouseItems.id, it.id)).get()!;
+    ok("potwierdzenie ceny → 200, stempel odświeżony", res.status === 200 && after.priceUpdatedAt !== OLD &&
+      Date.now() - Date.parse(after.priceUpdatedAt!.replace(" ", "T")) < 60_000, { res, after });
+    ok("potwierdzenie NIE zmienia kwot", after.purchasePrice === 100 && after.salePrice === 150, after);
+    ok("odpowiedź ma świeży priceUpdatedAt", res.data?.priceUpdatedAt === after.priceUpdatedAt, res.data);
+    const log = db.select().from(schema.activityLog)
+      .where(and(eq(schema.activityLog.entityType, "warehouse_item"), eq(schema.activityLog.entityId, it.id))).all();
+    ok("wpis w dzienniku: price_confirmed, stary i nowy stempel, kwoty w opisie",
+      log.length === 1 && log[0].field === "price_confirmed" && log[0].oldValue === OLD && log[0].newValue === after.priceUpdatedAt &&
+        /Potwierdzono aktualność ceny/.test(log[0].summary ?? "") && /150 zł/.test(log[0].summary ?? ""), log);
+    const noPrice = db.insert(schema.warehouseItems).values({ name: `${PREFIX} Bez ceny`, unit: "szt" }).returning().get();
+    const np = await call("POST", `/warehouse/items/${noPrice.id}/confirm-price`);
+    ok("towar bez ceny → 400 z komunikatem", np.status === 400 && /nie ma ceny/.test(np.error ?? ""), np);
+    db.update(schema.warehouseItems).set({ isArchived: true }).where(eq(schema.warehouseItems.id, it.id)).run();
+    const arch = await call("POST", `/warehouse/items/${it.id}/confirm-price`);
+    ok("towar w archiwum → 409", arch.status === 409, arch);
+    const miss = await call("POST", "/warehouse/items/99999999/confirm-price");
+    ok("nieistniejący towar → 404", miss.status === 404, miss);
+    // Uprawnienia jak edycja ceny: strażnik zakładek, `technical/magazyn: view` → 403.
+    const realUserId = db.select({ id: schema.users.id }).from(schema.users).all()[0]?.id ?? null;
+    const guarded = (permissions: Record<string, string>) => {
+      const a = new Hono();
+      a.use("*", async (c, next) => {
+        c.set("user", { id: realUserId, email: "t@example.com", displayName: "T", role: "user", permissions: JSON.stringify(permissions) } as unknown as User);
+        await next();
+      });
+      a.use("/api/*", tabPermissionGuard);
+      a.route("/api/warehouse", warehouse);
+      return a;
+    };
+    db.update(schema.warehouseItems).set({ isArchived: false }).where(eq(schema.warehouseItems.id, it.id)).run();
+    const viewer = await guarded({ "technical/magazyn": "view" }).request(`/api/warehouse/items/${it.id}/confirm-price`, { method: "POST" });
+    ok("konto z podglądem magazynu → 403", viewer.status === 403, viewer.status);
+    const editor = await guarded({ "technical/magazyn": "edit" }).request(`/api/warehouse/items/${it.id}/confirm-price`, { method: "POST" });
+    ok("konto z edycją magazynu → 200", editor.status === 200, editor.status);
+  }
 } finally {
   cleanup();
 

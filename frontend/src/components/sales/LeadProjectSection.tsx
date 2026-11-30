@@ -133,10 +133,15 @@ export function LeadProjectSection({
     }
   }, [lead.id]);
 
-  // Karta przeładowuje szansę po każdym zapisie — projekty (gotowość) razem z nią.
+  /*
+   * Karta przeładowuje szansę po każdym zapisie — projekty (gotowość, oferty z projektu) razem z nią.
+   * Pkt 1 (domknięcie 2026-11-28): po KAŻDEJ nowej wersji `lead`, nie tylko po `updatedAt` —
+   * usunięcie szkicu oferty czy zapis osoby nie zmienia `updatedAt` szansy, a lista ofert
+   * przy projekcie zostawała stara do przeładowania strony.
+   */
   useEffect(() => {
     void load();
-  }, [load, lead.updatedAt, lead.readiness?.done]);
+  }, [load, lead]);
 
   const closed = lead.stage === "przegrany";
   /** Kontrakt ekipy L: prośba o projekt na wygranej → 409 `LEAD_CLOSED` — przycisku nie pokazujemy. */

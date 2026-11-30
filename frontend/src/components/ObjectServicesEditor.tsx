@@ -27,6 +27,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { fieldToNum } from "@/components/kadry/shared";
 import { pillClass, type PillTone } from "@/lib/calendar-labels";
 import type { ObjectServiceInput, ObjectServiceKind } from "@/lib/api";
 import {
@@ -73,10 +74,8 @@ function toRow(v: ObjectServiceInput): Row {
 
 /** Liczba kamer z pola tekstowego; puste = „nie policzono” (null), NIE zero. */
 function parseCameraCount(raw: string): number | null {
-  const t = raw.trim();
-  if (t === "") return null;
-  const n = Number(t);
-  return Number.isFinite(n) ? n : null;
+  // A1 (ankieta zlecenia 2026-11-28): tekst pola przez wspólny parser (spacje, przecinek) — bez `type="number"`.
+  return fieldToNum(raw);
 }
 
 function toInput(r: Row): ObjectServiceInput {
@@ -99,8 +98,8 @@ function rowError(r: Row): string | null {
     return "Data zakończenia jest wcześniejsza niż data rozpoczęcia.";
   }
   if (r.service === "kamery" && r.cameraCount.trim() !== "") {
-    const n = Number(r.cameraCount);
-    if (!Number.isFinite(n) || n < 0 || !Number.isInteger(n)) {
+    const n = fieldToNum(r.cameraCount);
+    if (n == null || n < 0 || !Number.isInteger(n)) {
       return "Liczba kamer musi być liczbą całkowitą nie mniejszą niż 0.";
     }
   }
@@ -196,6 +195,7 @@ export function ObjectServicesEditor({
 
   const today = todayIsoLocal();
   const fieldLabel = "mb-0.5 block text-[11px] font-medium text-muted-foreground";
+  const compactLabel = "mb-0.5 block text-[10px] font-medium uppercase tracking-wide text-muted-foreground";
 
   return (
     <div className="space-y-2" data-testid="object-services-editor">
@@ -244,7 +244,8 @@ export function ObjectServicesEditor({
                   </div>
 
                   <div className="w-[9.5rem]">
-                    {!compact && <span className={fieldLabel}>Od *</span>}
+                    {/* U8 (ankieta zlecenia): etykiety także w trybie kompaktowym — dwie daty i liczba bez opisu były zagadką. */}
+                    <span className={compact ? compactLabel : fieldLabel}>Od *</span>
                     <Input
                       type="date"
                       ref={(el) => {
@@ -260,7 +261,7 @@ export function ObjectServicesEditor({
                   </div>
 
                   <div className="w-[9.5rem]">
-                    {!compact && <span className={fieldLabel}>Do</span>}
+                    <span className={compact ? compactLabel : fieldLabel}>{compact ? "Do (puste = trwa)" : "Do"}</span>
                     <Input
                       type="date"
                       data-testid={`object-service-end-${i}`}
@@ -274,12 +275,11 @@ export function ObjectServicesEditor({
 
                   {row.service === "kamery" && (
                     <div className="w-[10rem]">
-                      {!compact && <span className={fieldLabel}>Kamery</span>}
+                      <span className={compact ? compactLabel : fieldLabel}>{compact ? "Kamer" : "Kamery"}</span>
                       <Input
-                        type="number"
-                        min="0"
-                        step="1"
+                        type="text"
                         inputMode="numeric"
+                        autoComplete="off"
                         // Puste pole to „usługa jest, ale nikt kamer nie policzył”,
                         // a nie zero — placeholder mówi to wprost, bo od tej liczby
                         // zależy waga obiektu przy podziale kosztu centrum.

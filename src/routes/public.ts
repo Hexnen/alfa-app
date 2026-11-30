@@ -11,6 +11,7 @@ import { isValidationError } from "../lib/validate.js";
 import { parseAllowedMapsUrl } from "../lib/maps-url.js";
 import { flagsFromServices, isoPlusDays, legacyObjectType, todayIso } from "../lib/object-services.js";
 import { maxStartDate } from "../lib/term-limits.js";
+import { plDate } from "../lib/lead-readiness.js";
 
 const app = new Hono();
 
@@ -69,6 +70,12 @@ const PUBLIC_INTAKE_FIELDS = [
   "serviceStartDate",
   "installationStartDate",
   "notes",
+  // A8 (ankieta 2026-11-28): dane z wykazu VAT i mail do faktur — trafiają WYŁĄCZNIE do nowo zakładanego
+  // kontrahenta (istniejący NIP jest podpinany niżej bez zmian w kartotece).
+  "contractorAddress",
+  "contractorCity",
+  "contractorPostalCode",
+  "contractorEmail",
 ] as const;
 
 /**
@@ -93,9 +100,10 @@ function publicIntakeError(input: OrderInput, today = todayIso()): { error: stri
   const dateErr = (v: string | null | undefined, label: string) => {
     if (!v) return null;
     if (v < minStart) {
-      return { error: `${label}: najwcześniej ${minStart} (maks. ${PUBLIC_START_MAX_DAYS_BACK} dni wstecz)`, code: "PUBLIC_DATE_OUT_OF_RANGE" };
+      // R8 (retest ankiety 2026-11-28): data w komunikacie po polsku (dd.mm.rrrr) — front blokuje tym samym brzmieniem.
+      return { error: `${label}: najwcześniej ${plDate(minStart)} (maks. ${PUBLIC_START_MAX_DAYS_BACK} dni wstecz)`, code: "PUBLIC_DATE_OUT_OF_RANGE" };
     }
-    if (v > maxStart) return { error: `${label}: najpóźniej ${maxStart}`, code: "PUBLIC_DATE_OUT_OF_RANGE" };
+    if (v > maxStart) return { error: `${label}: najpóźniej ${plDate(maxStart)}`, code: "PUBLIC_DATE_OUT_OF_RANGE" };
     return null;
   };
   const head = dateErr(input.serviceStartDate, "Data rozpoczęcia usługi") ?? dateErr(input.installationStartDate, "Data rozpoczęcia montażu");

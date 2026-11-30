@@ -208,6 +208,64 @@ export function pickSlotVariants(
   return out;
 }
 
+/** Liczba z przecinkiem do komunikatów („27,5”). */
+const plNum = (n: number) => String(Math.round(n * 1e6) / 1e6).replace(".", ",");
+
+/**
+ * Ostrzeżenia przy ZAPISIE pakietu (R7, bugfixy po 1.26.2): pozycja w jednostce
+ * niepodzielnej (szt, kpl…) bez zaokrąglenia „w górę”, której mnożnik/ilość stała
+ * może dać ułamek. Pakiet i tak się zapisze (przy dodaniu do oferty ilość zostanie
+ * zaokrąglona w górę z informacją — `roundUpProjectDraftQtys`), ale autor pakietu
+ * ma zobaczyć przykład, zanim pakiet trafi do handlowców.
+ *
+ * Sprawdzamy wartości całkowite parametru 1…64 (albo widełki z definicji), tylko te,
+ * przy których pozycja faktycznie wchodzi (zakres slotu); pierwszy ułamek = przykład.
+ * `isIntegerUnitOf` zwraca, czy jednostka TOWARU (z kartoteki) jest niepodzielna.
+ */
+export function packageFractionWarnings(
+  pkg: Pick<OfferPackage, "mode" | "params">,
+  items: Pick<
+    OfferPackageItem,
+    "source" | "warehouseItemId" | "name" | "unit" | "qtyBase" | "qtyPerParam" | "paramKey" | "qtyRound" | "slot" | "paramMin" | "paramMax"
+  >[],
+  isIntegerUnitOf: (item: { source: OfferItemSource; warehouseItemId: number | null; unit: string }) => boolean
+): string[] {
+  const out: string[] = [];
+  const defs = pkg.mode === "fixed" ? [] : parsePackageParams(pkg.params);
+  for (const it of items) {
+    if (it.source !== "warehouse" || it.qtyRound === "up") continue;
+    if (!isIntegerUnitOf({ source: it.source, warehouseItemId: it.warehouseItemId ?? null, unit: it.unit })) continue;
+    const unit = it.unit || "szt";
+    if (pkg.mode === "fixed") {
+      const q = round2(it.qtyBase);
+      if (!Number.isInteger(q))
+        out.push(
+          `„${it.name}”: ilość ${plNum(q)} ${unit}, a towar w „${unit}” jest niepodzielny — na ofercie zaokrąglimy w górę do ${Math.ceil(q)} ${unit}. Wpisz całą liczbę.`
+        );
+      continue;
+    }
+    const key = it.paramKey ?? (defs.length === 1 ? defs[0].key : null);
+    const def = defs.find((d) => d.key === key);
+    const lo = Math.max(1, Math.ceil(def?.min ?? 1));
+    const hi = Math.min(Math.floor(def?.max ?? 64), 64);
+    for (let v = lo; v <= hi; v++) {
+      if (it.slot && !variantCovers({ paramMin: it.paramMin ?? null, paramMax: it.paramMax ?? null }, v)) continue;
+      const q = qtyFor(
+        { qtyBase: it.qtyBase, qtyPerParam: it.qtyPerParam, paramKey: key, qtyRound: it.qtyRound },
+        key ? { [key]: v } : {}
+      );
+      if (q > 0 && !Number.isInteger(q)) {
+        const label = (def?.label || key || "parametr").toLowerCase();
+        out.push(
+          `„${it.name}”: przy ${label} = ${v} wyjdzie ${plNum(q)} ${unit}, a towar w „${unit}” jest niepodzielny — na ofercie zaokrąglimy w górę do ${Math.ceil(q)} ${unit}. Ustaw zaokrąglenie „w górę” albo mnożnik dający całe sztuki.`
+        );
+        break;
+      }
+    }
+  }
+  return out;
+}
+
 function refIdOf(item: Pick<OfferPackageItem, "source" | "warehouseItemId" | "serviceId">) {
   if (item.source === "warehouse") return item.warehouseItemId ?? null;
   if (item.source === "service") return item.serviceId ?? null;

@@ -7,21 +7,60 @@ import {
 } from "@/lib/api";
 import { autoFormatNIP, normalizeNIP, validateNIP } from "@/lib/nip";
 import {
+  FIELD_STEP,
   INVOICE_ISSUERS,
+  NUMBER_FIELDS,
   OBJECT_KINDS,
+  fieldFromServerError,
   servicesFromAnswers,
+  startDateWarning,
   useOrderIntakeDraft,
   useOrderIntakeWizard,
+  validateStep,
+  validateSteps,
   type OrderIntakeFormState,
+  type OrderIntakeStep,
+  type StepValidation,
 } from "@/lib/orderIntakeSteps";
+import { AMOUNT_RULES, COUNT_RULES, MONTHS_RULES, numberFieldValue } from "@/lib/numberField";
 import { LocationPicker } from "@/components/LocationPicker";
+import { DecimalField } from "@/components/DecimalField";
+import { todayIsoLocal } from "@/lib/utils";
 import "./PublicOrderForm.css";
 
 const LOGO_URL =
   "https://alfagroup.com.pl/wp-content/uploads/2023/07/alfagroup_logo_navbar.png";
 
-const num = (v: string): number | undefined =>
-  v.trim() === "" ? undefined : Number(v);
+/** A1 (ankieta 2026-11-28): tekst pola przez wspólny parser — „1,5”, „1 234,56”; śmieci blokuje krok, nie serwer. */
+const num = (v: string): number | undefined => numberFieldValue(v);
+/** Publiczny formularz nie ma linii „w tym GI/OFI” — walidujemy tylko jego pola liczbowe. */
+const PUBLIC_NUMBER_KEYS = NUMBER_FIELDS.map((f) => f.key).filter((k) => k !== "monthlyGi" && k !== "monthlyOfi");
+/*
+ * R8 (retest ankiety 2026-11-28): JEDNA reguła daty z serwerem. Backend zgłoszenia publicznego CELOWO odrzuca start
+ * ponad 30 dni wstecz (`PUBLIC_START_MAX_DAYS_BACK` w src/routes/public.ts — literówka albo nadużycie anonimowego
+ * formularza), więc tu to BŁĄD kroku z tym samym brzmieniem i datą po polsku — a nie ostrzeżenie, po którym
+ * „Wyślij” kończyło się 400. Formularz wewnętrzny zostaje przy ostrzeżeniu (A12) — tam serwer datę przyjmuje.
+ */
+const PUBLIC_START_MAX_DAYS_BACK = 30;
+function publicStartDateError(v: string, label: string): string | null {
+  const t = v.trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(t)) return null;
+  const d = new Date(`${todayIsoLocal()}T12:00:00Z`);
+  d.setUTCDate(d.getUTCDate() - PUBLIC_START_MAX_DAYS_BACK);
+  const min = d.toISOString().slice(0, 10);
+  if (t >= min) return null;
+  return `${label}: najwcześniej ${min.slice(8, 10)}.${min.slice(5, 7)}.${min.slice(0, 4)} (maks. ${PUBLIC_START_MAX_DAYS_BACK} dni wstecz). Wcześniejszy start opisz w uwagach — ustali go biuro.`;
+}
+const validatePublicStep = (step: OrderIntakeStep, f: OrderIntakeFormState): StepValidation => {
+  const r = validateStep(step, f, PUBLIC_NUMBER_KEYS);
+  if (!r.ok || step.id !== "terms") return r;
+  const fail = (field: keyof OrderIntakeFormState, message: string): StepValidation => ({ ok: false, field, message, stepId: step.id });
+  const inst = f.isCameraInstallation ? publicStartDateError(f.installationStartDate, "Data rozpoczęcia montażu") : null;
+  if (inst) return fail("installationStartDate", inst);
+  const start = publicStartDateError(f.serviceStartDate, "Data rozpoczęcia usługi");
+  if (start) return fail("serviceStartDate", start);
+  return r;
+};
 
 const req = <span className="zdw-req">*</span>;
 
@@ -59,6 +98,10 @@ export function PublicOrderForm() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [orderNumber, setOrderNumber] = useState<string | null>(null);
+  /** A9/U3: pole z błędem — ramka, komunikat pod polem, przejście do kroku. */
+  const [fieldError, setFieldError] = useState<{ field: keyof OrderIntakeFormState; message: string } | null>(null);
+  /** A6: adres z pinezki przy ręcznie poprawionym adresie — propozycja zamiast nadpisania. */
+  const [geoAddress, setGeoAddress] = useState<{ address: string; city: string } | null>(null);
 
   // Wyszukiwarka firm po NIP (wykaz VAT MF). Trasa publiczna jest ostro
   // limitowana, więc pytamy wyłącznie po kliknięciu przycisku.
@@ -73,7 +116,19 @@ export function PublicOrderForm() {
   const set = <K extends keyof OrderIntakeFormState>(
     key: K,
     value: OrderIntakeFormState[K]
-  ) => setForm((prev) => ({ ...prev, [key]: value }));
+  ) => {
+    setFieldError((cur) => (cur?.field === key ? null : cur));
+    setForm((prev) => ({ ...prev, [key]: value }));
+  };
+  const inv = (k: keyof OrderIntakeFormState) => (fieldError?.field === k ? " zdw-invalid" : "");
+  const ariaInv = (k: keyof OrderIntakeFormState) => (fieldError?.field === k ? true : undefined);
+  const fieldMsg = (k: keyof OrderIntakeFormState) => (fieldError?.field === k ? fieldError.message : null);
+  const msg = (k: keyof OrderIntakeFormState) =>
+    fieldMsg(k) ? (
+      <p className="zdw-field-error" role="alert" data-testid={`zdw-field-error-${k}`}>
+        {fieldMsg(k)}
+      </p>
+    ) : null;
 
   const handleInput =
     (key: keyof OrderIntakeFormState) =>
@@ -111,19 +166,35 @@ export function PublicOrderForm() {
   const scrollToTop = () =>
     window.scrollTo({ top: 0, behavior: "smooth" });
 
+  /** Błąd przy polu: komunikat u góry, podświetlenie, przejście do kroku i fokus. */
+  const showStepError = (r: StepValidation) => {
+    setError(r.message ?? "Uzupełnij wymagane pola.");
+    setFieldError(r.field ? { field: r.field, message: r.message ?? "" } : null);
+    if (r.stepId && r.stepId !== wizard.currentStep.id) wizard.goTo(r.stepId);
+    window.setTimeout(() => {
+      const el = r.field ? document.getElementById(`zdw-${String(r.field)}`) : null;
+      if (el) {
+        el.scrollIntoView({ block: "center", behavior: "smooth" });
+        (el as HTMLInputElement).focus?.();
+      } else scrollToTop();
+    }, 80);
+  };
+
   const handleNext = () => {
-    const result = wizard.validateCurrent();
+    const result = validatePublicStep(wizard.currentStep, form);
     if (!result.ok) {
-      setError(result.message ?? "Uzupełnij wymagane pola.");
+      showStepError(result);
       return;
     }
     setError(null);
+    setFieldError(null);
     wizard.next();
     scrollToTop();
   };
 
   const handleBack = () => {
     setError(null);
+    setFieldError(null);
     wizard.back();
     scrollToTop();
   };
@@ -137,16 +208,20 @@ export function PublicOrderForm() {
       return;
     }
 
-    const result = wizard.validateCurrent();
+    // U2: „Wyślij” sprawdza wszystkie kroki — błąd z wcześniejszego przenosi do niego.
+    const result = validateSteps(wizard.visibleSteps, form, validatePublicStep);
     if (!result.ok) {
-      setError(result.message ?? "Uzupełnij wymagane pola.");
+      showStepError(result);
       return;
     }
     if (!validateNIP(form.payerNip)) {
-      setError("Podaj prawidłowy NIP płatnika (10 cyfr).");
+      showStepError({ ok: false, stepId: "payer", field: "payerNip", message: "Podaj prawidłowy NIP płatnika (10 cyfr)." });
       return;
     }
     setError(null);
+    setFieldError(null);
+    // A8: dane z wykazu VAT (gdy dotyczą wpisanego NIP-u) + mail do faktur — dla NOWEGO kontrahenta.
+    const reg = company && normalizeNIP(company.nip ?? "") === normalizeNIP(form.payerNip) ? company : null;
 
     const payload: PublicOrderIntakeInput = {
       requesterName: form.requesterName,
@@ -191,6 +266,10 @@ export function PublicOrderForm() {
        * powstawał BEZ ANI JEDNEJ USŁUGI.
        */
       objectServices: servicesFromAnswers(form),
+      contractorAddress: reg?.address || undefined,
+      contractorCity: reg?.city || undefined,
+      contractorPostalCode: reg?.postalCode || undefined,
+      contractorEmail: form.payerInvoiceEmail.trim() || undefined,
     };
 
     setLoading(true);
@@ -200,11 +279,16 @@ export function PublicOrderForm() {
       setOrderNumber(res.data?.orderNumber ?? "");
       scrollToTop();
     } catch (err) {
-      setError(
-        err instanceof Error
-          ? err.message
-          : "Wystąpił błąd podczas wysyłania zlecenia. Spróbuj ponownie."
-      );
+      const message =
+        err instanceof Error ? err.message : "Wystąpił błąd podczas wysyłania zlecenia. Spróbuj ponownie.";
+      // A9/U3: błąd serwera przypisany do pola → krok z tym polem.
+      const field = fieldFromServerError(message);
+      const stepId = field ? FIELD_STEP[field] : undefined;
+      if (field && stepId && wizard.visibleSteps.some((st) => st.id === stepId)) {
+        showStepError({ ok: false, field, stepId, message });
+      } else {
+        setError(message);
+      }
     } finally {
       setLoading(false);
     }
@@ -243,6 +327,62 @@ export function PublicOrderForm() {
   const { currentStep, stepIndex, totalSteps, isFirst, isLast } = wizard;
   const progress = ((stepIndex + 1) / totalSteps) * 100;
 
+  const yn = (b: boolean) => (b ? "Tak" : "Nie");
+  const zl = (t: string) => {
+    const n = num(t);
+    return n == null ? "" : `${n.toLocaleString("pl-PL", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} zł`;
+  };
+  const plDate = (iso: string) => (/^\d{4}-\d{2}-\d{2}$/.test(iso) ? `${iso.slice(8, 10)}.${iso.slice(5, 7)}.${iso.slice(0, 4)}` : iso);
+  const summaryGroups: { step: OrderIntakeStep["id"]; title: string; rows: [string, string][] }[] = [
+    { step: "requester", title: "Osoba zlecająca", rows: [["Osoba", form.requesterName], ["Telefon", form.requesterPhone], ["Email", form.requesterEmail]] },
+    {
+      step: "payer",
+      title: "Płatnik",
+      rows: [["Nazwa", form.payerName], ["NIP", autoFormatNIP(form.payerNip)], ["Mail do faktur", form.payerInvoiceEmail], ["Faktury wystawia", form.invoiceIssuer]],
+    },
+    {
+      step: "questions",
+      title: "Pytania",
+      rows: [
+        ["Montaż", yn(form.isCameraInstallation)],
+        ["Internet", yn(form.internetIncluded)],
+        ["Grupa interwencyjna", yn(form.interventionGroup)],
+        ["Wideo recepcja", yn(form.videoReception)],
+      ],
+    },
+    {
+      step: "object",
+      title: "Obiekt",
+      rows: [
+        ["Nazwa", form.objectName],
+        ["Adres", [form.objectAddress, form.objectCity].filter(Boolean).join(", ")],
+        ["Pinezka", form.objectLocationUrl ? "ustawiona" : ""],
+        ["Rodzaj", form.objectKind],
+        ["Kontakt na miejscu", [form.contactPerson, form.contactPhone, form.contactEmail].filter(Boolean).join(" · ")],
+      ],
+    },
+    {
+      step: "scope",
+      title: "Zakres i warunki",
+      rows: [
+        ...(form.isCameraInstallation ? ([["Nr oferty V-Tools", form.vtoolsOfferNumber]] as [string, string][]) : []),
+        ["Kamery / megafony", [form.cameraCount, form.megaphoneCount].map((v) => v.trim() || "—").join(" / ")],
+        ["Abonament", zl(form.monthlyAmount)],
+        ["Dzierżawa", form.rentalAmount.trim() ? `${zl(form.rentalAmount)}${form.rentalLengthMonths.trim() ? ` · ${form.rentalLengthMonths} mies.` : ""}` : ""],
+        ["Kontrakt", form.contractLengthMonths.trim() ? `${form.contractLengthMonths} mies.` : ""],
+      ],
+    },
+    {
+      step: "terms",
+      title: "Terminy i uwagi",
+      rows: [
+        ...(form.isCameraInstallation ? ([["Montaż od", plDate(form.installationStartDate)]] as [string, string][]) : []),
+        ["Start usługi", plDate(form.serviceStartDate)],
+        ["Uwagi", form.notes.length > 200 ? `${form.notes.slice(0, 200)}…` : form.notes],
+      ],
+    },
+  ];
+
   return (
     <div className="zdw-page">
       <div className="zdw-wrap">
@@ -251,7 +391,10 @@ export function PublicOrderForm() {
           <img className="zdw-logo" src={LOGO_URL} alt="Alfa Group" />
           <div className="zdw-titlewrap">
             <h1 className="zdw-title">Zlecenie Zdalnego Dozoru Wideo</h1>
-            <p className="zdw-sub">Pola oznaczone {req} są wymagane.</p>
+            <p className="zdw-sub">
+              Zlecenie dozoru wideo dla Alfa Group: wypełnij kroki, sprawdź podsumowanie i wyślij. Po wysłaniu dostaniesz numer
+              zlecenia, a nasz zespół skontaktuje się w sprawie montażu i umowy. Pola oznaczone {req} są wymagane.
+            </p>
           </div>
         </div>
 
@@ -289,29 +432,38 @@ export function PublicOrderForm() {
                   <div>
                     <label className="zdw-label">Osoba zlecająca {req}</label>
                     <input
-                      className="zdw-input"
+                      id="zdw-requesterName"
+                      className={"zdw-input" + inv("requesterName")}
+                      aria-invalid={ariaInv("requesterName")}
                       value={form.requesterName}
                       onChange={handleInput("requesterName")}
                     />
+                    {msg("requesterName")}
                   </div>
                   <div className="zdw-grid2">
                     <div>
                       <label className="zdw-label">Telefon {req}</label>
                       <input
-                        className="zdw-input"
+                        id="zdw-requesterPhone"
+                        className={"zdw-input" + inv("requesterPhone")}
+                        aria-invalid={ariaInv("requesterPhone")}
                         type="tel"
                         value={form.requesterPhone}
                         onChange={handleInput("requesterPhone")}
                       />
+                      {msg("requesterPhone")}
                     </div>
                     <div>
                       <label className="zdw-label">Email {req}</label>
                       <input
-                        className="zdw-input"
+                        id="zdw-requesterEmail"
+                        className={"zdw-input" + inv("requesterEmail")}
+                        aria-invalid={ariaInv("requesterEmail")}
                         type="email"
                         value={form.requesterEmail}
                         onChange={handleInput("requesterEmail")}
                       />
+                      {msg("requesterEmail")}
                     </div>
                   </div>
                 </>
@@ -325,7 +477,9 @@ export function PublicOrderForm() {
                       <label className="zdw-label">NIP Płatnika {req}</label>
                       <div className="zdw-lookup">
                         <input
-                          className="zdw-input"
+                          id="zdw-payerNip"
+                          className={"zdw-input" + inv("payerNip")}
+                          aria-invalid={ariaInv("payerNip")}
                           value={autoFormatNIP(form.payerNip)}
                           onChange={(e) => {
                             set("payerNip", normalizeNIP(e.target.value));
@@ -336,6 +490,7 @@ export function PublicOrderForm() {
                           inputMode="numeric"
                           maxLength={13}
                         />
+                        {msg("payerNip")}
                         <button
                           type="button"
                           className="zdw-lookup-btn"
@@ -359,6 +514,7 @@ export function PublicOrderForm() {
                           {company.statusVat
                             ? ` • VAT: ${company.statusVat}`
                             : ""}
+                          {" "}— zapiszemy ten adres siedziby w zleceniu.
                         </p>
                       )}
                       {companyMsg && (
@@ -368,26 +524,34 @@ export function PublicOrderForm() {
                     <div>
                       <label className="zdw-label">Nazwa płatnika {req}</label>
                       <input
-                        className="zdw-input"
+                        id="zdw-payerName"
+                        className={"zdw-input" + inv("payerName")}
+                        aria-invalid={ariaInv("payerName")}
                         value={form.payerName}
                         onChange={handleInput("payerName")}
                       />
+                      {msg("payerName")}
                     </div>
                   </div>
                   <div>
                     <label className="zdw-label">Mail do faktur płatnika {req}</label>
                     <input
-                      className="zdw-input"
+                      id="zdw-payerInvoiceEmail"
+                      className={"zdw-input" + inv("payerInvoiceEmail")}
+                      aria-invalid={ariaInv("payerInvoiceEmail")}
                       type="email"
                       value={form.payerInvoiceEmail}
                       onChange={handleInput("payerInvoiceEmail")}
                       placeholder="faktury@firma.pl"
                     />
+                    {msg("payerInvoiceEmail")}
                   </div>
                   <div>
                     <label className="zdw-label">Faktury wystawia</label>
                     <select
-                      className="zdw-select"
+                      id="zdw-invoiceIssuer"
+                      className={"zdw-select" + inv("invoiceIssuer")}
+                      aria-invalid={ariaInv("invoiceIssuer")}
                       value={form.invoiceIssuer}
                       onChange={(e) => set("invoiceIssuer", e.target.value)}
                     >
@@ -397,6 +561,7 @@ export function PublicOrderForm() {
                         </option>
                       ))}
                     </select>
+                    {msg("invoiceIssuer")}
                   </div>
                 </>
               )}
@@ -429,16 +594,52 @@ export function PublicOrderForm() {
 
               {/* Step 4: Lokalizacja obiektu */}
               {currentStep.id === "location" && (
-                <LocationPicker
-                  variant="dark"
-                  value={form.objectLocationUrl}
-                  initialAddress={form.objectAddress}
-                  onChange={(url) => set("objectLocationUrl", url)}
-                  onAddress={(address, city) => {
-                    set("objectAddress", address);
-                    set("objectCity", city);
-                  }}
-                />
+                <>
+                  {/* A14/U4: instrukcja — jak wskazać obiekt. */}
+                  <p className="zdw-help" data-testid="zdw-location-help">
+                    Wpisz adres i wybierz podpowiedź (albo naciśnij Enter), wklej link z Google Maps lub współrzędne —
+                    albo kliknij miejsce obiektu na mapie. Adres i miejscowość poprawisz w następnym kroku.
+                  </p>
+                  <LocationPicker
+                    variant="dark"
+                    value={form.objectLocationUrl}
+                    initialAddress={form.objectAddress}
+                    onChange={(url) => set("objectLocationUrl", url)}
+                    onAddress={(address, city) => {
+                      // A6: pinezka wypełnia tylko puste pola adresu — poprawiony ręcznie adres nie znika bez pytania.
+                      const curA = form.objectAddress.trim();
+                      const curC = form.objectCity.trim();
+                      if ((!curA || curA === address) && (!curC || curC === city)) {
+                        setForm((prev) => ({ ...prev, objectAddress: address || prev.objectAddress, objectCity: city || prev.objectCity }));
+                        setGeoAddress(null);
+                      } else {
+                        setGeoAddress({ address, city });
+                      }
+                    }}
+                  />
+                  {msg("objectLocationUrl")}
+                  {geoAddress && (
+                    <div className="zdw-geo" data-testid="zdw-geo-address">
+                      <span>
+                        Adres z pinezki: <strong>{[geoAddress.address, geoAddress.city].filter(Boolean).join(", ")}</strong>
+                        {" "}— w formularzu jest „{[form.objectAddress, form.objectCity].filter(Boolean).join(", ")}”.
+                      </span>
+                      <button
+                        type="button"
+                        className="zdw-linkbtn"
+                        onClick={() => {
+                          setForm((prev) => ({ ...prev, objectAddress: geoAddress.address, objectCity: geoAddress.city }));
+                          setGeoAddress(null);
+                        }}
+                      >
+                        Użyj adresu z mapy
+                      </button>
+                      <button type="button" className="zdw-linkbtn" onClick={() => setGeoAddress(null)}>
+                        Zostaw mój
+                      </button>
+                    </div>
+                  )}
+                </>
               )}
 
               {/* Step 5: Dane obiektu */}
@@ -449,15 +650,20 @@ export function PublicOrderForm() {
                       Nazwa obiektu w SAFESTAR {req}
                     </label>
                     <input
-                      className="zdw-input"
+                      id="zdw-objectName"
+                      className={"zdw-input" + inv("objectName")}
+                      aria-invalid={ariaInv("objectName")}
                       value={form.objectName}
                       onChange={handleInput("objectName")}
                     />
+                    {msg("objectName")}
                   </div>
                   <div>
                     <label className="zdw-label">Rodzaj obiektu</label>
                     <select
-                      className="zdw-select"
+                      id="zdw-objectKind"
+                      className={"zdw-select" + inv("objectKind")}
+                      aria-invalid={ariaInv("objectKind")}
                       value={form.objectKind}
                       onChange={(e) => set("objectKind", e.target.value)}
                     >
@@ -468,35 +674,71 @@ export function PublicOrderForm() {
                         </option>
                       ))}
                     </select>
+                    {msg("objectKind")}
+                  </div>
+                  {/* A6: adres i miejscowość obiektu — edytowalne (dotąd tylko z pinezki). */}
+                  <div className="zdw-grid2">
+                    <div>
+                      <label className="zdw-label" htmlFor="zdw-objectAddress">Adres (ulica i numer)</label>
+                      <input
+                        id="zdw-objectAddress"
+                        className={"zdw-input" + inv("objectAddress")}
+                        aria-invalid={ariaInv("objectAddress")}
+                        value={form.objectAddress}
+                        onChange={handleInput("objectAddress")}
+                        placeholder="np. ul. Długa 5"
+                      />
+                      {msg("objectAddress")}
+                    </div>
+                    <div>
+                      <label className="zdw-label" htmlFor="zdw-objectCity">Miejscowość</label>
+                      <input
+                        id="zdw-objectCity"
+                        className={"zdw-input" + inv("objectCity")}
+                        aria-invalid={ariaInv("objectCity")}
+                        value={form.objectCity}
+                        onChange={handleInput("objectCity")}
+                      />
+                      {msg("objectCity")}
+                    </div>
                   </div>
 
                   <div className="zdw-section">Osoba kontaktowa na miejscu</div>
                   <div>
                     <label className="zdw-label">Osoba kontaktowa {req}</label>
                     <input
-                      className="zdw-input"
+                      id="zdw-contactPerson"
+                      className={"zdw-input" + inv("contactPerson")}
+                      aria-invalid={ariaInv("contactPerson")}
                       value={form.contactPerson}
                       onChange={handleInput("contactPerson")}
                     />
+                    {msg("contactPerson")}
                   </div>
                   <div className="zdw-grid2">
                     <div>
                       <label className="zdw-label">Telefon {req}</label>
                       <input
-                        className="zdw-input"
+                        id="zdw-contactPhone"
+                        className={"zdw-input" + inv("contactPhone")}
+                        aria-invalid={ariaInv("contactPhone")}
                         type="tel"
                         value={form.contactPhone}
                         onChange={handleInput("contactPhone")}
                       />
+                      {msg("contactPhone")}
                     </div>
                     <div>
                       <label className="zdw-label">Adres mailowy</label>
                       <input
-                        className="zdw-input"
+                        id="zdw-contactEmail"
+                        className={"zdw-input" + inv("contactEmail")}
+                        aria-invalid={ariaInv("contactEmail")}
                         type="email"
                         value={form.contactEmail}
                         onChange={handleInput("contactEmail")}
                       />
+                      {msg("contactEmail")}
                     </div>
                   </div>
                 </>
@@ -507,10 +749,13 @@ export function PublicOrderForm() {
                 <div>
                   <label className="zdw-label">Nr oferty Vtools</label>
                   <input
-                    className="zdw-input"
+                    id="zdw-vtoolsOfferNumber"
+                    className={"zdw-input" + inv("vtoolsOfferNumber")}
+                    aria-invalid={ariaInv("vtoolsOfferNumber")}
                     value={form.vtoolsOfferNumber}
                     onChange={handleInput("vtoolsOfferNumber")}
                   />
+                  {msg("vtoolsOfferNumber")}
                 </div>
               )}
 
@@ -520,72 +765,93 @@ export function PublicOrderForm() {
                   <div className="zdw-grid2-keep">
                     <div>
                       <label className="zdw-label">Ilość kamer</label>
-                      <input
+                      <DecimalField
+                        variant="plain"
+                        id="zdw-cameraCount"
                         className="zdw-input"
-                        type="number"
-                        min="0"
-                        inputMode="numeric"
+                        errorClassName="zdw-field-error"
+                        rules={COUNT_RULES}
+                        integer
+                        error={fieldMsg("cameraCount")}
                         value={form.cameraCount}
-                        onChange={handleInput("cameraCount")}
+                        onChange={(v) => set("cameraCount", v)}
+                        aria-label="Ilość kamer"
                       />
                     </div>
                     <div>
                       <label className="zdw-label">Ilość megafonów</label>
-                      <input
+                      <DecimalField
+                        variant="plain"
+                        id="zdw-megaphoneCount"
                         className="zdw-input"
-                        type="number"
-                        min="0"
-                        inputMode="numeric"
+                        errorClassName="zdw-field-error"
+                        rules={COUNT_RULES}
+                        integer
+                        error={fieldMsg("megaphoneCount")}
                         value={form.megaphoneCount}
-                        onChange={handleInput("megaphoneCount")}
+                        onChange={(v) => set("megaphoneCount", v)}
+                        aria-label="Ilość megafonów"
                       />
                     </div>
                   </div>
                   <div className="zdw-grid2">
                     <div>
                       <label className="zdw-label">Abonament (zł netto)</label>
-                      <input
+                      <DecimalField
+                        variant="plain"
+                        id="zdw-monthlyAmount"
                         className="zdw-input"
-                        type="number"
-                        step="0.01"
-                        min="0"
-                        inputMode="decimal"
+                        errorClassName="zdw-field-error"
+                        rules={AMOUNT_RULES}
+                        error={fieldMsg("monthlyAmount")}
                         value={form.monthlyAmount}
-                        onChange={handleInput("monthlyAmount")}
+                        onChange={(v) => set("monthlyAmount", v)}
+                        placeholder="np. 1 234,56"
+                        aria-label="Abonament (zł netto)"
                       />
                     </div>
                     <div>
                       <label className="zdw-label">Dzierżawa (zł netto)</label>
-                      <input
+                      <DecimalField
+                        variant="plain"
+                        id="zdw-rentalAmount"
                         className="zdw-input"
-                        type="number"
-                        step="0.01"
-                        min="0"
-                        inputMode="decimal"
+                        errorClassName="zdw-field-error"
+                        rules={AMOUNT_RULES}
+                        error={fieldMsg("rentalAmount")}
                         value={form.rentalAmount}
-                        onChange={handleInput("rentalAmount")}
+                        onChange={(v) => set("rentalAmount", v)}
+                        aria-label="Dzierżawa (zł netto)"
                       />
                     </div>
                     <div>
                       <label className="zdw-label">Długość kontraktu (mies.)</label>
-                      <input
+                      <DecimalField
+                        variant="plain"
+                        id="zdw-contractLengthMonths"
                         className="zdw-input"
-                        type="number"
-                        min="0"
-                        inputMode="numeric"
+                        errorClassName="zdw-field-error"
+                        rules={MONTHS_RULES}
+                        integer
+                        error={fieldMsg("contractLengthMonths")}
                         value={form.contractLengthMonths}
-                        onChange={handleInput("contractLengthMonths")}
+                        onChange={(v) => set("contractLengthMonths", v)}
+                        aria-label="Długość kontraktu (mies.)"
                       />
                     </div>
                     <div>
                       <label className="zdw-label">Długość dzierżawy (mies.)</label>
-                      <input
+                      <DecimalField
+                        variant="plain"
+                        id="zdw-rentalLengthMonths"
                         className="zdw-input"
-                        type="number"
-                        min="0"
-                        inputMode="numeric"
+                        errorClassName="zdw-field-error"
+                        rules={MONTHS_RULES}
+                        integer
+                        error={fieldMsg("rentalLengthMonths")}
                         value={form.rentalLengthMonths}
-                        onChange={handleInput("rentalLengthMonths")}
+                        onChange={(v) => set("rentalLengthMonths", v)}
+                        aria-label="Długość dzierżawy (mies.)"
                       />
                     </div>
                   </div>
@@ -617,11 +883,14 @@ export function PublicOrderForm() {
                         Przewidywany termin rozpoczęcia montażu
                       </label>
                       <input
-                        className="zdw-input"
+                        id="zdw-installationStartDate"
+                        className={"zdw-input" + inv("installationStartDate")}
+                        aria-invalid={ariaInv("installationStartDate")}
                         type="date"
                         value={form.installationStartDate}
                         onChange={handleInput("installationStartDate")}
                       />
+                      {msg("installationStartDate")}
                     </div>
                   )}
                   <div>
@@ -633,21 +902,66 @@ export function PublicOrderForm() {
                       {(form.isCameraInstallation || form.videoReception) && req}
                     </label>
                     <input
-                      className="zdw-input"
+                      id="zdw-serviceStartDate"
+                      className={"zdw-input" + inv("serviceStartDate")}
+                      aria-invalid={ariaInv("serviceStartDate")}
                       type="date"
                       value={form.serviceStartDate}
                       onChange={handleInput("serviceStartDate")}
                     />
+                    {msg("serviceStartDate")}
+                    {/* R8: ponad 30 dni wstecz to już błąd kroku (serwer odrzuca) — ostrzeżenie zostaje tylko jako zapowiedź. */}
+                    {!fieldMsg("serviceStartDate") && startDateWarning(form.serviceStartDate) && (
+                      <p className="zdw-lookup-note warn" data-testid="zdw-start-date-warning">
+                        {publicStartDateError(form.serviceStartDate, "Data rozpoczęcia usługi") ?? startDateWarning(form.serviceStartDate)}
+                      </p>
+                    )}
                   </div>
                   <div>
                     <label className="zdw-label">UWAGI</label>
                     <textarea
-                      className="zdw-textarea"
+                      id="zdw-notes"
+                      className={"zdw-textarea" + inv("notes")}
+                      aria-invalid={ariaInv("notes")}
                       value={form.notes}
                       onChange={handleInput("notes")}
                     />
+                    {msg("notes")}
                   </div>
                 </>
+              )}
+              {/* U2: podsumowanie przed „Wyślij”, z „Zmień” do kroku. */}
+              {currentStep.id === "summary" && (
+                <div className="zdw-summary" data-testid="zdw-summary">
+                  {summaryGroups.map((g) => (
+                    <div key={g.step} className="zdw-summary-group">
+                      <div className="zdw-summary-head">
+                        <span>{g.title}</span>
+                        <button
+                          type="button"
+                          className="zdw-linkbtn"
+                          onClick={() => {
+                            setError(null);
+                            setFieldError(null);
+                            wizard.goTo(g.step);
+                            scrollToTop();
+                          }}
+                          data-testid={`zdw-summary-edit-${g.step}`}
+                        >
+                          Zmień
+                        </button>
+                      </div>
+                      <dl>
+                        {g.rows.map(([label, value]) => (
+                          <div key={label} className="zdw-summary-row">
+                            <dt>{label}</dt>
+                            <dd>{value || "—"}</dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
 

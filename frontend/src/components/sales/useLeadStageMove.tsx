@@ -95,7 +95,11 @@ export function useLeadStageMove({
       initialLead={detail && detail.id === gate.lead.id ? detail : null}
       target={gate.target}
       items={gate.items}
-      onClose={() => setGate(null)}
+      onClose={(changed) => {
+        setGate(null);
+        // Pkt 1 (domknięcie 2026-11-28): arkusz coś zapisał, choć bez przejścia — odśwież kartę/listę.
+        if (changed) void onChanged(null);
+      }}
       onDone={(l) => {
         setGate(null);
         void onChanged(l);

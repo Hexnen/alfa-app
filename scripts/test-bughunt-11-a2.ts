@@ -219,7 +219,10 @@ async function main() {
       objectId: oE.id, objectName: oE.name, monthlyAmount: 600,
       objectServices: [{ service: "kamery", startDate: TODAY, cameraCount: 4 }, { service: "gi", startDate: TODAY }],
     }));
-    ok("I4-6: legalna ścieżka — istniejący obiekt + sama GI (przyrost do linii GI) → bez ostrzeżeń", e2.status === 201 && (e2.data?.warnings ?? []).length === 0, e2.data?.warnings ?? e2);
+    // Ankieta zlecenia 2026-11-28 (A11): e1 zostawił na tym obiekcie niewprowadzone zlecenie — to ostrzeżenie jest
+    // zamierzone i nie dotyczy linii GI, więc nie liczy się do „bez ostrzeżeń” tej ścieżki.
+    const e2w = ((e2.data?.warnings ?? []) as string[]).filter((w) => !/niewprowadzone do kartoteki zlecenie/.test(w));
+    ok("I4-6: legalna ścieżka — istniejący obiekt + sama GI (przyrost do linii GI) → bez ostrzeżeń", e2.status === 201 && e2w.length === 0, e2.data?.warnings ?? e2);
   }
 
   // =========================================================================

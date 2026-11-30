@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import {
   AlertTriangle,
+  CheckCheck,
   Archive,
   ArchiveRestore,
   ArrowDown,
@@ -108,15 +109,18 @@ function parseDate(raw: string | null | undefined): number | null {
 function PriceCell({
   value,
   priceUpdatedAt,
+  onConfirm,
 }: {
   value: number;
   priceUpdatedAt: string | null;
+  /** „Stawka aktualna — potwierdź” (bugfixy po 1.26.2) — tylko z prawem edycji. */
+  onConfirm?: () => void;
 }) {
   if (!isPriceStale(priceUpdatedAt, "service")) {
     return <td className="px-3 py-2 text-right tabular-nums">{fmtPln(value)}</td>;
   }
   return (
-    <td className="px-3 py-2 text-right tabular-nums text-red-600 font-medium">
+    <td className="whitespace-nowrap px-3 py-2 text-right tabular-nums text-red-600 font-medium">
       <span
         className="inline-flex items-center gap-1"
         {...tip(priceAgeLabel(priceUpdatedAt, "service"))}
@@ -124,6 +128,18 @@ function PriceCell({
         <AlertTriangle className="h-3 w-3" />
         {fmtPln(value)}
       </span>
+      {onConfirm && (
+        <button
+          type="button"
+          className="ml-1 inline-flex h-6 w-6 items-center justify-center rounded align-middle text-muted-foreground hover:bg-muted hover:text-foreground"
+          data-testid="uslugi-confirm-price"
+          aria-label="Cena aktualna — potwierdź"
+          {...tip("Cena aktualna — potwierdź: odświeża datę stawki bez zmiany kwot")}
+          onClick={onConfirm}
+        >
+          <CheckCheck className="h-3.5 w-3.5" />
+        </button>
+      )}
     </td>
   );
 }
@@ -380,6 +396,22 @@ export function Uslugi() {
     await load();
   };
 
+  /** „Cena aktualna — potwierdź”: data stawki odświeżona bez zmiany kwot (wpis w dzienniku). */
+  const handleConfirmPrice = async (s: Service) => {
+    if (
+      !window.confirm(
+        `Potwierdzić, że stawka usługi „${s.name}” jest aktualna? Kwoty się nie zmienią — odświeżymy tylko datę stawki.`
+      )
+    )
+      return;
+    try {
+      await servicesApi.confirmPrice(s.id);
+      await load();
+    } catch (err) {
+      alertError(err, "Nie udało się potwierdzić stawki");
+    }
+  };
+
   const handleArchive = async (s: Service) => {
     if (!window.confirm(`Zarchiwizować usługę „${s.name}"?`)) return;
     try {
@@ -630,7 +662,11 @@ export function Uslugi() {
                       </td>
                       <td className="px-3 py-2">{s.unit}</td>
                       <PriceCell value={s.cost} priceUpdatedAt={s.priceUpdatedAt} />
-                      <PriceCell value={s.price} priceUpdatedAt={s.priceUpdatedAt} />
+                      <PriceCell
+                        value={s.price}
+                        priceUpdatedAt={s.priceUpdatedAt}
+                        onConfirm={editable && s.active ? () => void handleConfirmPrice(s) : undefined}
+                      />
                       <td
                         className="px-3 py-2 text-right tabular-nums"
                         title={

@@ -4,10 +4,14 @@
 import type { PillTone } from "@/lib/calendar-labels";
 import { SERVICE_REGISTRY } from "@/lib/serviceRegistry";
 import { fieldToNum, isNumFieldValid } from "@/components/kadry/shared";
+import { ambiguousAmountError } from "@/lib/ambiguousAmount";
 import type {
+  OfferDetail,
   OfferItemBilling,
   OfferItemKind,
   OfferKind,
+  OfferPackageMode,
+  OfferQtyRounding,
   OfferSectionCategory,
   OfferStatus,
 } from "@/lib/api";
@@ -195,6 +199,11 @@ export interface DecimalRules {
   integer?: boolean | string;
   /** Puste pole: `null` (dozwolone „brak”), liczba (np. 0 dla rabatu) albo błąd (domyślnie). */
   empty?: "error" | "null" | number;
+  /**
+   * Pole KWOTOWE (cena, koszt, abonament) — R6: „1.500” to błąd pola („wpisz 1500 albo 1,50”), nie cicha 1,5.
+   * Ilości, mnożniki i procenty bez tej flagi (tam „1.500” bywa poprawne).
+   */
+  amount?: boolean;
 }
 
 const fmtRule = (n: number) => n.toLocaleString("pl-PL", { maximumFractionDigits: 4 });
@@ -229,6 +238,128 @@ export function parseDecimalField(
   if (rules.max !== undefined && n > rules.max) {
     return { ok: false, error: `Najwięcej ${fmtRule(rules.max)}` };
   }
+  const ambiguous = rules.amount ? ambiguousAmountError(t) : null;
+  if (ambiguous) return { ok: false, error: ambiguous };
   return { ok: true, value: n };
 }
 
+
+/**
+ * NOWA OFERTA Z LISTY bez zakładania szkicu (O11, bugfixy po 1.26.2): dokument
+ * z `id = 0`, który powstaje w bazie (i dostaje numer) dopiero przy pierwszej
+ * treści — sekcji, pakiecie albo opisie. Porzucenie takiej oferty nie zostawia
+ * szkicu ani luki w numeracji. Ten sam mechanizm co „nowa oferta” z karty szansy
+ * (`HandlowyOferta.tsx`, `ensureOfferId` w `OfferEditor`).
+ */
+export function blankOfferDetail(date: string, kind: OfferKind = "montaz"): OfferDetail {
+  const now = new Date().toISOString();
+  return {
+    offer: {
+      id: 0,
+      number: "",
+      parentId: null,
+      version: 1,
+      date,
+      validUntil: null,
+      sentAt: null,
+      kind,
+      status: "draft",
+      contractorId: null,
+      clientName: "",
+      clientNip: "",
+      objectId: null,
+      site: "",
+      address: "",
+      salespersonId: null,
+      companyId: null,
+      discountPct: 0,
+      contractMonths: null,
+      leaseMode: "none",
+      leaseMonths: null,
+      leaseAnnualRate: null,
+      leaseIncludeLabour: false,
+      orderId: null,
+      leadId: null,
+      leadTitle: null,
+      leadStage: null,
+      acceptBlocker: null,
+      warehouseDocId: null,
+      notes: null,
+      shareToken: null,
+      createdBy: null,
+      createdAt: now,
+      updatedAt: now,
+    },
+    sections: [],
+    items: [],
+    totals: {
+      oneTimePrice: 0,
+      monthlyPrice: 0,
+      leaseBase: 0,
+      leaseMonthly: 0,
+      equipmentValue: 0,
+      oneTimePayable: 0,
+      leaseMonthlyNet: 0,
+      monthlyPriceNet: 0,
+      monthlyTotal: 0,
+      optionsOneTime: 0,
+      optionsMonthly: 0,
+      marginHorizonMonths: 12,
+      horizonSource: "default",
+      horizonRevenue: 0,
+    },
+    texts: [],
+  };
+}
+
+/** Pozycja pakietu w kształcie potrzebnym do sprawdzenia ułamków (edytor pakietu). */
+export interface FractionCheckRow {
+  source: string;
+  name: string;
+  unit: string;
+  qtyBase: number | null | undefined;
+  qtyPerParam: number | null | undefined;
+  qtyRound: OfferQtyRounding | null | undefined;
+  slot: string | null;
+  paramMin: number | null;
+  paramMax: number | null;
+}
+
+const plNum = (n: number) => String(Math.round(n * 1e6) / 1e6).replace(".", ",");
+
+/**
+ * R7 (bugfixy po 1.26.2): lustro `packageFractionWarnings` z src/lib/offer-packages.ts.
+ * Pozycja w jednostce niepodzielnej (szt, kpl…) bez zaokrąglenia „w górę”, która przy
+ * jakiejś liczbie parametru (1…64, w zakresie slotu) daje ułamek — z przykładem.
+ * `isWholeUnit` mówi, czy jednostka TOWARU z kartoteki jest niepodzielna.
+ */
+export function packageFractionWarnings(
+  mode: OfferPackageMode,
+  paramLabel: string,
+  rows: FractionCheckRow[],
+  isWholeUnit: (row: FractionCheckRow) => boolean
+): string[] {
+  const out: string[] = [];
+  const label = (paramLabel.trim() || "parametr").toLowerCase();
+  for (const r of rows) {
+    if (r.source !== "warehouse" || r.qtyRound === "up" || !isWholeUnit(r)) continue;
+    const unit = r.unit || "szt";
+    if (mode === "fixed") {
+      const q = Math.round((r.qtyBase ?? 0) * 100) / 100;
+      if (!Number.isInteger(q))
+        out.push(`„${r.name}”: ilość ${plNum(q)} ${unit}, a towar w „${unit}” jest niepodzielny — na ofercie zaokrąglimy w górę do ${Math.ceil(q)} ${unit}. Wpisz całą liczbę.`);
+      continue;
+    }
+    for (let v = 1; v <= 64; v++) {
+      if (r.slot && ((r.paramMin !== null && v < r.paramMin - 1e-9) || (r.paramMax !== null && v > r.paramMax + 1e-9))) continue;
+      const q = Math.round(((r.qtyBase ?? 0) + (r.qtyPerParam ?? 0) * v) * 1e6) / 1e6;
+      if (q > 0 && !Number.isInteger(q)) {
+        out.push(
+          `„${r.name}”: przy ${label} = ${v} wyjdzie ${plNum(q)} ${unit}, a towar w „${unit}” jest niepodzielny — na ofercie zaokrąglimy w górę do ${Math.ceil(q)} ${unit}. Ustaw zaokrąglenie „w górę” albo mnożnik dający całe sztuki.`
+        );
+        break;
+      }
+    }
+  }
+  return out;
+}

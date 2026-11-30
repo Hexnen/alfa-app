@@ -27,6 +27,7 @@ import { validateNIP } from "../src/utils/nip.js";
 import { flagsFromServices, syncObjectServiceFlags } from "../src/lib/object-services.js";
 import type { PermissionMap } from "../src/lib/auth/permissions.js";
 import type { User } from "../src/db/schema.js";
+import { leadReadiness, loadReadinessInput } from "../src/lib/lead-readiness.js";
 
 /**
  * Ekipa L4 (T1-Ś2): odnowienie z datą zmiany w przyszłości wymaga jawnego `confirmEarly: true` (409 APPLY_BEFORE_EFFECTIVE).
@@ -423,6 +424,23 @@ try {
   await A("DELETE", `/offers/${offOk.data.id}`);
   ok("8c: usunięcie jedynej oferty nie cofa etapu", leadRow(bareId).stage === "oferta");
   ok("8d: …ale readiness pokazuje brak oferty (blocked.oferta > 0)", (await A("GET", `/leads/${bareId}`)).data.readiness.blocked.oferta > 0);
+
+  // =========================================================================
+  // T8 (test 2026-11-28): „do zlecenia” = to, czego zażąda arkusz wygranej
+  // =========================================================================
+  {
+    const t8 = await A("POST", "/leads", { title: `${PREFIX} T8`, prospectName: `${PREFIX} T8`, prospectNip: freshNip(), prospectPhone: "600100300", mapsUrl: PIN, services: ["kamery"] });
+    const t8Id = t8.data.id as number;
+    const w1 = leadReadiness(loadReadinessInput(db, t8Id)!, "wygrany", { skipOffer: true }).map((i) => i.key);
+    ok("T8a: nowy obiekt z samą pinezką → do zlecenia brakuje adresu obiektu", w1.includes("objectAddress"), w1);
+    ok("T8b: bez żadnego e-maila → brakuje e-maila osoby zlecającej", w1.includes("requesterEmail"), w1);
+    const t8put = await A("PUT", `/leads/${t8Id}`, { address: "ul. Testowa 1", prospectEmail: "t8@example.invalid" });
+    const w2 = leadReadiness(loadReadinessInput(db, t8Id)!, "wygrany", { skipOffer: true }).map((i) => i.key);
+    ok("T8c: po adresie i e-mailu oba braki znikają", t8put.status === 200 && !w2.includes("objectAddress") && !w2.includes("requesterEmail"), w2);
+    const t8Obj = await A("POST", "/leads", { title: `${PREFIX} T8 obiekt`, contractorId: cX.id, objectId: oNoPin.id, services: ["kamery"] });
+    const w3 = leadReadiness(loadReadinessInput(db, t8Obj.data.id)!, "wygrany", { skipOffer: true }).map((i) => i.key);
+    ok("T8d: obiekt z kartoteki — adres nie jest brakiem szansy", !w3.includes("objectAddress"), w3);
+  }
 
   // =========================================================================
   // 9. Uprawnienia nowych tras / trybów

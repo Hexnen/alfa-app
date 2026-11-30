@@ -21,6 +21,8 @@ import activityRoutes from "../src/routes/activity.js";
 import { createRateLimiter } from "../src/lib/rate-limit.js";
 import { zonedToday } from "../src/lib/tz.js";
 import type { User } from "../src/db/schema.js";
+import { readFileSync } from "node:fs";
+import { ambiguousAmountError } from "../frontend/src/lib/ambiguousAmount.js";
 
 let failures = 0;
 function ok(label: string, cond: boolean, extra?: unknown) {
@@ -1694,6 +1696,19 @@ try {
         sectionId: o.secId, source: "manual", name: "Kabel", unit: "m", qty: 12.5, unitPrice: 3,
       });
       ok("O2: pozycja ręczna w metrach może być ułamkowa", manualFrac.status === 201, manualFrac);
+      // Parser kwot — ujednolicenie (R6): cena/koszt jako string „1.500” → 400 z obiema możliwościami;
+      // ilość „1.500” (1,5 m kabla) dalej poprawna, liczba JSON 1.5 też.
+      const kabelItem = manualFrac.data.items.find((i: any) => i.name === "Kabel");
+      const ambPrice = await call("PUT", `/offers/${o.id}/items/${kabelItem.id}`, { unitPrice: "1.500" });
+      ok("R6: PUT cena „1.500” → 400 „Cena: niejednoznaczne … 1500 albo 1,50”",
+        ambPrice.status === 400 && /Cena/.test(ambPrice.error ?? "") && /1500 albo 1,50/.test(ambPrice.error ?? ""), ambPrice);
+      const ambNew = await call("POST", `/offers/${o.id}/items`, {
+        sectionId: o.secId, source: "manual", name: "Kabel 2", unit: "m", qty: 1, unitPrice: "12.000",
+      });
+      ok("R6: POST pozycja z ceną „12.000” → 400", ambNew.status === 400 && /12000 albo 12,00/.test(ambNew.error ?? ""), ambNew);
+      const qtyDot = await call("PUT", `/offers/${o.id}/items/${kabelItem.id}`, { qty: "1.500", unitPrice: 1.5 });
+      const kabelAfter = (qtyDot.data?.items ?? []).find((i: any) => i.id === kabelItem.id);
+      ok("R6: ilość „1.500” m i cena 1.5 (liczba) przechodzą bez zmian", qtyDot.status === 200 && kabelAfter?.qty === 1.5 && kabelAfter?.unitPrice === 1.5, { st: qtyDot.status, e: qtyDot.error, it: kabelAfter });
       // Stara oferta z ułamkiem zapisanym przed naprawą: wysyłka i akceptacja → 400, nigdy 500.
       db.update(schema.offerItems).set({ qty: 1.5 }).where(eq(schema.offerItems.id, camItem.id)).run();
       const send = await call("POST", `/offers/${o.id}/send`);
@@ -1711,7 +1726,12 @@ try {
       });
       const o2 = await mk();
       const addPkg = await call("POST", `/offers/${o2.id}/sections`, { packageId: halfPkg.data.id, params: { cameras: 3 } });
-      ok("O2: pakiet dający 1,5 szt → 400 przy dodaniu", addPkg.status === 400 && addPkg.code === "OFFER_QTY_NOT_INTEGER", addPkg);
+      // Bugfixy po 1.26.2 (R7): dodanie pakietu nie odrzuca ułamka, tylko zaokrągla w górę z informacją
+      // (spójnie z `/from-monitoring`). Ręczna ilość pozycji dalej musi być całkowita (wyżej).
+      ok("R7/1.26.2: pakiet dający 1,5 szt → 201, ilość zaokrąglona w górę do 2 + warnings",
+        addPkg.status === 201 && addPkg.data.items.find((i: any) => i.warehouseItemId === camera.id)?.qty === 2 &&
+          Array.isArray(addPkg.warnings) && addPkg.warnings.length === 1 && /1,5 szt/.test(addPkg.warnings[0]) && /w górę do 2 szt/.test(addPkg.warnings[0]) &&
+          /zaokrąglono/.test(addPkg.message ?? ""), addPkg);
     }
 
     // --- O3 + O12: koszt pozycji ręcznej, marża niepełna ---
@@ -2074,6 +2094,201 @@ try {
       const bi = await call("POST", `/offers/${bare.data.id}/items`, { sectionId: bs.data.sections[0].id, source: "manual", name: "X", unitPrice: 100 });
       ok("R8: żadna pozycja bez kosztu → „none”", bi.data.totals.minMarginCheck === "none", bi.data.totals.minMarginCheck);
     }
+
+    // ===================================================================
+    // BUGFIXY PO 1.26.2 (docs/BUGHUNT-2026-11-28-OFERTY.md, sekcja „Bugfixy po 1.26.2”)
+    // ===================================================================
+
+    // --- R7: ostrzeżenia przy zapisie pakietu + przeliczenie sekcji zaokrągla w górę ---
+    {
+      const half = await call("POST", "/offers/packages", {
+        name: `${PREFIX} Pół kamery 2`, category: "cctv", mode: "parametric",
+        params: [{ key: "cameras", label: "Liczba kamer", default: 4, min: 1, max: 64 }],
+        items: [
+          { source: "warehouse", warehouseItemId: camera.id, qtyPerParam: 0.5, paramKey: "cameras", qtyRound: "none" },
+          { source: "warehouse", warehouseItemId: nvr.id, qtyPerParam: 0.125, paramKey: "cameras", qtyRound: "up" },
+          { source: "manual", name: "Kabel", unit: "m", qtyPerParam: 2.5, paramKey: "cameras" },
+          { source: "service", serviceId: mount.id, qtyPerParam: 1, paramKey: "cameras" },
+        ],
+      });
+      ok("1.26.2 R7: zapis pakietu z ułamkiem w „szt” → 201 + jedno ostrzeżenie z przykładem",
+        half.status === 201 && Array.isArray(half.warnings) && half.warnings.length === 1 &&
+          /Kamera/.test(half.warnings[0]) && /liczba kamer = 1 wyjdzie 0,5 szt/.test(half.warnings[0]) && /w górę do 1 szt/.test(half.warnings[0]), half);
+      const fixedPkg = await call("POST", "/offers/packages", {
+        name: `${PREFIX} Stały półtorej`, category: "cctv", mode: "fixed",
+        items: [{ source: "warehouse", warehouseItemId: nvr.id, qtyBase: 1.5 }],
+      });
+      ok("1.26.2 R7: pakiet stały z 1,5 szt → ostrzeżenie", fixedPkg.status === 201 && fixedPkg.warnings?.length === 1 && /1,5 szt/.test(fixedPkg.warnings[0]), fixedPkg);
+      const fixedOk = await call("PUT", `/offers/packages/${half.data.id}`, {
+        name: `${PREFIX} Pół kamery 2`, category: "cctv", mode: "parametric",
+        params: [{ key: "cameras", label: "Liczba kamer", default: 4, min: 1, max: 64 }],
+        items: [{ source: "warehouse", warehouseItemId: camera.id, qtyPerParam: 0.5, paramKey: "cameras", qtyRound: "up" }],
+      });
+      ok("1.26.2 R7: po ustawieniu „w górę” PUT bez ostrzeżeń", fixedOk.status === 200 && Array.isArray(fixedOk.warnings) && fixedOk.warnings.length === 0, fixedOk);
+      const back = await call("PUT", `/offers/packages/${half.data.id}`, {
+        name: `${PREFIX} Pół kamery 2`, category: "cctv", mode: "parametric",
+        params: [{ key: "cameras", label: "Liczba kamer", default: 4, min: 1, max: 64 }],
+        items: [{ source: "warehouse", warehouseItemId: camera.id, qtyPerParam: 0.5, paramKey: "cameras", qtyRound: "none" }],
+      });
+      ok("1.26.2 R7: PUT z ułamkiem → ostrzeżenie", back.warnings?.length === 1, back);
+      const o = await mk();
+      const add = await call("POST", `/offers/${o.id}/sections`, { packageId: half.data.id, params: { cameras: 4 } });
+      ok("1.26.2 R7: 4 kamery × 0,5 = 2 szt — bez ostrzeżeń", add.status === 201 && add.warnings?.length === 0, add);
+      const sec = add.data.sections.find((s: any) => s.packageId === half.data.id);
+      const re = await call("POST", `/offers/${o.id}/sections/${sec.id}/reexpand`, { params: { cameras: 7 } });
+      ok("1.26.2 R7: przeliczenie do 7 kamer → 200, 3,5 → 4 szt + ostrzeżenie",
+        re.status === 200 && re.data.items.find((i: any) => i.sectionId === sec.id)?.qty === 4 && re.warnings?.length === 1 && /3,5 szt/.test(re.warnings[0]), re);
+      const send = await call("POST", `/offers/${o.id}/send`);
+      ok("1.26.2 R7: oferta z zaokrąglonym pakietem wysyła się", send.status === 200, send);
+    }
+
+    // --- H1: numer niestandardowy z „-w” w środku nie myli rodzin ---
+    {
+      const a = await mk({ date: "2031-03-05" });
+      const b = await mk({ date: "2031-03-05" });
+      const custom = `${a.number}-wawa`;
+      db.update(schema.offers).set({ number: custom }).where(eq(schema.offers.id, b.id)).run();
+      await call("POST", `/offers/${a.id}/send`);
+      await call("POST", `/offers/${b.id}/send`);
+      const v = await call("POST", `/offers/${b.id}/version`);
+      ok("H1: wersja numeru „…-wawa” → „…-wawa-w2”", v.status === 201 && v.data.number === `${custom}-w2`, v);
+      await call("POST", `/offers/${v.data.id}/send`);
+      const ga = await call("GET", `/offers/${a.id}`);
+      const gb = await call("GET", `/offers/${b.id}`);
+      ok("H1: niezwiązana oferta „…/NNN” NIE jest zastąpiona", ga.data.offer.status === "sent" && ga.data.offer.supersededBy === null, ga.data.offer);
+      ok("H1: „…-wawa” zastąpiona przez „…-wawa-w2”", gb.data.offer.status === "superseded" && gb.data.offer.supersededBy?.number === `${custom}-w2`, gb.data.offer);
+    }
+
+    // --- H2: stary adres szkicu po zmianie numeru (O11) prowadzi do oferty ---
+    {
+      const o = await call("POST", "/offers", { date: "2031-04-10", site: PREFIX, notes: PREFIX });
+      const moved = await call("PUT", `/offers/${o.data.id}`, { date: "2031-05-02" });
+      ok("H2: zmiana miesiąca → nowy numer", moved.status === 200 && moved.data.offer.number !== o.data.number && moved.data.offer.number.startsWith("OF/2031/05/"), moved.data?.offer?.number);
+      const slug = (n: string) => n.toLowerCase().replace(/[^a-z0-9]/g, "");
+      const byOld = await call("GET", `/offers/number/${slug(o.data.number)}`);
+      ok("H2: GET po starym numerze → 200, ta sama oferta z nowym numerem",
+        byOld.status === 200 && byOld.data.offer.id === o.data.id && byOld.data.offer.number === moved.data.offer.number, byOld);
+      const none = await call("GET", "/offers/number/of203199999");
+      ok("H2: nieznany numer dalej 404", none.status === 404, none);
+    }
+
+    // --- H-d: WZ z cenami po rabatach + U1: odrzucenie oferty szansy z kosza ---
+    {
+      const o = await mk();
+      const cam = await call("POST", `/offers/${o.id}/items`, { sectionId: o.secId, source: "warehouse", warehouseItemId: camera.id, qty: 2, discountPct: 10 });
+      ok("H-d: pozycja z rabatem 10%", cam.status === 201, cam);
+      await call("PUT", `/offers/${o.id}`, { discountPct: 5 });
+      await call("POST", `/offers/${o.id}/send`);
+      const acc = await call("POST", `/offers/${o.id}/accept`);
+      ok("H-d: akceptacja → 200 z WZ", acc.status === 200 && !!acc.data?.created?.warehouseDocId, acc);
+      const wzItem = db.select().from(schema.warehouseDocumentItems)
+        .where(eq(schema.warehouseDocumentItems.documentId, acc.data.created.warehouseDocId)).all()[0];
+      // Cena katalogowa kamery mogła się zmienić wcześniej w teście — liczymy z pozycji oferty:
+      // cena po rabacie pozycji (effectiveUnitPrice) × (1 − 5% rabatu dokumentu).
+      const camRow = cam.data.items.find((i: any) => i.warehouseItemId === camera.id);
+      const expectWz = Math.round(camRow.effectiveUnitPrice * 0.95 * 100) / 100;
+      ok(`H-d: cena na WZ = cena z oferty po rabacie pozycji i dokumentu (${expectWz}, katalog ${camRow.unitPrice})`,
+        wzItem?.unitPrice === expectWz && expectWz < camRow.unitPrice, { wzItem, camRow });
+
+      const lead = db.insert(schema.leads).values({ title: `${PREFIX} Szansa U1`, contractorId: contractor.id }).returning().get();
+      const lo = await mk({ leadId: lead.id });
+      db.update(schema.offers).set({ status: "sent", sentAt: today, validUntil: addDays(today, 30) }).where(eq(schema.offers.id, lo.id)).run();
+      db.update(schema.leads).set({ deletedAt: new Date().toISOString() }).where(eq(schema.leads.id, lead.id)).run();
+      const rej = await call("POST", `/offers/${lo.id}/reject`);
+      ok("U1: odrzucenie oferty szansy z kosza → 409 LEAD_IN_TRASH, status bez zmian",
+        rej.status === 409 && rej.code === "LEAD_IN_TRASH" && db.select().from(schema.offers).where(eq(schema.offers.id, lo.id)).get()?.status === "sent", rej);
+      db.update(schema.leads).set({ deletedAt: null }).where(eq(schema.leads.id, lead.id)).run();
+    }
+
+    // --- T1/T2 (test 2026-11-28): porzucona PUSTA nowa oferta — sprząta serwer, treści nie rusza ---
+    {
+      const exists = (id: number) => !!db.select().from(schema.offers).where(eq(schema.offers.id, id)).get();
+      const mkNew = async (extra: Record<string, unknown> = {}) => {
+        const r = await call("POST", "/offers", { date: today, origin: "nowa", ...extra });
+        if (r.status !== 201) throw new Error(`T1/T2: POST /offers ${r.status} ${JSON.stringify(r)}`);
+        return r.data.id as number;
+      };
+      const survivors: number[] = [];
+
+      const empty = await mkNew();
+      const d1 = await call("POST", "/offers/discard-empty", { ids: [empty] });
+      ok("T2: pusta nowa oferta (same opisy domyślne) → sprzątnięta po id",
+        d1.status === 200 && d1.data.deleted.length === 1 && !exists(empty), d1);
+      const delLog = db.select().from(schema.activityLog)
+        .where(and(eq(schema.activityLog.entityType, "offer"), eq(schema.activityLog.entityId, empty), eq(schema.activityLog.action, "deleted"))).all();
+      ok("T2: wpis w dzienniku „Usunięto pustą ofertę … (porzucona bez treści)”",
+        delLog.some((l) => /porzucona bez treści/.test(l.summary ?? "")), delLog);
+
+      const withText = await mkNew();
+      await call("POST", `/offers/${withText}/texts`, {});
+      const emptyCustom = await call("POST", "/offers/discard-empty", { ids: [withText] });
+      ok("T1: pusty „Własny opis” to nie treść → sprzątnięta", emptyCustom.data?.deleted?.length === 1 && !exists(withText), emptyCustom);
+
+      const typed = await mkNew();
+      const blk = await call("POST", `/offers/${typed}/texts`, { body: "Gwarancja 36 miesięcy" });
+      ok("T1: własny opis z treścią dodany", blk.status === 201, blk);
+      const d2 = await call("POST", "/offers/discard-empty", { ids: [typed] });
+      ok("T1: oferta z wpisanym własnym opisem NIGDY nie jest kasowana", d2.data?.deleted?.length === 0 && exists(typed), d2);
+      survivors.push(typed);
+
+      const edited = await mkNew();
+      const def = (await call("GET", `/offers/${edited}`)).data?.texts?.[0];
+      if (def) {
+        await call("PUT", `/offers/${edited}/texts/${def.id}`, { body: def.body + " — dla tego klienta" });
+        const d3 = await call("POST", "/offers/discard-empty", { ids: [edited] });
+        ok("T1: zmieniony opis domyślny to treść → zostaje", d3.data?.deleted?.length === 0 && exists(edited), d3);
+      } else {
+        ok("T1: (brak opisów domyślnych w bazie — przypadek pominięty)", true);
+      }
+      survivors.push(edited);
+
+      const noted = await mkNew({ notes: "uwaga od handlowca" });
+      const d4 = await call("POST", "/offers/discard-empty", { ids: [noted] });
+      ok("T1: oferta z uwagami zostaje", d4.data?.deleted?.length === 0 && exists(noted), d4);
+      survivors.push(noted);
+
+      const plain = (await call("POST", "/offers", { date: today })).data.id as number;
+      const d5 = await call("POST", "/offers/discard-empty", { ids: [plain] });
+      ok("T2: pusta oferta BEZ znacznika „nowa” (np. z API/innej ścieżki) zostaje", d5.data?.deleted?.length === 0 && exists(plain), d5);
+      survivors.push(plain);
+
+      // Sekcja → odświeżenie (front traci stan) → usunięcie sekcji → wejście na listę (przegląd bez ids).
+      const sec = await mkNew();
+      const s = await call("POST", `/offers/${sec}/sections`, { title: "Pusta" });
+      const sid = s.data?.sections?.[0]?.id;
+      const dSec = await call("POST", "/offers/discard-empty", { ids: [sec] });
+      ok("T2: z sekcją → zostaje", dSec.data?.deleted?.length === 0 && exists(sec), dSec);
+      const delSec = await call("DELETE", `/offers/${sec}/sections/${sid}`);
+      ok("T2: usunięcie sekcji", delSec.status === 200, delSec);
+      const sweep = await call("POST", "/offers/discard-empty", {});
+      ok("T2: po usunięciu sekcji przegląd listy (bez ids) sprząta ofertę", sweep.status === 200 && !exists(sec), sweep);
+
+      const sentO = await mkNew();
+      db.update(schema.offers).set({ status: "sent", sentAt: today }).where(eq(schema.offers.id, sentO)).run();
+      const d6 = await call("POST", "/offers/discard-empty", { ids: [sentO] });
+      ok("T2: wysłana (bez treści) — nigdy", d6.data?.deleted?.length === 0 && exists(sentO), d6);
+      db.update(schema.offers).set({ status: "draft", sentAt: null }).where(eq(schema.offers.id, sentO)).run();
+      survivors.push(sentO);
+
+      const otherUserId = db.select({ id: schema.users.id }).from(schema.users).all().find((u) => u.id !== realUserId)?.id;
+      if (otherUserId != null) {
+        const other = appAs({ ...FULL, id: otherUserId } as User);
+        const theirs = await mkNew();
+        const d7 = await callOn(other, "POST", "/offers/discard-empty", { ids: [theirs] });
+        const d7b = await callOn(other, "POST", "/offers/discard-empty", {});
+        ok("T2: cudza pusta nowa oferta — nigdy (po id i w przeglądzie)",
+          d7.data?.deleted?.length === 0 && d7b.data?.deleted?.length === 0 && exists(theirs), { d7, d7b });
+        survivors.push(theirs);
+      }
+
+      const leadT = db.insert(schema.leads).values({ title: `${PREFIX} Szansa T1`, contractorId: contractor.id }).returning().get();
+      const linked = await mkNew({ leadId: leadT.id });
+      const d8 = await call("POST", "/offers/discard-empty", { ids: [linked] });
+      ok("T2: powiązana z szansą — nigdy", d8.data?.deleted?.length === 0 && exists(linked), d8);
+      survivors.push(linked);
+
+      for (const id of survivors) db.update(schema.offers).set({ notes: `${PREFIX} T1/T2` }).where(eq(schema.offers.id, id)).run();
+    }
   }
 } finally {
   cleanup();
@@ -2114,6 +2329,26 @@ try {
     .where(like(schema.offerTexts.name, `${PREFIX}%`))
     .all();
   ok("sprzątanie: brak testowych opisów", leftTexts.length === 0, leftTexts);
+}
+
+// --- Parser kwot — ujednolicenie (R6, front): wspólna reguła `ambiguousAmountError` (lib/ambiguousAmount.ts) ---
+{
+  ok("R6 front: „1.500” w kwocie → komunikat z 1500 i 1,50", ambiguousAmountError("1.500") === "Niejednoznaczne „1.500” — wpisz 1500 albo 1,50");
+  ok("R6 front: „12.000 zł” → komunikat", /wpisz 12000 albo 12,00/.test(ambiguousAmountError("12.000 zł") ?? ""));
+  ok("R6 front: „1.5”, „1.50”, „1,5”, „1 234,56”, „0.125”, „1500”, „1,500” — bez komunikatu",
+    ["1.5", "1.50", "1,5", "1 234,56", "0.125", "1500", "1,500", ""].every((t) => ambiguousAmountError(t) === null));
+  const shared = readFileSync("frontend/src/components/offers/offersShared.ts", "utf8");
+  ok("R6 front: `parseDecimalField` stosuje regułę przy `amount`", /rules\.amount \? ambiguousAmountError\(t\)/.test(shared));
+  const card = readFileSync("frontend/src/components/offers/OfferSectionCard.tsx", "utf8");
+  const amountInput = (testid: string) => {
+    const i = card.indexOf(`data-testid="${testid}"`);
+    const start = card.lastIndexOf("<DecimalInput", i);
+    return i > 0 && /\n\s*amount\n/.test(card.slice(start, i));
+  };
+  ok("R6 front: koszt i cena pozycji to pola kwotowe (`amount`), ilość nie",
+    amountInput("offer-item-cost") && amountInput("offer-item-price") && !amountInput("offer-item-qty"));
+  const nf = readFileSync("frontend/src/lib/numberField.ts", "utf8");
+  ok("R6 front: formularz zlecenia bez własnej kopii reguły (re-eksport z lib/ambiguousAmount)", !/AMBIGUOUS_THOUSANDS/.test(nf) && /export \{ ambiguousAmountError \} from "\.\/ambiguousAmount"/.test(nf));
 }
 
 console.log(failures === 0 ? "\nWszystkie testy OK" : `\n${failures} test(ów) nie przeszło`);

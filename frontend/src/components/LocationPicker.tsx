@@ -66,6 +66,11 @@ export function LocationPicker({
   const [searchOpen, setSearchOpen] = useState(false);
   const [searching, setSearching] = useState(false);
   const [activeIdx, setActiveIdx] = useState(-1);
+  /**
+   * A14 (ankieta zlecenia 2026-11-28): wyszukiwarka adresów (Nominatim) potrafi odmówić albo nic nie znaleźć —
+   * wcześniej pole milczało (pusta lista, Enter bez skutku). Teraz mówi, co się stało i co zrobić zamiast tego.
+   */
+  const [searchError, setSearchError] = useState<string | null>(null);
   const searchSeq = useRef(0);
   /** Enter wciśnięty, zanim przyszły podpowiedzi — wybierz pierwszą, gdy dojdą (QA D2). */
   const pickFirstRef = useRef(false);
@@ -218,13 +223,19 @@ export function LocationPicker({
 
       // The map mounts inside a conditionally-rendered step, so tiles need a
       // size recalculation once the container is actually laid out.
-      setTimeout(() => map.invalidateSize(), 60);
+      // A16: szybkie przejście dalej odmontowuje mapę przed tym timerem — `invalidateSize` na usuniętej mapie
+      // rzucało „Cannot read properties of undefined (reading '_leaflet_pos')”.
+      setTimeout(() => {
+        if (mapRef.current === map) map.invalidateSize();
+      }, 60);
       setReady(true);
     });
 
     return () => {
       cancelled = true;
       if (mapRef.current) {
+        // A16: zatrzymaj animację zoomu/przesunięcia, zanim mapa zniknie (inaczej kończy się na usuniętym DOM).
+        mapRef.current.stop?.();
         mapRef.current.remove();
         mapRef.current = null;
         markerRef.current = null;
@@ -246,11 +257,15 @@ export function LocationPicker({
     const my = ++searchSeq.current;
     setSearching(true);
     setSearchOpen(true);
+    setSearchError(null);
     const url =
       "https://nominatim.openstreetmap.org/search?format=json&limit=6&accept-language=pl&countrycodes=pl&q=" +
       encodeURIComponent(q);
     fetch(url, { headers: { Accept: "application/json" } })
-      .then((r) => r.json())
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
       .then((data) => {
         if (my !== searchSeq.current) return;
         const list: NominatimResult[] = Array.isArray(data) ? data : [];
@@ -263,11 +278,18 @@ export function LocationPicker({
         pickFirstRef.current = false;
         setResults(list);
         setActiveIdx(-1);
+        if (list.length === 0) {
+          setSearchError("Nie znaleziono tego adresu — popraw pisownię, kliknij miejsce na mapie albo wklej link z Google Maps.");
+        }
       })
       .catch(() => {
         if (my === searchSeq.current) {
+          pickFirstRef.current = false;
           setResults([]);
           setSearching(false);
+          setSearchError(
+            "Wyszukiwarka adresów nie odpowiada — kliknij miejsce obiektu na mapie albo wklej link z Google Maps lub współrzędne."
+          );
         }
       });
   };
@@ -275,6 +297,7 @@ export function LocationPicker({
   const onSearchChange = (q: string) => {
     setSearch(q);
     if (pasteError) setPasteError(null);
+    if (searchError) setSearchError(null);
     if (debounceRef.current) window.clearTimeout(debounceRef.current);
     pickFirstRef.current = false;
     // Coordinates or a link → no address lookup; the „Ustaw" action places it.
@@ -384,6 +407,8 @@ export function LocationPicker({
             // i na telefonie wypycha dialog w bok.
             style={{ ...inputStyle, flex: 1, width: "auto", minWidth: 0 }}
             placeholder="Adres, link lub współrzędne"
+            aria-label="Szukaj adresu albo wklej link z Google Maps lub współrzędne"
+            data-testid="location-search"
             value={search}
             onChange={(e) => onSearchChange(e.target.value)}
             onKeyDown={onSearchKeyDown}
@@ -459,6 +484,11 @@ export function LocationPicker({
       {pasteError && (
         <div style={{ fontSize: 13, color: dark ? "#fca5a5" : "#dc2626" }}>
           {pasteError}
+        </div>
+      )}
+      {searchError && !pasteError && (
+        <div role="alert" data-testid="location-search-error" style={{ fontSize: 13, color: dark ? "#fca5a5" : "#b45309" }}>
+          {searchError}
         </div>
       )}
 
