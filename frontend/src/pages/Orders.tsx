@@ -76,6 +76,7 @@ import {
   warningsOf,
   updateOrder,
   deleteOrder,
+  publicOrderIntakeStatus,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import { usePerms } from "@/auth/permissions";
@@ -107,6 +108,12 @@ const DEFAULT_DIR: Record<OrderSortKey, "asc" | "desc"> = {
 
 /** Wartość w selekcie handlowca oznaczająca „zlecenia bez opiekuna”. */
 const NO_SALESPERSON = "none";
+
+
+/** Zgłoszenie od klienta „do uzupełnienia”: brak abonamentu, dzierżawy i wdrożenia, a biuro nie oznaczyło „sam montaż” (0128). */
+function termsMissing(o: { monthlyAmount?: number | null; rentalAmount?: number | null; setupAmount?: number | null; noSubscription?: boolean }): boolean {
+  return o.monthlyAmount == null && o.rentalAmount == null && o.setupAmount == null && !o.noSubscription;
+}
 
 export function Orders() {
   const navigate = useNavigate();
@@ -418,6 +425,12 @@ export function Orders() {
   const [linkCopied, setLinkCopied] = useState<string | null>(null);
   const copyClientFormLink = async () => {
     const url = `${window.location.origin}/formularz/zlecenie`;
+    // Retest runda 3 (S1): bez wybranego administratora danych formularz nie przyjmuje zgłoszeń — nie dajemy linku.
+    const status = await publicOrderIntakeStatus().catch(() => null);
+    if (status?.data && !status.data.available) {
+      setLinkCopied("Najpierw wybierz administratora danych w Administracja → Firma — do tego czasu formularz nie przyjmuje zgłoszeń. Link nie został skopiowany.");
+      return;
+    }
     try {
       await navigator.clipboard.writeText(url);
       setLinkCopied(`Skopiowano: ${url}`);
@@ -709,22 +722,32 @@ export function Orders() {
                     </div>
                     {/* Formularz publiczny 2026-11-30: zgłoszenie klienta ze strony — kwoty uzupełnia biuro. */}
                     {/* Retest P7: „do uzupełnienia” tylko, dopóki biuro nie wpisało kwot; potem samo „Od klienta”. */}
+                    {/* Migracja 0128 (D4): zlecenie jawnie bez abonamentu — widać od razu na liście. */}
+                    {order.noSubscription && !(order.monthlyAmount != null && order.monthlyAmount >= 0.01) && (
+                      <span
+                        className="mt-1 mr-1 inline-block rounded bg-indigo-100 px-1.5 py-0.5 text-[11px] font-medium text-indigo-800"
+                        data-testid="zlecenia-no-subscription"
+                        title="Sam montaż / jednorazowo — zlecenie bez abonamentu"
+                      >
+                        Sam montaż — bez abonamentu
+                      </span>
+                    )}
                     {order.publicIntake && (
                       <span
                         className={cn(
                           "mt-1 inline-block rounded px-1.5 py-0.5 text-[11px] font-medium",
-                          order.monthlyAmount == null && order.rentalAmount == null
+                          termsMissing(order)
                             ? "bg-amber-100 text-amber-800"
                             : "bg-slate-100 text-slate-600"
                         )}
                         data-testid="zlecenia-public-intake"
                         title={
-                          order.monthlyAmount == null && order.rentalAmount == null
+                          termsMissing(order)
                             ? "Zgłoszenie klienta z formularza na stronie — kwoty i warunki uzupełnia biuro"
                             : "Zgłoszenie klienta z formularza na stronie — kwoty uzupełnione przez biuro"
                         }
                       >
-                        {order.monthlyAmount == null && order.rentalAmount == null ? "Od klienta — do uzupełnienia" : "Od klienta"}
+                        {termsMissing(order) ? "Od klienta — do uzupełnienia" : "Od klienta"}
                       </span>
                     )}
                   </TableCell>

@@ -23,6 +23,7 @@ import { autoFormatNIP, normalizeNIP, validateNIP } from "@/lib/nip";
 import { FIELD_MAX, OBJECT_KINDS, isValidEmail, isValidPhone } from "@/lib/orderIntakeSteps";
 import { COUNT_RULES, numberFieldError, numberFieldValue } from "@/lib/numberField";
 import { LocationPicker } from "@/components/LocationPicker";
+import { outsidePoland, parseCoords } from "@/lib/maps-url";
 import { DecimalField } from "@/components/DecimalField";
 import { todayIsoLocal } from "@/lib/utils";
 import { useAuth } from "@/auth/AuthProvider";
@@ -302,8 +303,24 @@ export function PublicOrderForm() {
   const startRef = useRef<(PublicOrderIntakeStart & { at: number }) | null>(null);
   const honeypotRef = useRef<HTMLInputElement>(null);
 
+  /**
+   * Retest runda 3 (S1): formularz zablokowany po stronie serwera (administrator danych nie jest wybrany) — 503
+   * `PUBLIC_FORM_UNAVAILABLE` z gotowym komunikatem i kontaktem do biura. Zamiast formularza: sam komunikat.
+   */
+  const [unavailable, setUnavailable] = useState<string | null>(null);
+
   const fetchStart = useCallback(async () => {
-    const res = await startPublicOrderIntake();
+    let res;
+    try {
+      res = await startPublicOrderIntake();
+    } catch (err) {
+      if ((err as { code?: string }).code === "PUBLIC_FORM_UNAVAILABLE") {
+        const raw = (err as { rawMessage?: string }).rawMessage ?? (err instanceof Error ? err.message : "");
+        setUnavailable(raw || "Formularz jest chwilowo niedostępny — skontaktuj się z nami telefonicznie lub mailowo.");
+      }
+      throw err;
+    }
+    setUnavailable(null);
     const s = res.data ? { ...res.data, at: Date.now() } : null;
     startRef.current = s;
     setStart(s);
@@ -531,7 +548,10 @@ export function PublicOrderForm() {
     } catch (err) {
       const code = (err as { code?: string }).code;
       const raw = (err as { rawMessage?: string }).rawMessage ?? (err instanceof Error ? err.message : "");
-      if (code === "RODO_CONSENT_REQUIRED") {
+      if (code === "PUBLIC_FORM_UNAVAILABLE") {
+        setUnavailable(raw || "Formularz jest chwilowo niedostępny — skontaktuj się z nami telefonicznie lub mailowo.");
+        scrollToTop();
+      } else if (code === "RODO_CONSENT_REQUIRED") {
         showProblem({ field: "rodoConsent", message: raw });
       } else if ((err as { status?: number }).status === 429 && raw) {
         // Retest P3: odmowa z limitu — serwer podaje telefon i e-mail biura (droga wyjścia), dane zostają.
@@ -571,6 +591,20 @@ export function PublicOrderForm() {
       </div>
     </div>
   );
+
+  if (unavailable && !done) {
+    return (
+      <div className="zdw-page">
+        <div className="zdw-wrap">
+          {header}
+          <div className="zdw-card" role="alert" data-testid="zdw-unavailable">
+            <h1 className="zdw-step-title" style={{ marginBottom: 8, textAlign: "left" }}>Formularz chwilowo niedostępny</h1>
+            <p>{unavailable}</p>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   if (done) {
     return (
@@ -967,6 +1001,16 @@ export function PublicOrderForm() {
                           }}
                         />
                         {msg("objectLocationUrl")}
+                        {(() => {
+                          // Retest runda 3 (S3): punkt poza Polską — najpewniej zamieniona kolejność współrzędnych.
+                          const p = form.objectLocationUrl ? parseCoords(form.objectLocationUrl) : null;
+                          return p && outsidePoland(p) ? (
+                            <p className="zdw-help" role="note" data-testid="zdw-location-outside">
+                              Zaznaczone miejsce leży poza Polską. Jeśli to pomyłka, sprawdź kolejność współrzędnych: najpierw
+                              szerokość (ok. 49–55), potem długość (ok. 14–24).
+                            </p>
+                          ) : null;
+                        })()}
                         {geoAddress && (
                           <div className="zdw-geo" data-testid="zdw-geo-address">
                             <span>

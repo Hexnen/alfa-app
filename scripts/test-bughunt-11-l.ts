@@ -8,6 +8,7 @@
  *
  * Tylko na KOPII bazy (test-on-copy) — fikstur nie sprząta (prefiks __BH11L__).
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { and, eq, sql } from "drizzle-orm";
 import { db, schema } from "../src/db/index.js";
@@ -409,7 +410,7 @@ cur = { sp: spA, u: uA };
     return r.data.sections[r.data.sections.length - 1].id as number;
   };
   const item = (offerId: number, sid: number, name: string, unitPrice: number, billing: string) =>
-    A("POST", `/offers/${offerId}/items`, { sectionId: sid, source: "manual", name, qty: 1, unitPrice, billing, kind: "labour" });
+    A("POST", `/offers/${offerId}/items`, { sectionId: sid, source: "manual", name, qty: 1, unitPrice, billing, kind: billing === "monthly" ? "subscription" : "labour" });
   const est = (id: number) => leadRow(id).estimatedMonthly;
 
   // L8: wysłana 400 + nowy szkic 250 → szansa 400 (jak arkusz wygranej)
@@ -432,7 +433,7 @@ cur = { sp: spA, u: uA };
   await item(oa.data.id, await sec(oa.data.id), "Abonament", 400, "monthly");
   const e1 = est(la);
   const itemId = db.select().from(schema.offerItems).where(and(eq(schema.offerItems.offerId, oa.data.id), eq(schema.offerItems.name, "Abonament"))).get()?.id;
-  await A("PUT", `/offers/${oa.data.id}/items/${itemId}`, { billing: "one_time" });
+  await A("PUT", `/offers/${oa.data.id}/items/${itemId}`, { billing: "one_time", kind: "labour" });
   ok("L9a: 777 z POST → oferta 400 → oferta bez abonamentu → wraca 777", e1 === 400 && est(la) === 777, { e1, after: est(la) });
   // L9b: ręczne 650 → oferta 400 → usunięcie oferty → wraca 650
   const lb = await newLead("L9 put 650");
@@ -688,7 +689,7 @@ cur = { sp: spA, u: uA };
     const offer = async (leadId: number, monthly: number, months: number) => {
       const o = await A("POST", "/offers", { leadId, notes: `m${months}` });
       await A("PUT", `/offers/${o.data.id}`, { contractMonths: months });
-      await A("POST", `/offers/${o.data.id}/items`, { sectionId: await sec(o.data.id), source: "manual", name: "Abonament", qty: 1, unitPrice: monthly, billing: "monthly", kind: "labour" });
+      await A("POST", `/offers/${o.data.id}/items`, { sectionId: await sec(o.data.id), source: "manual", name: "Abonament", qty: 1, unitPrice: monthly, billing: "monthly", kind: "subscription" });
       return o.data.id as number;
     };
     const lr = await A("POST", "/leads", {

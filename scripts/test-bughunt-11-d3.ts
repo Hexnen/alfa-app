@@ -12,6 +12,7 @@
  * Bez bazy i serwera:  PATH=/config/.nvm/versions/node/v22.22.0/bin:$PATH npx tsx scripts/test-bughunt-11-d3.ts
  * (działa też przez test-on-copy). Raport: docs/BUGHUNT-2026-11-NAPRAWY-2.md, sekcja „Ekipa D3”.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 

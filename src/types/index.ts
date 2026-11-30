@@ -285,6 +285,12 @@ export interface OrderInput {
   contractLengthMonths?: number;
   rentalAmount?: number;
   rentalLengthMonths?: number;
+  /** Migracja 0128 (D2): jednorazowa kwota wdrożenia/montażu netto (zł) — pole, nie linia w uwagach. */
+  setupAmount?: number;
+  /** Opis źródła kwoty wdrożenia („wg oferty VT/…”). */
+  setupNote?: string;
+  /** Migracja 0128 (D4): jawne „sam montaż / jednorazowo — bez abonamentu”. */
+  noSubscription?: boolean;
   invoiceIssuer?: string;
   status?: OrderStatus;
   serviceStartDate?: string;

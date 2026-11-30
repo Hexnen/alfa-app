@@ -13,6 +13,7 @@
  *
  *   MF_OFFLINE=1 npx tsx scripts/test-on-copy.ts scripts/test-lead-external-offer.ts
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { and, eq, inArray, like, or } from "drizzle-orm";
 import { db, schema } from "../src/db/index.js";
@@ -203,7 +204,7 @@ async function crmOffer(leadId: number, monthly: number, months: number): Promis
   await A("PUT", `/offers/${id}`, { contractMonths: months, validUntil: "2099-12-31" });
   const sec = await A("POST", `/offers/${id}/sections`, { category: "cctv", title: "S" });
   const sid = sec.data.sections[sec.data.sections.length - 1].id as number;
-  await A("POST", `/offers/${id}/items`, { sectionId: sid, source: "manual", name: "Abonament", qty: 1, unitPrice: monthly, billing: "monthly", kind: "labour" });
+  await A("POST", `/offers/${id}/items`, { sectionId: sid, source: "manual", name: "Abonament", qty: 1, unitPrice: monthly, billing: "monthly", kind: "subscription" });
   const s = await A("POST", `/offers/${id}/send`, {});
   if (s.status >= 300) throw new Error(`send: ${JSON.stringify(s)}`);
   return id;
@@ -468,42 +469,68 @@ try {
   const v2j = await A("PUT", `/leads/${l10}/external-offers/${v2a.data.item.id}`, { number: "vt-v1" });
   ok("V2i: PUT na numer innej oferty szansy → 409", v2j.status === 409, v2j);
 
-  // V3: kwota wdrożenia wybranej oferty trafia do uwag zlecenia (V-Tools i CRM), raz.
+  // V3 → migracja 0128 (D2): kwota wdrożenia wybranej oferty trafia do POLA zlecenia (`setupAmount` + `setupNote`),
+  // a nie linią „Wdrożenie wg oferty …” do uwag (V-Tools i CRM). Uwagi nowych zleceń nie dublują tej informacji.
+  const ordRow = (id: number) => db.select().from(schema.orders).where(eq(schema.orders.id, id)).get();
   const l11 = await newLead("L11 V3 V-Tools");
   const c11 = await A("POST", `/leads/${l11}/external-offers`, { number: "VT-15", monthlyNet: 0, setupNet: 25000, cameraCount: 8, description: "montaż" });
   const pre11 = await A("GET", `/leads/${l11}/win-prefill`);
-  const LINE11 = "Wdrożenie wg oferty V-Tools nr VT-15: 25 000,00 zł netto";
-  ok("V3a: prefill — linia wdrożenia w uwagach", (pre11.data?.values?.notes ?? "").split("\n").includes(LINE11), pre11.data?.values?.notes);
+  ok("V3a: prefill — wdrożenie w polu (25 000, „wg oferty V-Tools nr VT-15”), bez linii w uwagach",
+    pre11.data?.values?.setupAmount === 25000 && pre11.data?.values?.setupNote === "wg oferty V-Tools nr VT-15" && !/Wdrożenie wg oferty/.test(pre11.data?.values?.notes ?? ""),
+    pre11.data?.values);
   const w11 = await A("POST", `/leads/${l11}/win`, {
     offerId: -c11.data.item.id, serviceStartDate: TODAY, payerInvoiceEmail: "faktury@x.invalid", noSubscription: true, notes: pre11.data.values.notes,
   });
   ok("V3b: wygrana → 201", w11.status === 201, w11);
   if (w11.status === 201) {
-    const n11 = db.select().from(schema.orders).where(eq(schema.orders.id, w11.data.orderId)).get()?.notes ?? "";
-    ok("V3c: uwagi zlecenia mają linię wdrożenia dokładnie raz", n11.split("\n").filter((l) => l === LINE11).length === 1 && /Z oferty V-Tools nr VT-15 — montaż/.test(n11), n11);
+    const o11 = ordRow(w11.data.orderId);
+    ok("V3c: zlecenie — setupAmount 25000 + opis, uwagi bez linii wdrożenia, „sam montaż” zapisany",
+      o11?.setupAmount === 25000 && o11?.setupNote === "wg oferty V-Tools nr VT-15" && !/Wdrożenie wg oferty/.test(o11?.notes ?? "") &&
+        /Z oferty V-Tools nr VT-15 — montaż/.test(o11?.notes ?? "") && o11?.noSubscription === true,
+      o11);
+    // D4/A7: „sam montaż” na nowym obiekcie nie zakłada abonamentowej usługi „Kamery”.
+    const per11 = db.select().from(schema.objectServices).where(eq(schema.objectServices.objectId, o11!.objectId!)).all();
+    ok("V3c2: obiekt „sam montaż” bez okresu Kamery (A7)", !per11.some((p) => p.service === "kamery"), per11);
   }
-  // Arkusz przysłał własne uwagi bez linii → linia dopisana; ze zmienionymi odstępami → bez dubla.
+  // D4/A7: „sam montaż” na nowym obiekcie nie zakłada usług — pusty „Start usług” nie blokuje wygranej (dotąd WIN_MISSING).
+  const l11b = await newLead("L11b V3 sam montaż bez startu");
+  const c11b = await A("POST", `/leads/${l11b}/external-offers`, { number: "VT-15B", monthlyNet: 0, setupNet: 7000, cameraCount: 3 });
+  const w11b = await A("POST", `/leads/${l11b}/win`, {
+    offerId: -c11b.data.item.id, serviceStartDate: "", payerInvoiceEmail: "faktury@x.invalid", noSubscription: true,
+  });
+  ok("V3c3: „sam montaż” bez daty startu usług → 201, zlecenie bez abonamentu, wdrożenie 7000",
+    w11b.status === 201 && ordRow(w11b.data.orderId)?.noSubscription === true && ordRow(w11b.data.orderId)?.setupAmount === 7000,
+    w11b);
+  const l11c = await newLead("L11c V3 abonament bez startu");
+  const c11c = await A("POST", `/leads/${l11c}/external-offers`, { number: "VT-15C", monthlyNet: 300, setupNet: 7000, contractMonths: 24, cameraCount: 3 });
+  const w11c = await A("POST", `/leads/${l11c}/win`, { offerId: -c11c.data.item.id, serviceStartDate: "", payerInvoiceEmail: "faktury@x.invalid" });
+  ok("V3c4: z abonamentem pusty „Start usług” dalej blokuje wygraną (WIN_MISSING serviceStartDate)",
+    w11c.status === 400 && JSON.stringify(w11c).includes("\"missing\":[\"serviceStartDate\"]"), w11c);
+  // Arkusz przysłał własne uwagi → uwagi zostają jak są (bez dopisanej linii), kwota z oferty w polu.
   const l12 = await newLead("L12 V3 własne uwagi");
   const c12 = await A("POST", `/leads/${l12}/external-offers`, { number: "VT-16", monthlyNet: 200, setupNet: 999.5, contractMonths: 12, cameraCount: 2 });
   const w12 = await A("POST", `/leads/${l12}/win`, { offerId: -c12.data.item.id, serviceStartDate: TODAY, payerInvoiceEmail: "faktury@x.invalid", notes: "Klient prosi o montaż w sobotę" });
   if (w12.status === 201) {
-    const n12 = db.select().from(schema.orders).where(eq(schema.orders.id, w12.data.orderId)).get()?.notes ?? "";
-    ok("V3d: własne uwagi + dopisana linia wdrożenia (999,50 zł)", n12 === "Klient prosi o montaż w sobotę\nWdrożenie wg oferty V-Tools nr VT-16: 999,50 zł netto", n12);
+    const o12 = ordRow(w12.data.orderId);
+    ok("V3d: własne uwagi bez dopisku, wdrożenie 999,50 w polu", o12?.notes === "Klient prosi o montaż w sobotę" && o12?.setupAmount === 999.5 && o12?.noSubscription === false, o12);
   } else ok("V3d: wygrana L12 → 201", false, w12);
-  const l13 = await newLead("L13 V3 odstępy");
+  // Kwota wdrożenia zmieniona w arkuszu → wygrywa arkusz, opis „wg oferty” znika (to już nie kwota z oferty).
+  const l13 = await newLead("L13 V3 zmiana kwoty");
   const c13 = await A("POST", `/leads/${l13}/external-offers`, { number: "VT-17", monthlyNet: 200, setupNet: 12500, contractMonths: 12, cameraCount: 2 });
-  const w13 = await A("POST", `/leads/${l13}/win`, {
-    offerId: -c13.data.item.id, serviceStartDate: TODAY, payerInvoiceEmail: "faktury@x.invalid", notes: "x\n  Wdrożenie wg oferty V-Tools nr VT-17:  12 500,00 zł netto ",
-  });
+  const w13 = await A("POST", `/leads/${l13}/win`, { offerId: -c13.data.item.id, serviceStartDate: TODAY, payerInvoiceEmail: "faktury@x.invalid", setupAmount: "11 000,50" });
   if (w13.status === 201) {
-    const n13 = db.select().from(schema.orders).where(eq(schema.orders.id, w13.data.orderId)).get()?.notes ?? "";
-    ok("V3e: linia już w uwagach (inne odstępy) → bez dubla", (n13.match(/Wdrożenie wg oferty/g) ?? []).length === 1, n13);
+    const o13 = ordRow(w13.data.orderId);
+    ok("V3e: setupAmount z arkusza („11 000,50”) → 11000.5, bez opisu „wg oferty”", o13?.setupAmount === 11000.5 && o13?.setupNote == null, o13);
   } else ok("V3e: wygrana L13 → 201", false, w13);
-  // Bez kwoty wdrożenia — bez linii.
+  const l13b = await newLead("L13b V3 kwota niejednoznaczna");
+  const c13b = await A("POST", `/leads/${l13b}/external-offers`, { number: "VT-17b", monthlyNet: 200, setupNet: 1500, contractMonths: 12, cameraCount: 2 });
+  const w13b = await A("POST", `/leads/${l13b}/win`, { offerId: -c13b.data.item.id, serviceStartDate: TODAY, payerInvoiceEmail: "faktury@x.invalid", setupAmount: "1.500" });
+  ok("V3e2: setupAmount „1.500” (niejednoznaczne) → 400 wskazujące pole", w13b.status === 400 && (w13b.missing ?? []).includes("setupAmount"), w13b);
+  // Bez kwoty wdrożenia — puste pole.
   const l14 = await newLead("L14 V3 bez wdrożenia");
   const c14 = await A("POST", `/leads/${l14}/external-offers`, { number: "VT-18", monthlyNet: 200, contractMonths: 12 });
   const pre14 = await A("GET", `/leads/${l14}/win-prefill`);
-  ok("V3f: oferta bez wdrożenia → bez linii w prefillu", !/Wdrożenie wg oferty/.test(pre14.data?.values?.notes ?? ""), pre14.data?.values?.notes);
+  ok("V3f: oferta bez wdrożenia → setupAmount null, bez linii w uwagach", pre14.data?.values?.setupAmount == null && !/Wdrożenie wg oferty/.test(pre14.data?.values?.notes ?? ""), pre14.data?.values);
   void c14;
   // Oferta CRM z pozycją jednorazową.
   const l15 = await newLead("L15 V3 CRM");
@@ -517,12 +544,13 @@ try {
   }
   const num15 = db.select().from(schema.offers).where(eq(schema.offers.id, crm15)).get()!.number;
   const pre15 = await A("GET", `/leads/${l15}/win-prefill?offerId=${crm15}`);
-  const LINE15 = `Wdrożenie wg oferty nr ${num15}: 12 500,00 zł netto`;
-  ok("V3g: oferta CRM z pozycją jednorazową → linia w prefillu", (pre15.data?.values?.notes ?? "").split("\n").includes(LINE15), { n: pre15.data?.values?.notes, offers: pre15.data?.offers });
+  ok("V3g: oferta CRM z pozycją jednorazową → setupAmount 12500 w prefillu, bez linii w uwagach",
+    pre15.data?.values?.setupAmount === 12500 && pre15.data?.values?.setupNote === `wg oferty nr ${num15}` && !/Wdrożenie wg oferty/.test(pre15.data?.values?.notes ?? ""),
+    { v: pre15.data?.values, offers: pre15.data?.offers });
   const w15 = await A("POST", `/leads/${l15}/win`, { offerId: crm15, serviceStartDate: TODAY, payerInvoiceEmail: "faktury@x.invalid", cameraCount: 2 });
   if (w15.status === 201) {
-    const n15 = db.select().from(schema.orders).where(eq(schema.orders.id, w15.data.orderId)).get()?.notes ?? "";
-    ok("V3h: zlecenie z oferty CRM — linia wdrożenia raz", n15.split("\n").filter((l) => l === LINE15).length === 1, n15);
+    const o15 = ordRow(w15.data.orderId);
+    ok("V3h: zlecenie z oferty CRM — wdrożenie w polu, uwagi bez linii", o15?.setupAmount === 12500 && o15?.setupNote === `wg oferty nr ${num15}` && !/Wdrożenie wg oferty/.test(o15?.notes ?? ""), o15);
   } else ok("V3h: wygrana L15 → 201", false, w15);
 } catch (e) {
   failures++;

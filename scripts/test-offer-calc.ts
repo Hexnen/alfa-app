@@ -11,6 +11,7 @@
  *
  * Nic nie zapisuje, więc nie ma czego sprzątać.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import {
   computeOffer,
   leaseMonthsOf,

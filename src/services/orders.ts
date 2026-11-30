@@ -31,7 +31,7 @@ import {
   ValidationError,
 } from "../lib/validate.js";
 import Database from "better-sqlite3";
-import { MAX_CONTRACT_MONTHS, MAX_MONTHLY_NET, contractEndDate, termDateError } from "../lib/term-limits.js";
+import { MAX_CONTRACT_MONTHS, MAX_MONTHLY_NET, MAX_SETUP_NET, contractEndDate, termDateError } from "../lib/term-limits.js";
 import { mapsUrlFromCoords, pinCoords, stripTrailingCity } from "../lib/maps-url.js";
 import { computeServiceChanges, objectServiceState } from "../lib/lead-readiness.js";
 import { normalizeServiceKey, SERVICE_BY_KEY, SERVICE_REGISTRY, type ServiceKey } from "../lib/service-registry.js";
@@ -107,6 +107,11 @@ export function parseOrderFields(raw: unknown) {
     contractLengthMonths: parseNumber(b.contractLengthMonths, { label: "Długość umowy (mies.)", integer: true, max: MAX_CONTRACT_MONTHS }),
     rentalAmount: parseNumber(b.rentalAmount, { label: "Dzierżawa", max: MAX_MONTHLY_NET, amount: true }),
     rentalLengthMonths: parseNumber(b.rentalLengthMonths, { label: "Długość dzierżawy (mies.)", integer: true, max: MAX_CONTRACT_MONTHS }),
+    // Migracja 0128 (D2): wdrożenie jednorazowo netto — ta sama reguła kwot („1.500” odrzucone), sufit jak oferty V-Tools.
+    setupAmount: parseNumber(b.setupAmount, { label: "Wdrożenie jednorazowo", max: MAX_SETUP_NET, amount: true }),
+    setupNote: parseString(b.setupNote, { label: "Opis wdrożenia", max: STR.SHORT }),
+    // Migracja 0128 (D4): jawne „sam montaż, bez abonamentu”.
+    noSubscription: parseBool(b.noSubscription, "Sam montaż (bez abonamentu)"),
     invoiceIssuer: parseString(b.invoiceIssuer, { label: "Wystawca faktury", max: STR.NAME }),
     status: parseEnum(b.status, ORDER_STATUSES, "Status"),
     // Okresy usług zakładanego obiektu — zapisywane NA ZLECENIU (kolumna
@@ -167,6 +172,9 @@ export function parseOrderInput(raw: unknown): OrderInput {
     contractLengthMonths: f.contractLengthMonths ?? undefined,
     rentalAmount: f.rentalAmount ?? undefined,
     rentalLengthMonths: f.rentalLengthMonths ?? undefined,
+    setupAmount: f.setupAmount ?? undefined,
+    setupNote: f.setupNote ?? undefined,
+    noSubscription: f.noSubscription ?? undefined,
     invoiceIssuer: f.invoiceIssuer ?? undefined,
     status: f.status,
     objectServices: f.objectServices,
@@ -467,6 +475,15 @@ export function createOrderInTransactionSync(
         ),
       ];
     }
+  }
+  /*
+   * Migracja 0128 (D4, błąd A7): jawne „sam montaż / jednorazowo — bez abonamentu”. Wpisana kwota abonamentu
+   * (≥ 0,01 zł) wygrywa z zaznaczeniem — ta sama reguła co arkusz wygranej (S2-1/S2-7). Nowy obiekt „sam montaż”
+   * nie dostaje okresów usług ABONAMENTOWYCH (dotąd montaż zakładał mu „Kamery” bez kwoty od daty startu).
+   */
+  const noSubscription = body.noSubscription === true && !(Number(body.monthlyAmount) >= 0.01);
+  if (noSubscription && body.createObject) {
+    orderPeriods = orderPeriods.filter((p) => !SERVICE_BY_KEY[normalizeServiceKey(p.service) as ServiceKey]?.subscription);
   }
   const orderServicesJson = orderPeriods.length > 0 ? JSON.stringify(orderPeriods) : null;
 
@@ -984,10 +1001,11 @@ export function createOrderInTransactionSync(
       is_camera_installation, camera_count, megaphone_count, vtools_offer_number,
       internet_included, intervention_group, video_reception,
       monthly_amount, contract_length_months, rental_amount, rental_length_months, invoice_issuer,
+      setup_amount, setup_note, no_subscription,
       object_services,
       lead_id, salesperson_id,
       status, service_start_date, installation_start_date, notes, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
   `);
 
   // generateOrderNumber() draws a random suffix, so two concurrent creates in
@@ -1035,6 +1053,10 @@ export function createOrderInTransactionSync(
         body.rentalAmount || null,
         body.rentalLengthMonths || null,
         body.invoiceIssuer || null,
+        // Migracja 0128: wdrożenie jednorazowo (0 = brak kwoty, jak dzierżawa) i „sam montaż”.
+        body.setupAmount || null,
+        body.setupAmount ? body.setupNote || null : null,
+        noSubscription ? 1 : 0,
         // Zakres usług ZOSTAJE NA ZLECENIU (JSON) — niezależnie od tego, czy
         // powstał z niego obiekt. Bez tego edycja zlecenia, jego szczegóły
         // i mail nie mają skąd wziąć „Kamery 8 szt., od 2026-10-01”.

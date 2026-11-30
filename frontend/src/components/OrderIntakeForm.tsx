@@ -73,17 +73,19 @@ import {
   applyDefaultServiceStart,
   emptyIntakeState,
   fieldFromServerError,
+  hasSubscriptionAmount,
   isValidEmail,
   servicesFromAnswers,
   startDateWarning,
   useOrderIntakeWizard,
   validateStep,
   validateSteps,
+  withoutSubscriptionServices,
   type OrderIntakeFormState,
   type OrderIntakeStep,
   type StepValidation,
 } from "@/lib/orderIntakeSteps";
-import { AMOUNT_RULES, COUNT_RULES, MONTHS_RULES, numberFieldValue, numericTextToField } from "@/lib/numberField";
+import { AMOUNT_RULES, COUNT_RULES, MONTHS_RULES, SETUP_AMOUNT_RULES, numberFieldValue, numericTextToField } from "@/lib/numberField";
 import { DecimalField } from "./DecimalField";
 import { OrderMailPreviewDialog } from "./OrderMailPreviewDialog";
 import { activeServiceFlagsOf, formatCurrency, installationTypeLabels, objectServiceLabels, statusLabels, todayIsoLocal } from "@/lib/utils";
@@ -139,6 +141,9 @@ const PREFILL_TEXT_FIELDS: IntakeStrKey[] = [
   "contractLengthMonths",
   "rentalAmount",
   "rentalLengthMonths",
+  // Migracja 0128 (D2): wdrożenie z wybranej oferty — pole, nie linia w uwagach.
+  "setupAmount",
+  "setupNote",
   "cameraCount",
   "vtoolsOfferNumber",
   "serviceStartDate",
@@ -173,6 +178,7 @@ const NUMERIC_PREFILL_FIELDS: ReadonlySet<IntakeStrKey> = new Set<IntakeStrKey>(
   "contractLengthMonths",
   "rentalAmount",
   "rentalLengthMonths",
+  "setupAmount",
   "cameraCount",
 ]);
 
@@ -184,6 +190,8 @@ const OFFER_TERMS_FIELDS: IntakeStrKey[] = [
   "contractLengthMonths",
   "rentalAmount",
   "rentalLengthMonths",
+  "setupAmount",
+  "setupNote",
   "cameraCount",
   "vtoolsOfferNumber",
 ];
@@ -209,6 +217,7 @@ const WIN_FIELD_LABELS: Partial<Record<keyof OrderIntakeFormState, string>> = {
   contactPerson: "Kontakt na obiekcie — osoba",
   contactPhone: "Kontakt na obiekcie — telefon",
   monthlyAmount: "Abonament",
+  setupAmount: "Wdrożenie / montaż jednorazowo",
   cameraCount: "Liczba kamer",
   contractLengthMonths: "Długość kontraktu (mies.)",
   serviceStartDate: "Początek usługi",
@@ -928,7 +937,22 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
     const numberKeys = (Object.keys(NUMBER_RULES) as (keyof OrderIntakeFormState)[]).filter(
       (k) => (k !== "monthlyGi" || hasGiLine) && (k !== "monthlyOfi" || hasOfiLine)
     );
-    if (!expanding) return validateStep(step, f, numberKeys);
+    if (!expanding) {
+      const base = validateStep(step, f, numberKeys);
+      /*
+       * Migracja 0128 (D4, błąd A7): nowy obiekt bez abonamentu (puste, 0, < 1 gr) NIE idzie „po cichu” — trzeba jawnie
+       * zaznaczyć „Sam montaż / jednorazowo — bez abonamentu” (jak w arkuszu wygranej). Rozszerzenie: puste = bez zmiany.
+       */
+      if (base.ok && step.id === "scope" && !f.noSubscription && !hasSubscriptionAmount(f.monthlyAmount)) {
+        return {
+          ok: false,
+          stepId: step.id,
+          field: "noSubscription",
+          message: "Abonament jest pusty — wpisz kwotę abonamentu albo zaznacz „Sam montaż / jednorazowo — bez abonamentu”.",
+        };
+      }
+      return base;
+    }
     if (!expandObj) {
       return {
         ok: false,
@@ -1357,6 +1381,10 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
   const servicesError = servicesValid || expanding
     ? null
     : "Popraw okresy usług obiektu — sprawdź daty i liczbę kamer.";
+  /** Migracja 0128 (D4): „sam montaż” liczy się tylko bez kwoty abonamentu (kwota ≥ 0,01 zł wygrywa — jak backend). */
+  const noSubscriptionOn = form.noSubscription && !hasSubscriptionAmount(form.monthlyAmount);
+  /** D4/A7: nowy obiekt „sam montaż” nie dostaje okresów usług abonamentowych (dotąd montaż zakładał „Kamery” bez kwoty). */
+  const newObjectServices = noSubscriptionOn && !expanding ? withoutSubscriptionServices(form.objectServices) : form.objectServices;
 
   /** F2-2: kwoty i kamery wpisane dla innego obiektu (albo w drugim trybie) — zapis zablokowany do decyzji. */
   const amountValues: { label: string; value: string }[] = [
@@ -1365,6 +1393,7 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
     { label: "w tym GI", value: monthlyGi },
     { label: "w tym OFI", value: monthlyOfi },
     { label: "dzierżawa", value: form.rentalAmount },
+    { label: "wdrożenie", value: form.setupAmount },
   ].filter((v) => v.value.trim() !== "");
   const amountsStale = amountsGuard.isStale(amountValues.length > 0);
   /** Edycja kwoty przypisuje kwoty bieżącemu obiektowi — ale nie „po cichu” zatwierdza ramki F2-2 (tylko jej przyciski). */
@@ -1372,7 +1401,7 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
     if (!amountsStale) amountsGuard.touch();
   };
   const clearAmounts = () => {
-    setForm((prev) => ({ ...prev, cameraCount: "", monthlyAmount: "", rentalAmount: "" }));
+    setForm((prev) => ({ ...prev, cameraCount: "", monthlyAmount: "", rentalAmount: "", setupAmount: "", setupNote: "" }));
     setMonthlyGi("");
     setMonthlyOfi("");
     amountsGuard.reset(null);
@@ -1446,7 +1475,7 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
     // okresy, flagi to ich stan „na dziś” (`activeServiceFlagsOf` = lustro
     // `flagsFromServices` z backendu).
     const flags = activeServiceFlagsOf(
-      form.objectServices.filter((s) => !!s.startDate)
+      newObjectServices.filter((s) => !!s.startDate)
     );
 
     // K2: szansa > „Użyj tego” (tylko gdy NIP w polu to nadal NIP tego kontrahenta).
@@ -1482,6 +1511,10 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
       contractLengthMonths: num(form.contractLengthMonths),
       rentalAmount: num(form.rentalAmount),
       rentalLengthMonths: num(form.rentalLengthMonths),
+      // Migracja 0128 (D2/D4): wdrożenie jednorazowo (+ źródło z oferty) i jawne „sam montaż, bez abonamentu”.
+      setupAmount: num(form.setupAmount),
+      setupNote: num(form.setupAmount) != null ? form.setupNote.trim() || undefined : undefined,
+      noSubscription: noSubscriptionOn,
       invoiceIssuer: form.invoiceIssuer || undefined,
       serviceStartDate: form.serviceStartDate || undefined,
       notes: form.notes || undefined,
@@ -1513,8 +1546,8 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
           }
         : {}),
       // Usługi obiektu jako OKRESY — handlowiec ułożył je w kroku „Zakres”
-      // (podpowiedziane z odpowiedzi o montaż kamer i wideorecepcję).
-      objectServices: form.objectServices,
+      // (podpowiedziane z odpowiedzi o montaż kamer i wideorecepcję). D4/A7: „sam montaż” — bez usług abonamentowych.
+      objectServices: newObjectServices,
       objectHasCameras: !!flags.hasCameras,
       objectCameraCount: flags.cameraCount,
       objectHasSswin: !!flags.hasSswin,
@@ -1824,6 +1857,9 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
       contractLengthMonths: p.contractLengthMonths ?? null,
       rentalAmount: p.rentalAmount ?? null,
       rentalLengthMonths: p.rentalLengthMonths ?? null,
+      // Migracja 0128: wdrożenie do POLA zlecenia (opis „wg oferty” liczy serwer) i jawne „bez abonamentu” (bramka wygranej).
+      setupAmount: p.setupAmount ?? null,
+      ...(p.noSubscription ? { noSubscription: true } : {}),
       invoiceIssuer: form.invoiceIssuer,
       // Rozszerzenie: „puste = od dziś” (jak przy `POST /orders`) — wygrana wymaga jawnej daty.
       serviceStartDate: form.serviceStartDate || (expanding ? todayIso : ""),
@@ -2042,14 +2078,18 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
       rows: [
         ["Nr oferty V-Tools", form.vtoolsOfferNumber],
         ["Kamery / megafony", [form.cameraCount, form.megaphoneCount].map((v) => v.trim() || "—").join(" / ")],
-        [expanding ? "Abonament łącznie po zmianie" : "Abonament", zl(form.monthlyAmount)],
+        [
+          expanding ? "Abonament łącznie po zmianie" : "Abonament",
+          noSubscriptionOn ? "bez abonamentu — sam montaż / jednorazowo" : zl(form.monthlyAmount),
+        ],
         ...(hasGiLine && monthlyGi.trim() ? ([["w tym GI", zl(monthlyGi)]] as [string, string][]) : []),
         ...(hasOfiLine && monthlyOfi.trim() ? ([["w tym OFI", zl(monthlyOfi)]] as [string, string][]) : []),
         ["Dzierżawa", form.rentalAmount.trim() ? `${zl(form.rentalAmount)}${form.rentalLengthMonths.trim() ? ` · ${form.rentalLengthMonths} mies.` : ""}` : ""],
         ["Kontrakt", form.contractLengthMonths.trim() ? `${form.contractLengthMonths} mies.` : ""],
+        ["Wdrożenie jednorazowo", form.setupAmount.trim() ? `${zl(form.setupAmount)}${form.setupNote.trim() ? ` (${form.setupNote.trim()})` : ""}` : ""],
         [
           "Usługi",
-          (expanding ? scope.targetKeys.map((k) => objectServiceLabels[k] ?? String(k)) : form.objectServices.map((sv) => `${objectServiceLabels[sv.service] ?? sv.service} od ${plDate(sv.startDate)}${sv.endDate ? ` do ${plDate(sv.endDate)}` : ""}`)).join(", "),
+          (expanding ? scope.targetKeys.map((k) => objectServiceLabels[k] ?? String(k)) : newObjectServices.map((sv) => `${objectServiceLabels[sv.service] ?? sv.service} od ${plDate(sv.startDate)}${sv.endDate ? ` do ${plDate(sv.endDate)}` : ""}`)).join(", "),
         ],
       ] as [string, string][],
     },
@@ -3069,8 +3109,11 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                     onChange={(v) => {
                       touchAmounts();
                       set("monthlyAmount", v);
+                      // D4: wpisana kwota ≥ 1 gr odznacza „sam montaż” (jak arkusz wygranej) — bez sprzeczności „bez abonamentu + 500”.
+                      if (hasSubscriptionAmount(v) && form.noSubscription) set("noSubscription", false);
                     }}
-                    placeholder="np. 1 234,56"
+                    disabled={form.noSubscription}
+                    placeholder={form.noSubscription ? "bez abonamentu" : "np. 1 234,56"}
                     className={inputCls}
                   />
                   {expanding && (
@@ -3178,6 +3221,64 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                 </div>
               </div>
 
+              {/* Migracja 0128: D2 — wdrożenie jako pole zlecenia; D4 — jawne „sam montaż, bez abonamentu”. */}
+              <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                <div className="space-y-2">
+                  <Label htmlFor="setupAmount" className="text-slate-700">
+                    Wdrożenie / montaż jednorazowo (zł netto)
+                  </Label>
+                  <DecimalField
+                    id="setupAmount"
+                    rules={SETUP_AMOUNT_RULES}
+                    error={fieldMsg("setupAmount")}
+                    value={form.setupAmount}
+                    onChange={(v) => {
+                      touchAmounts();
+                      // Ręcznie zmieniona kwota nie jest już „wg oferty …”.
+                      setForm((prev) => ({ ...prev, setupAmount: v, setupNote: v.trim() ? prev.setupNote : "" }));
+                      setFieldError((cur) => (cur?.field === "setupAmount" ? null : cur));
+                    }}
+                    placeholder="np. 4 500"
+                    className={inputCls}
+                    data-testid="intake-setup-amount"
+                  />
+                  <p className="text-xs text-slate-500" data-testid="intake-setup-hint">
+                    {form.setupNote.trim() && form.setupAmount.trim()
+                      ? `Z oferty: ${form.setupNote.trim()}. Kwota jednorazowa — nie wchodzi do abonamentu.`
+                      : "Kwota jednorazowa (sprzęt, montaż, uruchomienie) — nie wchodzi do abonamentu."}
+                  </p>
+                </div>
+                <div
+                  className={`space-y-1 rounded-lg border p-3 ${fieldMsg("noSubscription") ? "border-red-500 bg-red-50" : form.noSubscription ? "border-indigo-300 bg-indigo-50" : "border-slate-200 bg-white"}`}
+                  data-testid="intake-no-subscription-box"
+                >
+                  <label className="flex min-h-11 cursor-pointer items-start gap-2 text-sm text-slate-800 sm:min-h-0">
+                    <input
+                      id="noSubscription"
+                      type="checkbox"
+                      className="mt-0.5 h-4 w-4"
+                      data-testid="intake-no-subscription"
+                      checked={form.noSubscription}
+                      onChange={(e) => {
+                        const on = e.target.checked;
+                        setFieldError((cur) => (cur?.field === "noSubscription" || cur?.field === "monthlyAmount" ? null : cur));
+                        // Zaznaczenie czyści kwotę abonamentu (pole zablokowane) — „bez abonamentu + 500” nie da się wysłać.
+                        setForm((prev) => ({ ...prev, noSubscription: on, ...(on ? { monthlyAmount: "", monthlyGi: "", monthlyOfi: "" } : {}) }));
+                      }}
+                    />
+                    <span>
+                      <span className="font-medium">Sam montaż / jednorazowo — bez abonamentu</span>
+                      <span className="block text-xs text-slate-500">
+                        {expanding
+                          ? "Zlecenie bez zmiany abonamentu obiektu (sprzedaż/montaż jednorazowy)."
+                          : "Obiekt nie dostanie usług abonamentowych (np. „Kamery”), a termin startu usługi nie jest wymagany."}
+                      </span>
+                    </span>
+                  </label>
+                  {fieldMsgEl("noSubscription")}
+                </div>
+              </div>
+
               {!form.isCameraInstallation && (
                 <div className="space-y-2 md:max-w-md">
                   <Label htmlFor="vtoolsOfferNumber" className="text-slate-700">
@@ -3216,6 +3317,11 @@ export function OrderIntakeForm({ onCreated }: OrderIntakeFormProps) {
                   defaultStartDate={defaultServiceStart}
                   onValidityChange={setServicesValid}
                 />
+                {noSubscriptionOn && form.objectServices.length > newObjectServices.length && (
+                  <p className="text-xs text-amber-700" data-testid="intake-no-subscription-services">
+                    Sam montaż: usługi abonamentowe z listy nie zostaną założone na obiekcie (zlecenie bez abonamentu).
+                  </p>
+                )}
               </div>
               )}
 

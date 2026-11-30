@@ -6,6 +6,7 @@
  * pon. 12:00–14:00 (po spotkaniu t2), wt. 08:00–10:00? NIE — t1 zajęty 09–11 → wt. 11:00–13:00,
  * śr. pominięta (urlop t1) → czw. 08:00–10:00.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { computeFreeSlots, type BusyInterval } from "../src/lib/ai/freeSlots.js";
 
 let failures = 0;

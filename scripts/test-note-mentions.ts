@@ -12,6 +12,7 @@
  * Sprząta po sobie HARD (wydarzenia + kafelki + notatki + assignees + activity_log),
  * także przy błędzie.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { db, schema } from "../src/db/index.js";
 import { and, eq, inArray, like, sql } from "drizzle-orm";
 import {

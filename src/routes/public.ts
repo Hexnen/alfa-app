@@ -104,6 +104,10 @@ export const PUBLIC_INTERNAL_FIELDS = [
   "contractLengthMonths",
   "rentalAmount",
   "rentalLengthMonths",
+  // Migracja 0128: wdrożenie jednorazowo i „sam montaż, bez abonamentu” — ustala biuro.
+  "setupAmount",
+  "setupNote",
+  "noSubscription",
   "vtoolsOfferNumber",
   "invoiceIssuer",
   "megaphoneCount",
@@ -452,6 +456,26 @@ function rateLimited(when = "za godzinę") {
 }
 
 /**
+ * Retest runda 3 (S1): formularz bez jawnie wybranego administratora danych (kilka aktywnych spółek albo żadna) NIE
+ * przyjmuje zgłoszeń — klient dostaje kontakt do biura, bez przyczyny; admin widzi ostrzeżenie w Administracja → Firma.
+ */
+export const PUBLIC_FORM_UNAVAILABLE_CODE = "PUBLIC_FORM_UNAVAILABLE";
+export function publicFormUnavailableMessage(contact: { phone: string | null; email: string | null }): string {
+  const parts = [contact.phone ? `telefon ${contact.phone}` : "", contact.email ? `e-mail ${contact.email}` : ""].filter(Boolean);
+  return parts.length
+    ? `Formularz jest chwilowo niedostępny — skontaktuj się z nami: ${parts.join(", ")}.`
+    : "Formularz jest chwilowo niedostępny — skontaktuj się z nami telefonicznie lub mailowo.";
+}
+function formUnavailable(company: { phone: string; contactEmail: string; controllerWarning: string | null }) {
+  const contact = { phone: company.phone || null, email: company.contactEmail || null };
+  if (company.controllerWarning) publicFormWarning("controller_unselected", company.controllerWarning);
+  return new Response(
+    JSON.stringify({ success: false, error: publicFormUnavailableMessage(contact), code: PUBLIC_FORM_UNAVAILABLE_CODE, contact }),
+    { status: 503, headers: { "Content-Type": "application/json; charset=UTF-8" } }
+  );
+}
+
+/**
  * Retest runda 2 (R1): zgłoszenie wysłane przed minimalnym czasem wypełniania (liczonym od WYDANIA znacznika).
  * To nie odmowa: 425 z `retryAfterSeconds` (i nagłówkiem `Retry-After`), front pokazuje „Wysyłamy zgłoszenie…”,
  * odczekuje i ponawia TYM SAMYM znacznikiem. Reguła widoczna z zachowania i tak — nic ponad to nie zdradzamy.
@@ -465,6 +489,12 @@ function tooEarly(waitMs: number) {
 }
 
 /**
+ * Retest runda 3 (S1): czy formularz przyjmuje zgłoszenia — dla biura przed skopiowaniem linku klientowi
+ * (Zlecenia → Formularz). Bez znacznika i bez limitu otwarć; przyczyny nie zdradza (widzi ją admin w panelu Firma).
+ */
+app.get("/order-intake/status", (c) => c.json({ success: true, data: { available: publicFormCompany().formAvailable } }));
+
+/**
  * Otwarcie formularza: znacznik (antyspam), dane firmy do nagłówka i klauzula RODO z wersją.
  * Front woła to przy każdym wejściu na formularz (i po długiej przerwie — znacznik ma ograniczoną ważność).
  */
@@ -476,6 +506,7 @@ app.get("/order-intake/start", (c) => {
     return rateLimited("za kilka minut");
   }
   const company = publicFormCompany();
+  if (!company.formAvailable) return formUnavailable(company);
   const rodo = publicFormRodo(company);
   return c.json({
     success: true,
@@ -519,6 +550,12 @@ app.post(
       );
     }
     const body = rawBody as Record<string, unknown>;
+
+    // Retest runda 3 (S1): bez jawnie wybranego administratora danych nie przyjmujemy zgód (nic się nie zapisuje).
+    {
+      const company = publicFormCompany();
+      if (!company.formAvailable) return formUnavailable(company);
+    }
 
     /*
      * ANTYSPAM (src/lib/public-intake-guard.ts) — PRZED walidacją pól, żeby automat nie dostawał
@@ -613,12 +650,18 @@ app.post(
      */
     {
       const extNotes: string[] = [];
+      // Retest runda 3 (S6): „Kontakt na miejscu = ja” kopiuje telefon zgłaszającego — ten sam numer z tym samym
+      // wewnętrznym nie trafia do uwag drugi raz.
+      const seen = new Set<string>();
       for (const [k, label] of [["requesterPhone", "Telefon zgłaszającego"], ["contactPhone", "Telefon osoby na miejscu"]] as const) {
         const v = picked[k];
         if (typeof v !== "string") continue;
         const m = /^(.*\d)[\s,;]*(?:wew\.?|wewn\.?|w\.|ext\.?)\s*(\d{1,6})\s*$/i.exec(v.trim());
         if (m) {
           picked[k] = m[1].trim();
+          const key = `${m[1].replace(/\D/g, "")}#${m[2]}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
           extNotes.push(`${label}: numer wewnętrzny ${m[2]}`);
         }
       }

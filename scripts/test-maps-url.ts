@@ -9,6 +9,7 @@
  * potrafią wygenerować, i że NIE udaje, że rozpoznał coś, czego nie ma
  * (współrzędne poza zakresem, zwykła wyszukiwarka Google).
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { parseGoogleMapsUrl, isGoogleHost, isGoogleShortHost } from "../src/lib/maps-url.js";
 
 let failures = 0;

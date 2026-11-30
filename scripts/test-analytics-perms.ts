@@ -7,6 +7,7 @@
  * przepuściłby wszystkie trzy, bo maxLevel() bierze najwyższy poziom z listy.
  * Kasuje konto i sesję HARD, także przy błędzie.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { db, schema } from "../src/db/index.js";
 import { eq, like } from "drizzle-orm";
 import { createSession, SESSION_COOKIE } from "../src/lib/auth/sessions.js";

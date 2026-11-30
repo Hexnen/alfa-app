@@ -15,6 +15,7 @@ import { and, asc, eq, isNotNull, sql } from "drizzle-orm";
 import { db, schema } from "../db/index.js";
 import { getCompanyConfig } from "./company-config.js";
 import { getSetting, setSetting } from "./settings.js";
+import { logActivity } from "./activity-log.js";
 
 export const DEFAULT_RODO_CLAUSE = `Informacja o przetwarzaniu danych osobowych
 
@@ -53,13 +54,25 @@ export interface PublicFormCompany {
   controllerName: string | null;
   /** Retest runda 2 (R2): id spółki-administratora (trwały identyfikator) albo null. */
   controllerId: number | null;
-  /** `ok` | `default` (nic nie wybrano) | `snapshot` (ostatnie zapisane dane) | `missing` (bez danych rejestrowych) | `none` (brak spółki z NIP-em). */
+  /**
+   * `ok` | `default` (nic nie wybrano, jedna kandydatka — tylko podgląd szkicu; prawdziwy odczyt ją zapisuje) |
+   * `snapshot` (ostatnie zapisane dane) | `missing` (bez danych rejestrowych) | `none` (brak spółki z NIP-em) |
+   * `unselected` (nic nie wybrano, a aktywnych spółek z NIP-em jest kilka — nie zgadujemy).
+   */
   controllerStatus: ControllerStatus;
   /** Ostrzeżenie dla admina (panel Firma + pasek) albo null. */
   controllerWarning: string | null;
+  /**
+   * Retest runda 3 (S1): czy formularz publiczny może przyjmować zgłoszenia. `false` przy `none` i `unselected` —
+   * bez jawnie wybranego administratora danych nie zbieramy zgód (żadnej „pierwszej aktywnej spółki”).
+   */
+  formAvailable: boolean;
 }
 
-export type ControllerStatus = "ok" | "default" | "snapshot" | "missing" | "none";
+export type ControllerStatus = "ok" | "default" | "snapshot" | "missing" | "none" | "unselected";
+
+/** Retest runda 3 (S1): stany, w których formularz publiczny nie przyjmuje zgłoszeń. */
+export const CONTROLLER_BLOCKING: readonly ControllerStatus[] = ["none", "unselected"];
 
 /** Ustawienia formularza do podstawienia (podgląd w panelu admina przed zapisem) — puste pola = z bazy. */
 export interface PublicFormOverrides {
@@ -134,22 +147,31 @@ function snapshotDiffers(a: ControllerSnapshot | null, b: ControllerSnapshot): b
   return JSON.stringify(x) !== JSON.stringify(y);
 }
 
-/** Spółka po id (cyfry) albo — stary zapis — po skrócie (`companies.name`, dokładnie). */
+/**
+ * Spółka po id (cyfry) albo — stary zapis — po skrócie (`companies.name`, dokładnie).
+ * Retest runda 3 (H3): same cyfry bez spółki o takim id → próba po skrócie (stary zapis skrótem „2000”).
+ */
 export function findControllerCompany(ref: string): CompanyRow | undefined {
   const wanted = ref.trim();
   if (!wanted) return undefined;
-  if (/^\d{1,9}$/.test(wanted)) return db.select().from(schema.companies).where(eq(schema.companies.id, Number(wanted))).get();
+  if (/^\d{1,9}$/.test(wanted)) {
+    const byId = db.select().from(schema.companies).where(eq(schema.companies.id, Number(wanted))).get();
+    if (byId) return byId;
+  }
   return db.select().from(schema.companies).where(eq(schema.companies.name, wanted)).get();
 }
 
-/** Pierwsza aktywna spółka z NIEPUSTYM NIP-em (R11: `nip = ''` się nie liczy) — gdy administrator nie jest wybrany. */
-function defaultControllerCompany(): CompanyRow | undefined {
+/**
+ * Aktywne spółki z NIEPUSTYM NIP-em (R11: `nip = ''` się nie liczy) — kandydatki na administratora, gdy nic nie
+ * wybrano. Retest runda 3 (S1): NIE bierzemy „pierwszej” — jedna kandydatka zostaje zapisana jawnie, kilka = blokada.
+ */
+function controllerCandidates(): CompanyRow[] {
   return db
     .select()
     .from(schema.companies)
     .where(and(eq(schema.companies.active, true), isNotNull(schema.companies.nip), sql`trim(${schema.companies.nip}) <> ''`))
     .orderBy(asc(schema.companies.id))
-    .get();
+    .all();
 }
 
 /**
@@ -158,7 +180,12 @@ function defaultControllerCompany(): CompanyRow | undefined {
  */
 export function resolveControllerSetting(): string {
   const cur = (getCompanyConfig().values.publicFormControllerCompany ?? "").trim();
-  if (!cur || /^\d{1,9}$/.test(cur)) return cur;
+  if (!cur) return adoptSoleCandidate();
+  if (/^\d{1,9}$/.test(cur)) {
+    // H3: cyfry bez spółki o takim id, a jest spółka o takim skrócie → stary zapis skrótem; zamieniamy na id.
+    const byId = db.select({ id: schema.companies.id }).from(schema.companies).where(eq(schema.companies.id, Number(cur))).get();
+    if (byId) return cur;
+  }
   const row = findControllerCompany(cur);
   if (!row) return cur;
   try {
@@ -167,6 +194,34 @@ export function resolveControllerSetting(): string {
     console.warn(`[public-form] ustawienie administratora danych zamienione ze skrótu „${cur}” na id spółki ${row.id}`);
   } catch (err) {
     console.error("[public-form] nie udało się zamienić ustawienia administratora na id:", err);
+  }
+  return String(row.id);
+}
+
+/**
+ * Retest runda 3 (S1): nic nie wybrano, a w kartotece jest DOKŁADNIE jedna aktywna spółka z NIP-em → zapisujemy ją
+ * jawnie (id + migawka), jak przy zamianie skrótu na id. Od tej chwili obowiązuje logika R2 (archiwizacja tej spółki =
+ * migawka + ostrzeżenie, nigdy inna spółka). Przy kilku albo żadnej — nic nie zapisujemy (formularz zablokowany).
+ */
+function adoptSoleCandidate(): string {
+  const rows = controllerCandidates();
+  if (rows.length !== 1) return "";
+  const row = rows[0]!;
+  try {
+    setSetting(CONTROLLER_SETTING_KEY, String(row.id), null);
+    setSetting(CONTROLLER_SNAPSHOT_KEY, JSON.stringify(snapshotOf(row)), null);
+    console.warn(`[public-form] administrator danych nie był wybrany — jedyna aktywna spółka z NIP-em „${row.name}” (id ${row.id}) zapisana jako wybrana`);
+    logActivity(db, {
+      entityType: "public_form",
+      entityId: 0,
+      user: null,
+      action: "created",
+      field: "controller_adopted",
+      summary: `Formularz na stronie: administrator danych nie był wybrany — zapisano jedyną aktywną spółkę z NIP-em „${row.name}” (NIP ${(row.nip ?? "").trim()}). Zmienisz to w Administracja → Firma.`,
+    });
+  } catch (err) {
+    console.error("[public-form] nie udało się zapisać jedynej spółki jako administratora:", err);
+    return "";
   }
   return String(row.id);
 }
@@ -215,12 +270,22 @@ function dataOf(src: { fullName?: string | null; name?: string | null; contractN
 function resolveController(ref: string, persist: boolean): ControllerData {
   const companyName = getCompanyConfig().values.companyName;
   if (!ref) {
-    const row = defaultControllerCompany();
-    if (!row) {
-      const warning = "Formularz na stronie: w kartotece Spółek nie ma aktywnej spółki z NIP-em — klauzula RODO nie podaje danych rejestrowych administratora. Uzupełnij spółkę i wybierz ją jako administratora.";
+    // Retest runda 3 (S1): brak jawnego wyboru = brak zgadywania. Jedną kandydatkę prawdziwy odczyt już zapisał
+    // (`adoptSoleCandidate`); tu trafia podgląd szkicu z pustym wyborem albo stan „kilka / żadna”.
+    const rows = controllerCandidates();
+    if (rows.length === 0) {
+      const warning = "Formularz na stronie NIE przyjmuje zgłoszeń: w kartotece Spółek nie ma aktywnej spółki z NIP-em, więc nie ma kogo wskazać jako administratora danych w klauzuli RODO. Uzupełnij spółkę i wybierz ją w Administracja → Firma.";
       if (persist) warnControllerOnce("none", warning);
       return { status: "none", warning, id: null, name: null, ...dataOf(null, companyName) };
     }
+    if (rows.length > 1) {
+      const names =
+        rows.slice(0, 5).map((r) => `„${r.name}”`).join(", ") + (rows.length > 5 ? ` i ${rows.length - 5} innych` : "");
+      const warning = `Formularz na stronie NIE przyjmuje zgłoszeń: administrator danych nie jest wybrany, a aktywnych spółek z NIP-em jest ${rows.length} (${names}). Wybierz spółkę-administratora w Administracja → Firma → „Formularz zgłoszeń na stronie”.`;
+      if (persist) warnControllerOnce(`unselected:${rows.map((r) => r.id).join(",")}`, warning);
+      return { status: "unselected", warning, id: null, name: null, ...dataOf(null, companyName) };
+    }
+    const row = rows[0]!;
     return { status: "default", warning: null, id: row.id, name: row.name, ...dataOf(row, companyName) };
   }
   const row = findControllerCompany(ref);
@@ -230,6 +295,21 @@ function resolveController(ref: string, persist: boolean): ControllerData {
     if (persist) {
       const next = snapshotOf(row);
       if (snapshotDiffers(snap, next)) {
+        // H5: ten sam wiersz, ale inny NIP = najpewniej INNA osoba prawna („przerobiony” wiersz kartoteki) — ślad dla admina.
+        if (snap && snap.id === next.id && snap.nip !== next.nip) {
+          try {
+            logActivity(db, {
+              entityType: "public_form",
+              entityId: 0,
+              user: null,
+              action: "updated",
+              field: "controller_nip_changed",
+              summary: `Formularz na stronie: spółka-administrator danych „${row.name}” zmieniła NIP w kartotece (${snap.nip} → ${next.nip}; nazwa: ${snap.fullName ?? snap.name} → ${next.fullName ?? next.name}) — klauzula RODO podaje nowe dane. Jeśli to inna osoba prawna, wybierz właściwego administratora w Administracja → Firma.`,
+            });
+          } catch (err) {
+            console.error("[public-form] nie udało się zapisać śladu zmiany NIP-u administratora:", err);
+          }
+        }
         try {
           setSetting(CONTROLLER_SNAPSHOT_KEY, JSON.stringify(next), null);
         } catch (err) {
@@ -253,8 +333,9 @@ function resolveController(ref: string, persist: boolean): ControllerData {
 }
 
 /**
- * Spółka-administrator: wskazana w ustawieniach (po id; stary zapis — po skrócie, zamieniany na id) albo — gdy nic nie
- * wybrano — pierwsza aktywna z NIP-em. Gdy wskazanej nie ma / nieaktywna / bez NIP-u — migawka, nigdy inna spółka.
+ * Spółka-administrator: wskazana w ustawieniach (po id; stary zapis — po skrócie, zamieniany na id). Gdy nic nie
+ * wybrano (S1, runda 3): jedyna aktywna spółka z NIP-em zostaje zapisana jako wybrana, a przy kilku / żadnej formularz
+ * jest zablokowany (`formAvailable: false`). Gdy wskazanej nie ma / nieaktywna / bez NIP-u — migawka, nigdy inna spółka.
  */
 export function publicFormCompany(over: PublicFormOverrides = {}): PublicFormCompany {
   const v = getCompanyConfig().values;
@@ -275,6 +356,7 @@ export function publicFormCompany(over: PublicFormOverrides = {}): PublicFormCom
     controllerId: ctl.id,
     controllerStatus: ctl.status,
     controllerWarning: ctl.warning,
+    formAvailable: !CONTROLLER_BLOCKING.includes(ctl.status),
   };
 }
 

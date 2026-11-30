@@ -6,6 +6,7 @@
  * propose_event (tytuł ≤ 80, data w przeszłości), find_free_slots (technicianIds: []), list_events (to<=from).
  * Sprząta po sobie (także przy błędzie).
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { db, schema } from "../src/db/index.js";
 import { eq, like } from "drizzle-orm";
 import { buildCalendarTools, escapeLike, PROPOSAL_TITLE_MAX } from "../src/lib/ai/calendarTools.js";

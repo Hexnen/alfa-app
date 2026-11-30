@@ -8,6 +8,7 @@
  * z docs/RETEST-2026-11-30.md: „-1.500” na froncie było cichą −1,5, „1.500 zł” na backendzie cichą 1,5,
  * „1.500,00” błędem, podpowiedź „1.125” zaokrąglała do „1,13”.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import {
   ambiguousAmountError as frontRule,
   numberFromText as frontNum,

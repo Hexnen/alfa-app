@@ -1204,6 +1204,12 @@ export interface Order {
   contractLengthMonths: number | null;
   rentalAmount: number | null;
   rentalLengthMonths: number | null;
+  /** Migracja 0128 (D2): wdrożenie / montaż jednorazowo netto (zł). `?` — starszy backend pola nie odsyła. */
+  setupAmount?: number | null;
+  /** Źródło kwoty wdrożenia („wg oferty VT/2026/0012”). */
+  setupNote?: string | null;
+  /** Migracja 0128 (D4): jawne „sam montaż / jednorazowo — bez abonamentu”. */
+  noSubscription?: boolean;
   invoiceIssuer: string | null;
   status: "new" | "in_progress" | "completed" | "cancelled";
   serviceStartDate: string | null;
@@ -1273,6 +1279,11 @@ export interface OrderInput {
   contractLengthMonths?: number;
   rentalAmount?: number;
   rentalLengthMonths?: number;
+  /** Migracja 0128 (D2): wdrożenie jednorazowo netto; `null` w PUT czyści kwotę (i opis). */
+  setupAmount?: number | null;
+  setupNote?: string | null;
+  /** Migracja 0128 (D4): „sam montaż / jednorazowo — bez abonamentu”. */
+  noSubscription?: boolean;
   invoiceIssuer?: string;
   status?: "new" | "in_progress" | "completed" | "cancelled";
   serviceStartDate?: string;
@@ -1653,6 +1664,11 @@ export interface PublicOrderIntakeStart {
 
 export async function startPublicOrderIntake() {
   return request<ApiResponse<PublicOrderIntakeStart>>("/public/order-intake/start");
+}
+
+/** Retest runda 3 (S1): czy formularz publiczny przyjmuje zgłoszenia (biuro sprawdza przed skopiowaniem linku). */
+export async function publicOrderIntakeStatus() {
+  return request<ApiResponse<{ available: boolean }>>("/public/order-intake/status");
 }
 
 /** Dane firmy dostępne dla formularza publicznego (węższe niż w panelu). */
@@ -9130,7 +9146,7 @@ function normalizeCompanySettings(raw: unknown): AdminCompanySettings {
 
 /** Retest P3/P5: podgląd formularza na stronie w panelu admina (`POST /admin/company/public-form-preview`). */
 /** Retest runda 2 (R2): stan administratora danych — `snapshot`/`missing`/`none` = ostrzeżenie dla admina. */
-export type PublicFormControllerStatus = "ok" | "default" | "snapshot" | "missing" | "none";
+export type PublicFormControllerStatus = "ok" | "default" | "snapshot" | "missing" | "none" | "unselected";
 
 export interface PublicFormPreview {
   companies: { id: number; name: string; fullName: string | null; nip: string | null; active: boolean }[];
@@ -11442,6 +11458,10 @@ export interface LeadWinValues {
   contractLengthMonths: number | null;
   rentalAmount: number | null;
   rentalLengthMonths: number | null;
+  /** Migracja 0128 (D2): wdrożenie jednorazowo netto z wybranej oferty → pole zlecenia (nie linia w uwagach). */
+  setupAmount?: number | null;
+  /** Źródło kwoty wdrożenia („wg oferty VT/…”) — liczy serwer. */
+  setupNote?: string;
   /** [zm. R3] Część `monthlyAmount` na osobnej linii GI / OFI (null = brak linii). */
   monthlyGi?: number | null;
   monthlyOfi?: number | null;

@@ -115,6 +115,28 @@ export const OFFER_BILLING_LABEL: Record<OfferItemBilling, string> = {
 };
 
 /**
+ * Rozliczenie WYNIKA z rodzaju (lustro `src/lib/offer-item-billing.ts`):
+ * Sprzęt i Robocizna — jednorazowo, Abonament — miesięcznie, Inne — wybór.
+ * `null` = wolny wybór. Backend odrzuca sprzeczną parę przy zapisie.
+ */
+const FORCED_BILLING: Record<OfferItemKind, OfferItemBilling | null> = {
+  material: "one_time",
+  labour: "one_time",
+  subscription: "monthly",
+  other: null,
+};
+
+export function forcedBilling(kind: OfferItemKind): OfferItemBilling | null {
+  return FORCED_BILLING[kind] ?? null;
+}
+
+/** Pozycja sprzed reguły z rozliczeniem sprzecznym z rodzajem (np. „Robocizna, miesięcznie”). */
+export function billingMismatch(kind: OfferItemKind, billing: OfferItemBilling): boolean {
+  const f = forcedBilling(kind);
+  return f !== null && f !== billing;
+}
+
+/**
  * Etykiety znaczników zakresu na liście ofert — krótkie, bo to druga linia
  * w wąskiej kolumnie. „Kontrola dostępu" skraca się do „KD", żeby wiersz nie
  * puchł, gdy oferta obejmuje cztery systemy naraz.

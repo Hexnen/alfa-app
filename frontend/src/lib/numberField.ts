@@ -28,6 +28,8 @@ export type AmountRules = DecimalRules;
 
 /** Kwota miesięczna netto (abonament, linie GI/OFI, dzierżawa) — sufit „literówki” jak `MAX_MONTHLY_NET`. */
 export const AMOUNT_RULES: AmountRules = { min: 0, max: 1_000_000, empty: "null", amount: true };
+/** Kwota jednorazowa (wdrożenie/montaż — migracja 0128): sufit jak backend `MAX_SETUP_NET` (10 mln). */
+export const SETUP_AMOUNT_RULES: AmountRules = { ...AMOUNT_RULES, max: 10_000_000 };
 /** Sztuki (kamery, megafony). */
 export const COUNT_RULES: DecimalRules = {
   min: 0,

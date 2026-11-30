@@ -86,7 +86,7 @@ import { ObjectServicesEditor } from "./ObjectServicesEditor";
 import { OrderTargetScopePanel } from "./OrderTargetScope";
 import { abonamentLinesOf, useAmountsContextGuard, useOrderTargetScope } from "@/lib/orderTargetScope";
 import { SERVICE_REGISTRY, type ServiceKey } from "@/lib/serviceRegistry";
-import { AMOUNT_RULES, COUNT_RULES, MONTHS_RULES, numberFieldError, numberFieldValue, numberToField, type DecimalRules } from "@/lib/numberField";
+import { AMOUNT_RULES, COUNT_RULES, MONTHS_RULES, SETUP_AMOUNT_RULES, numberFieldError, numberFieldValue, numberToField, type DecimalRules } from "@/lib/numberField";
 
 /** A1: pola liczbowe zlecenia (tekst → wspólny parser) z regułami jak backend. */
 const NUM_FIELDS = [
@@ -98,6 +98,7 @@ const NUM_FIELDS = [
   "contractLengthMonths",
   "rentalAmount",
   "rentalLengthMonths",
+  "setupAmount",
 ] as const;
 type NumField = (typeof NUM_FIELDS)[number];
 const NUM_RULES: Record<NumField, DecimalRules> = {
@@ -109,6 +110,7 @@ const NUM_RULES: Record<NumField, DecimalRules> = {
   contractLengthMonths: MONTHS_RULES,
   rentalAmount: AMOUNT_RULES,
   rentalLengthMonths: MONTHS_RULES,
+  setupAmount: SETUP_AMOUNT_RULES,
 };
 const NUM_LABELS: Record<NumField, string> = {
   cameraCount: "Ilość kamer",
@@ -119,6 +121,7 @@ const NUM_LABELS: Record<NumField, string> = {
   contractLengthMonths: "Długość kontraktu",
   rentalAmount: "Kwota dzierżawy",
   rentalLengthMonths: "Długość dzierżawy",
+  setupAmount: "Wdrożenie / montaż jednorazowo",
 };
 
 /**
@@ -355,6 +358,9 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
         contractLengthMonths: order?.contractLengthMonths ?? undefined,
         rentalAmount: order?.rentalAmount ?? undefined,
         rentalLengthMonths: order?.rentalLengthMonths ?? undefined,
+        // Migracja 0128: wdrożenie jednorazowo i „sam montaż, bez abonamentu”.
+        setupAmount: order?.setupAmount ?? undefined,
+        noSubscription: order?.noSubscription ?? false,
         invoiceIssuer: order?.invoiceIssuer || "",
         status: order?.status || "new",
         serviceStartDate: order?.serviceStartDate || "",
@@ -485,10 +491,14 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
     if ((AMOUNT_FIELDS as readonly string[]).includes(name) && !amountsStale) amountsGuard.touch();
     setNumText((prev) => ({ ...prev, [key]: value }));
     if (numberFieldError(value, NUM_RULES[key])) return;
+    const n = numberFieldValue(value);
     setFormData((prev) => ({
       ...prev,
-      [name]: numberFieldValue(value),
+      [name]: n,
+      // D4: wpisany abonament ≥ 1 gr zdejmuje „sam montaż” (kwota wygrywa — jak backend i arkusz wygranej).
+      ...(key === "monthlyAmount" && n != null && n >= 0.01 ? { noSubscription: false } : {}),
     }));
+    if (key === "monthlyAmount" || key === "setupAmount") setSubError(null);
   };
   const numFieldProps = (name: NumField) => ({
     id: name,
@@ -663,6 +673,15 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [order, orderSnap, keepRule, keepBase, formData, showGiLine, showOfiLine]);
 
+  /** Migracja 0128 (D4): „sam montaż” — tylko bez kwoty abonamentu (kwota ≥ 0,01 zł wygrywa). */
+  const noSubscriptionOn = !!formData.noSubscription && !((formData.monthlyAmount ?? 0) >= 0.01);
+  const subscriptionMissing = (() => {
+    if (formData.noSubscription || (formData.monthlyAmount ?? 0) >= 0.01) return false;
+    if (!order) return createObject;
+    return !keepRule && (order.monthlyAmount ?? 0) >= 0.01;
+  })();
+  const [subError, setSubError] = useState<string | null>(null);
+
   const handleSelectObject = (obj: OrderPayerObject) => {
     setSelectedObject(obj);
     setCreateObject(false);
@@ -741,6 +760,18 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
       setError("Zmieniono obiekt — sprawdź zakres i kwoty: wyczyść je albo potwierdź „Zostaw” w ramce przy danych obiektu.");
       return;
     }
+    /*
+     * Migracja 0128 (D4, błąd A7): zlecenie bez abonamentu nie idzie „po cichu”. Nowe zlecenie zakładające obiekt — kwota
+     * abonamentu albo jawne „Sam montaż / jednorazowo — bez abonamentu”. Edycja — tylko gdy ktoś WYCZYŚCIŁ abonament
+     * (zlecenie „zmiana”: puste = bez zmiany; stare zlecenia bez kwot dalej zapisują się jak dotąd).
+     */
+    if (subscriptionMissing) {
+      const msg = "Abonament jest pusty — wpisz kwotę abonamentu albo zaznacz „Sam montaż / jednorazowo — bez abonamentu”.";
+      setError(msg);
+      setSubError(msg);
+      document.getElementById("noSubscription")?.focus();
+      return;
+    }
 
     setLoading(true);
     try {
@@ -755,7 +786,7 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
        */
       const cleared: Partial<Record<keyof OrderInput, null>> = {};
       if (order) {
-        for (const k of ["cameraCount", "megaphoneCount", "monthlyAmount", "contractLengthMonths", "rentalAmount", "rentalLengthMonths"] as const) {
+        for (const k of ["cameraCount", "megaphoneCount", "monthlyAmount", "contractLengthMonths", "rentalAmount", "rentalLengthMonths", "setupAmount"] as const) {
           if (formData[k] == null && order[k] != null) cleared[k] = null;
         }
       }
@@ -778,6 +809,9 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
         objectHasVideoverification: !!serviceFlags.hasVideoverification,
         objectHasKd: !!serviceFlags.hasKd,
         objectHasGi: !!serviceFlags.hasGi,
+        // Migracja 0128: „sam montaż” liczy się tylko bez kwoty abonamentu; opis „wg oferty” zostaje przy niezmienionej kwocie.
+        noSubscription: noSubscriptionOn,
+        setupNote: formData.setupAmount != null && order?.setupAmount === formData.setupAmount ? order?.setupNote ?? undefined : order?.setupNote ? null : undefined,
         ...(cleared as Partial<OrderInput>),
       });
       onClose();
@@ -1677,6 +1711,56 @@ export function OrderForm({ open, onClose, onSubmit, order }: OrderFormProps) {
                     )}
                   </div>
                 )}
+                <div className="space-y-2">
+                  <Label htmlFor="setupAmount" className="text-slate-700">
+                    Wdrożenie / montaż jednorazowo (zł netto)
+                  </Label>
+                  <Input
+                    {...numFieldProps("setupAmount")}
+                    data-testid="order-setup-amount"
+                    placeholder="np. 4 500"
+                    className="bg-white border-slate-300 focus:border-indigo-500 focus:ring-indigo-500"
+                  />
+                  {numErrorEl("setupAmount")}
+                  <p className="text-xs text-slate-500">
+                    {order?.setupNote && order.setupAmount != null && order.setupAmount === formData.setupAmount
+                      ? `Z oferty: ${order.setupNote}. `
+                      : ""}
+                    Kwota jednorazowa — nie wchodzi do abonamentu.
+                  </p>
+                </div>
+                <div
+                  className={`col-span-2 space-y-1 rounded-lg border p-3 ${subError ? "border-red-500 bg-red-50" : formData.noSubscription ? "border-indigo-300 bg-indigo-50" : "border-slate-200 bg-white"}`}
+                  data-testid="order-no-subscription-box"
+                >
+                  <div className="flex items-start gap-2">
+                    <Checkbox
+                      id="noSubscription"
+                      data-testid="order-no-subscription"
+                      checked={!!formData.noSubscription}
+                      onCheckedChange={(checked) => {
+                        const on = checked === true;
+                        setSubError(null);
+                        // Zaznaczenie czyści kwotę abonamentu — „bez abonamentu + 500” nie da się wysłać.
+                        setFormData((prev) => ({ ...prev, noSubscription: on, ...(on ? { monthlyAmount: undefined, monthlyGi: undefined, monthlyOfi: undefined } : {}) }));
+                        if (on) setNumText((prev) => ({ ...prev, monthlyAmount: undefined, monthlyGi: undefined, monthlyOfi: undefined }));
+                      }}
+                    />
+                    <Label htmlFor="noSubscription" className="cursor-pointer text-sm text-slate-800">
+                      <span className="font-medium">Sam montaż / jednorazowo — bez abonamentu</span>
+                      <span className="block text-xs font-normal text-slate-500">
+                        {createObject && !order
+                          ? "Nowy obiekt nie dostanie usług abonamentowych (np. „Kamery”)."
+                          : "Zlecenie oznaczone jako jednorazowe — bez kwoty abonamentu."}
+                      </span>
+                    </Label>
+                  </div>
+                  {subError && (
+                    <p className="text-xs text-red-600" role="alert" data-testid="order-no-subscription-error">
+                      {subError}
+                    </p>
+                  )}
+                </div>
                 {termsPreview.length > 0 && (
                   <div className="col-span-3 rounded-md bg-slate-50 px-2.5 py-2 text-xs" data-testid="order-terms-preview">
                     <p className="font-medium text-slate-600">Po zapisie (kwoty i warunki):</p>

@@ -7,6 +7,7 @@
  * usunięty event), seria (warning), apply (activity_log z dopiskiem „(przez asystenta)”), allowModifications=false.
  * Sprząta po sobie HARD (events + assignees + activity_log + series), także przy błędzie.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { db, schema } from "../src/db/index.js";
 import { and, eq, inArray, like, sql } from "drizzle-orm";
 import { buildCalendarTools } from "../src/lib/ai/calendarTools.js";

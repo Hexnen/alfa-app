@@ -121,7 +121,7 @@ import {
   vtoolsOffersEnabled,
   type ExternalOfferRow,
 } from "../lib/lead-external-offers.js";
-import { amountError, firstError, monthsError, strictNumber, termDateError, MAX_CONTRACT_MONTHS } from "../lib/term-limits.js";
+import { amountError, firstError, monthsError, strictNumber, termDateError, MAX_CONTRACT_MONTHS, MAX_SETUP_NET } from "../lib/term-limits.js";
 import { ambiguousAmountError, decimalFromText } from "../lib/money.js";
 
 const app = new Hono();
@@ -231,6 +231,7 @@ const WIN_AMOUNT_LABELS = {
   monthlyGi: "Abonament GI",
   monthlyOfi: "Abonament OFI",
   rentalAmount: "Dzierżawa",
+  setupAmount: "Wdrożenie jednorazowo",
 } as const;
 function normalizeWinAmounts(values: Record<string, unknown>): void {
   for (const [k, label] of Object.entries(WIN_AMOUNT_LABELS)) {
@@ -2224,6 +2225,9 @@ app.get("/:id{[0-9]+}/order-prefill", async (c) => {
               contractLengthMonths: numStr(wv.contractLengthMonths),
               rentalAmount: numStr(wv.rentalAmount),
               rentalLengthMonths: numStr(wv.rentalLengthMonths),
+              // Migracja 0128 (D2): wdrożenie z wybranej oferty — pole formularza, nie linia w uwagach.
+              setupAmount: numStr(wv.setupAmount),
+              setupNote: wv.setupNote || "",
               cameraCount: numStr(wv.cameraCount),
               serviceStartDate: wv.serviceStartDate || "",
               invoiceIssuer: wv.invoiceIssuer || "",
@@ -2588,6 +2592,13 @@ interface WinValues {
   contractLengthMonths: number | null;
   rentalAmount: number | null;
   rentalLengthMonths: number | null;
+  /**
+   * Migracja 0128 (D2): kwota jednorazowa (wdrożenie/montaż) netto z wybranej oferty — trafia do POLA zlecenia
+   * (`orders.setup_amount`), a nie jak dotąd (V3) linią „Wdrożenie wg oferty …” do uwag.
+   */
+  setupAmount: number | null;
+  /** Źródło kwoty wdrożenia („wg oferty VT/2026/0012”) — `orders.setup_note`. */
+  setupNote: string;
   invoiceIssuer: string;
   serviceStartDate: string;
   installationStartDate: string;
@@ -2700,7 +2711,10 @@ function winGate(
     subscription = Math.round(monthly * 100) / 100 !== current || newSub;
   }
   if (mode === "order") {
-    required.push(...WIN_REQUIRED, "payerInvoiceEmail", "serviceStartDate");
+    // Migracja 0128 (D4/A7): „sam montaż, bez abonamentu” na NOWYM obiekcie nie zakłada usług — termin startu usługi
+    // nie jest wtedy wymagany (był wymagany, choć usługi nie ma).
+    const noSubNew = values.noSubscription === true && !inp?.object && !(monthly >= 0.01);
+    required.push(...WIN_REQUIRED, "payerInvoiceEmail", ...(noSubNew ? [] : (["serviceStartDate"] as const)));
     if (values.isCameraInstallation === true || services.includes("kamery")) required.push("cameraCount");
     // T2-4 (ekipa T2): decyzja 2026-11-27 — „adres obiektu w arkuszu wygranej” jest twardy dla NOWEGO obiektu
     // (bramka „Wizja” przepuszcza samą pinezkę). Bez tego wygrana zakładała obiekt i zlecenie z address = null.
@@ -2918,8 +2932,6 @@ interface WinContext {
   offer: typeof schema.offers.$inferSelect | undefined;
   /** Paczka D: wybrana oferta przepisana z V-Tools (wtedy `offer` jest puste). */
   ext: ExternalOfferRow | undefined;
-  /** V3: linia „Wdrożenie wg oferty …: N zł netto” (kwota jednorazowa > 0 wybranej oferty), inaczej null. */
-  setupNoteLine: string | null;
   prefill: {
     leadId: number;
     leadTitle: string;
@@ -3107,23 +3119,14 @@ function resumesOwnObject(lead: typeof schema.leads.$inferSelect, object: unknow
  * prospekta, którego pytający nie ma w portfelu, NIE są używane (tylko nazwa
  * i NIP) — inaczej arkusz ujawniałby telefony cudzego klienta.
  */
-/** V3: „Wdrożenie wg oferty <etykieta>: 12 500,00 zł netto” — tylko kwota > 0 (zwykłe spacje zamiast NBSP z `pl-PL`). */
-function setupLineFor(label: string, amount: number | null | undefined): string | null {
+/**
+ * Migracja 0128 (D2): kwota jednorazowa wybranej oferty (wdrożenie/montaż) → pole zlecenia `setupAmount` + opis
+ * źródła `setupNote`. Tylko kwota ≥ 0,005 zł, zaokrąglona do groszy. Zastępuje linię V3 „Wdrożenie wg oferty …: N zł
+ * netto” dopisywaną do uwag (`withSetupLine`) — nowe zlecenia nie dublują już tej informacji w uwagach.
+ */
+function setupFor(label: string, amount: number | null | undefined): { amount: number; note: string } | null {
   if (amount == null || !Number.isFinite(amount) || amount < 0.005) return null;
-  const pln = amount
-    .toLocaleString("pl-PL", { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: true })
-    .replace(/[  ]/g, " ");
-  return `Wdrożenie wg oferty ${label}: ${pln} zł netto`;
-}
-
-/** V3: uwagi zlecenia zawsze niosą linię wdrożenia (raz) — także gdy arkusz przysłał własne uwagi. */
-function withSetupLine(notes: unknown, line: string | null): unknown {
-  if (!line) return notes;
-  if (notes != null && typeof notes !== "string") return notes;   // zły typ — niech odrzuci walidator zlecenia
-  const cur = notes ?? "";
-  const norm = (s: string) => s.replace(/\s+/g, " ").trim();
-  if (cur.split(/\r?\n/).some((l) => norm(l) === norm(line))) return notes;
-  return cur.trim() ? `${cur.replace(/\s+$/, "")}\n${line}` : line;
+  return { amount: Math.round(amount * 100) / 100, note: `wg oferty ${label}` };
 }
 
 function buildWinContext(user: User, lead: typeof schema.leads.$inferSelect, offerChoice: number | null | undefined): WinContext {
@@ -3238,13 +3241,13 @@ function buildWinContext(user: User, lead: typeof schema.leads.$inferSelect, off
           notes: `Z oferty ${externalOfferLabel(ext)}${ext.description ? ` — ${ext.description}` : ""}`,
         }
       : null;
-  // V3 (test 2026-11-28): zlecenie nie ma pola na kwotę jednorazową — wdrożenie z wybranej oferty idzie do uwag.
-  const setupNoteLine = ext
-    ? setupLineFor(externalOfferLabel(ext), ext.setupNet)
+  // Migracja 0128 (D2): wdrożenie z wybranej oferty → pole zlecenia (wcześniej, V3, linia w uwagach).
+  const setup = ext
+    ? setupFor(externalOfferLabel(ext), ext.setupNet)
     : offer && offerTotals
-      ? setupLineFor(`nr ${offer.number}`, offerTotals.oneTimePayable)
+      ? setupFor(`nr ${offer.number}`, offerTotals.oneTimePayable)
       : null;
-  const offerMapped = offerMapped0 && setupNoteLine ? { ...offerMapped0, notes: `${offerMapped0.notes}\n${setupNoteLine}` } : offerMapped0;
+  const offerMapped = offerMapped0;
   const offerLines = offer ? offerMonthlyLines(offer, offerSections, offerItems) : { monthlyGi: null, monthlyOfi: null };
   const issuer =
     offer?.companyId != null
@@ -3346,6 +3349,8 @@ function buildWinContext(user: User, lead: typeof schema.leads.$inferSelect, off
       pickVal("contractLengthMonths", [offerMapped?.contractLengthMonths, "offer"], [lead.contractMonths, "lead"]) || null,
     rentalAmount: pickVal("rentalAmount", [offerMapped?.rentalAmount, "offer"]) || null,
     rentalLengthMonths: pickVal("rentalLengthMonths", [offerMapped?.rentalLengthMonths, "offer"]) || null,
+    setupAmount: pickVal("setupAmount", [setup?.amount, "offer"]) || null,
+    setupNote: setup?.note ?? "",
     invoiceIssuer: pickVal("invoiceIssuer", [issuer?.name, "offer"]),
     serviceStartDate: pickVal("serviceStartDate", [lead.serviceStartDate, "lead"]),
     installationStartDate: pickVal("installationStartDate"),
@@ -3406,7 +3411,6 @@ function buildWinContext(user: User, lead: typeof schema.leads.$inferSelect, off
     object,
     offer,
     ext,
-    setupNoteLine,
     prefill: {
       leadId: lead.id,
       leadTitle: lead.title,
@@ -3487,6 +3491,8 @@ const WIN_INPUT_KEYS: (keyof WinValues)[] = [
   "contractLengthMonths",
   "rentalAmount",
   "rentalLengthMonths",
+  // Migracja 0128 (D2): kwota wdrożenia z arkusza/formularza (puste = bez kwoty); opis źródła liczy serwer (niżej).
+  "setupAmount",
   "invoiceIssuer",
   "serviceStartDate",
   "installationStartDate",
@@ -3676,7 +3682,12 @@ app.post("/:id{[0-9]+}/win", async (c) => {
       if (has(k)) values[k] = b[k];
     }
     normalizeWinAmounts(values);
-    values.notes = withSetupLine(values.notes, ctx.setupNoteLine);
+    // Migracja 0128: opis „wg oferty …” tylko przy kwocie wdrożenia równej kwocie z oferty — wpisana ręcznie nie jest „wg oferty”.
+    {
+      const pre = (ctx.prefill.values as unknown as Record<string, unknown>).setupAmount;
+      const amt = values.setupAmount;
+      if (amt == null || amt === "" || pre == null || Number(amt) !== Number(pre)) values.setupNote = "";
+    }
     // Termin startu podany w arkuszu = start okresów usług (prefill liczył je z szansy albo „dziś” szacunkowo).
     if (has("serviceStartDate") && !has("objectServices") && typeof values.serviceStartDate === "string" && values.serviceStartDate) {
       const start = values.serviceStartDate;
@@ -3713,6 +3724,7 @@ app.post("/:id{[0-9]+}/win", async (c) => {
       amountError(values.monthlyGi, "Abonament GI"),
       amountError(values.monthlyOfi, "Abonament OFI"),
       amountError(values.rentalAmount, "Dzierżawa"),
+      amountError(values.setupAmount, "Wdrożenie jednorazowo", MAX_SETUP_NET),
       termDateError(values.serviceStartDate, "Termin startu usługi", "start", today),
       termDateError(values.installationStartDate, "Termin montażu", "start", today)
     );

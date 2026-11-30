@@ -21,6 +21,7 @@
  * Sprząta po sobie HARD (wydarzenia, notatki, katalogi załączników, technicy,
  * konta, dziennik), także przy błędzie.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { and, eq, inArray, like } from "drizzle-orm";
 import sharp from "sharp";

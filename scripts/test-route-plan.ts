@@ -11,6 +11,7 @@
  * oś czasu (wyjazd liczony wstecz, spóźnienia, postoje, powrót), ręczna kolejność,
  * podział na samochody i wykluczanie techników na urlopie.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import {
   assignVehicles,
   buildSchedule,

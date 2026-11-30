@@ -22,6 +22,7 @@
  *      „Nowy obiekt” nie przepina obiektu szansy;
  *  F8  strażnicy kodu F2-1…F2-5.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { readFileSync } from "node:fs";
 import { Hono } from "hono";
 import { eq } from "drizzle-orm";
@@ -30,12 +31,16 @@ import ordersRoutes from "../src/routes/orders.js";
 import objectsRoutes from "../src/routes/objects.js";
 import contractorsRoutes from "../src/routes/contractors.js";
 import publicRoutes from "../src/routes/public.js";
+import { ensurePublicFormController } from "./lib/public-form-controller.js";
 import { issueFormToken } from "../src/lib/public-intake-guard.js";
 import { tabPermissionGuard } from "../src/middleware/auth.js";
 import { validateNIP } from "../src/utils/nip.js";
 import { syncObjectServiceFlags, todayIso } from "../src/lib/object-services.js";
 import type { PermissionMap } from "../src/lib/auth/permissions.js";
 import type { User } from "../src/db/schema.js";
+
+// Retest runda 3 (S1): formularz publiczny wymaga jawnie wybranego administratora danych (inaczej 503).
+ensurePublicFormController();
 
 let failures = 0;
 function ok(label: string, cond: boolean, extra?: unknown) {
@@ -555,6 +560,71 @@ const hasMoney = (row: Record<string, unknown> | undefined) => !!row && MONEY_KE
   const e2 = await FORM("POST", "/orders", expBody(8));
   const e2w = (e2.warnings ?? e2.data?.warnings ?? []) as string[];
   ok("A11b: drugie rozszerzenie → ostrzeżenie z numerem pierwszego zlecenia", e2.status === 201 && e2w.some((w) => /niewprowadzone/.test(w) && w.includes(e1.data?.orderNumber ?? "??")), { st: e2.status, w: e2w });
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Migracja 0128 (docs/ZLECENIA-WDROZENIE-SAM-MONTAZ-2026-11-30.md): D2 wdrożenie jako pole zlecenia, D4 „sam montaż,
+// bez abonamentu” (A7) i R4 — blokada odpinania kontrahenta/obiektu w PUT.
+// ---------------------------------------------------------------------------------------------------------
+{
+  const newBody = (extra: Record<string, unknown> = {}) => ({
+    requesterName: "Ola", requesterPhone: "601000111", requesterEmail: "ola@x.invalid",
+    payerName: `${P} D2 klient`, payerNip: nip(), payerInvoiceEmail: "fv@d2.invalid",
+    objectName: `${P} D2 obiekt ${Math.random()}`, objectAddress: "ul. Leśna 3", objectCity: "Gliwice",
+    contactPerson: "K", contactPhone: "600333444", status: "new", serviceStartDate: TODAY,
+    createContractor: true, createObject: true, objectInstallationType: "new",
+    isCameraInstallation: true, cameraCount: 6,
+    objectServices: [{ service: "kamery", startDate: TODAY, endDate: null, cameraCount: 6 }],
+    ...extra,
+  });
+  // D2 — kwota wdrożenia: reguła kwot jak abonament („1.500” odrzucone, „12 500,50” przyjęte).
+  const amb = await FORM("POST", "/orders", newBody({ setupAmount: "1.500", monthlyAmount: 500 }));
+  ok("D2a: POST /orders setupAmount „1.500” → 400 (niejednoznaczne)", amb.status === 400 && /Wdrożenie jednorazowo/.test(amb.error ?? ""), amb);
+  const neg = await FORM("POST", "/orders", newBody({ setupAmount: -5, monthlyAmount: 500 }));
+  ok("D2b: setupAmount ujemne → 400", neg.status === 400, neg);
+  const d2 = await FORM("POST", "/orders", newBody({ setupAmount: "12 500,50", setupNote: "wg oferty VT/2026/9", monthlyAmount: 500, contractLengthMonths: 24 }));
+  const d2row = d2.data?.id ? orderRow(d2.data.id) : undefined;
+  ok("D2c: POST /orders — setupAmount 12500.5 + opis w kolumnach zlecenia, abonament osobno",
+    d2.status === 201 && d2row?.setupAmount === 12500.5 && d2row?.setupNote === "wg oferty VT/2026/9" && d2row?.monthlyAmount === 500 && d2row?.noSubscription === false, { st: d2.status, e: d2.error, d2row });
+  const d2obj = d2row?.objectId ? objRow(d2row.objectId) : undefined;
+  ok("D2d: wdrożenie NIE trafia do abonamentu obiektu (ZDW = 500, nie 13000,5)", d2obj?.monthlyZdw === 500, d2obj?.monthlyZdw);
+  // PUT: zmiana kwoty i wyczyszczenie (czyści też opis); GET karty zwraca pola.
+  const put1 = await FORM("PUT", `/orders/${d2row!.id}`, { expectedUpdatedAt: d2row!.updatedAt, setupAmount: "800" });
+  ok("D2e: PUT setupAmount „800” → 200, 800 w kolumnie", put1.status === 200 && orderRow(d2row!.id).setupAmount === 800, put1);
+  const put2 = await FORM("PUT", `/orders/${d2row!.id}`, { expectedUpdatedAt: orderRow(d2row!.id).updatedAt, setupAmount: null });
+  ok("D2f: PUT setupAmount null → kwota i opis wyczyszczone", put2.status === 200 && orderRow(d2row!.id).setupAmount == null && orderRow(d2row!.id).setupNote == null, orderRow(d2row!.id));
+  const put3 = await FORM("PUT", `/orders/${d2row!.id}`, { expectedUpdatedAt: orderRow(d2row!.id).updatedAt, setupAmount: "2.000" });
+  ok("D2g: PUT setupAmount „2.000” → 400", put3.status === 400, put3);
+  const card = await FORM("GET", `/orders/${d2row!.id}`);
+  ok("D2h: GET /orders/:id zwraca setupAmount/setupNote/noSubscription", card.status === 200 && "setupAmount" in (card.data ?? {}) && "noSubscription" in (card.data ?? {}), card.data);
+
+  // D4 / A7 — „sam montaż, bez abonamentu” na nowym obiekcie: bez abonamentowego okresu „Kamery”.
+  const d4 = await FORM("POST", "/orders", newBody({ noSubscription: true, setupAmount: 3000 }));
+  const d4row = d4.data?.id ? orderRow(d4.data.id) : undefined;
+  const d4per = d4row?.objectId ? db.select().from(schema.objectServices).where(eq(schema.objectServices.objectId, d4row.objectId)).all() : [];
+  ok("D4a: „sam montaż” → zlecenie z noSubscription, bez abonamentu, wdrożenie 3000", d4.status === 201 && d4row?.noSubscription === true && d4row?.monthlyAmount == null && d4row?.setupAmount === 3000, { st: d4.status, e: d4.error, d4row });
+  ok("D4b: obiekt „sam montaż” bez okresu Kamery i bez has_cameras (A7)", d4per.length === 0 && objRow(d4row!.objectId!).hasCameras === false && d4row?.objectServices == null, { d4per, os: d4row?.objectServices });
+  const d4c = await FORM("POST", "/orders", newBody({ noSubscription: true, monthlyAmount: 450, contractLengthMonths: 12 }));
+  const d4crow = d4c.data?.id ? orderRow(d4c.data.id) : undefined;
+  ok("D4c: „bez abonamentu” + kwota ≥ 0,01 → wygrywa kwota (flaga false, okres Kamery zostaje)",
+    d4c.status === 201 && d4crow?.noSubscription === false && d4crow?.monthlyAmount === 450 &&
+      db.select().from(schema.objectServices).where(eq(schema.objectServices.objectId, d4crow!.objectId!)).all().some((p) => p.service === "kamery"),
+    d4crow);
+  const d4put = await FORM("PUT", `/orders/${d4row!.id}`, { expectedUpdatedAt: d4row!.updatedAt, monthlyAmount: 300 });
+  ok("D4d: PUT abonamentu na zleceniu „sam montaż” → oznaczenie zdjęte", d4put.status === 200 && orderRow(d4row!.id).noSubscription === false && orderRow(d4row!.id).monthlyAmount === 300, orderRow(d4row!.id));
+  const d4put2 = await FORM("PUT", `/orders/${d4row!.id}`, { expectedUpdatedAt: orderRow(d4row!.id).updatedAt, monthlyAmount: null, noSubscription: true });
+  ok("D4e: PUT z powrotem na „sam montaż” (kwota null + flaga) → 200, flaga true", d4put2.status === 200 && orderRow(d4row!.id).noSubscription === true && orderRow(d4row!.id).monthlyAmount == null, orderRow(d4row!.id));
+
+  // R4 — odpięcie kontrahenta/obiektu przez null → 409, nic się nie zmienia; przepięcie spójne nadal działa (L1).
+  const r4 = orderRow(d2row!.id);
+  const u1 = await FORM("PUT", `/orders/${r4.id}`, { expectedUpdatedAt: r4.updatedAt, payerContractorId: null });
+  ok("R4a: PUT payerContractorId:null → 409 ORDER_UNLINK_FORBIDDEN, kontrahent zostaje", u1.status === 409 && u1.code === "ORDER_UNLINK_FORBIDDEN" && orderRow(r4.id).payerContractorId === r4.payerContractorId, u1);
+  const u2 = await FORM("PUT", `/orders/${r4.id}`, { expectedUpdatedAt: r4.updatedAt, objectId: null });
+  ok("R4b: PUT objectId:null → 409, obiekt zostaje", u2.status === 409 && u2.code === "ORDER_UNLINK_FORBIDDEN" && orderRow(r4.id).objectId === r4.objectId, u2);
+  const u3 = await FORM("PUT", `/orders/${r4.id}`, { expectedUpdatedAt: r4.updatedAt, payerContractorId: null, objectId: null, notes: "x" });
+  ok("R4c: PUT oba null (z inną zmianą) → 409, notatka niezapisana", u3.status === 409 && orderRow(r4.id).notes !== "x" && orderRow(r4.id).objectId === r4.objectId, u3);
+  const u4 = await FORM("PUT", `/orders/${r4.id}`, { expectedUpdatedAt: r4.updatedAt, payerContractorId: r4.payerContractorId, objectId: r4.objectId, notes: "edycja dialogu" });
+  ok("R4d: PUT z tymi samymi id (dialog edycji) → 200", u4.status === 200 && orderRow(r4.id).notes === "edycja dialogu", u4);
 }
 
 console.log(failures === 0 ? "\nWszystko OK" : `\n${failures} FAIL`);

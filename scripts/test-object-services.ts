@@ -12,6 +12,7 @@
  *
  * Sprząta po sobie HARD (prefiks __SVC_TEST__), także przy błędzie.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { db, schema } from "../src/db/index.js";
 import { eq, inArray, like } from "drizzle-orm";

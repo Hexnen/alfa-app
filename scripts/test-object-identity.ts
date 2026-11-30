@@ -13,6 +13,7 @@
  * Test jest CZYSTO ODCZYTOWY — nie zakłada fikstur i niczego nie kasuje. Uruchamiaj
  * na dowolnej bazie; sprawdza stan, a nie scenariusz.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { db, schema } from "../src/db/index.js";
 import { sql } from "drizzle-orm";
 import { readdirSync, readFileSync, statSync } from "node:fs";

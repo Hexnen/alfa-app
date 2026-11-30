@@ -12,6 +12,7 @@
  *   4. komplet — wszystkie etykiety zawsze na miejscu, linki do kartotek w CRM,
  *   5. puste zlecenie — braki jako „—", nadal ZERO „null" / „undefined".
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import {
   buildOrderConfirmationMail,
   buildOrderInternalMail,
@@ -402,6 +403,33 @@ ok("wewn.: wiersz „Usługi” z okresami", internal.text.includes("Kamery 12 s
   const placeholder = buildOrderInternalMail({ orderNumber: "ZL-P" }, { amountPlaceholder: "do ustalenia", notices: [{ tone: "info", text: "Zgłoszenie <od> klienta" }] });
   ok("B: puste kwoty → „do ustalenia”", placeholder.text.includes("Abonament netto/mies.: do ustalenia") && placeholder.text.includes("Wartość łączna: do ustalenia"), placeholder.text.match(/Abonament.*/)?.[0]);
   ok("B: akapit zescapowany w HTML i obecny w tekście", placeholder.html.includes("Zgłoszenie &lt;od&gt; klienta") && placeholder.text.includes("Zgłoszenie <od> klienta"));
+}
+
+// ---------------------------------------------------------------------------
+// 9. Migracja 0128 (D2/D4): wdrożenie jednorazowo w obu wariantach, „Wartość łączna” z opisem składników,
+//    zlecenie „sam montaż, bez abonamentu” oznaczone wprost.
+// ---------------------------------------------------------------------------
+{
+  const setupOrder = { orderNumber: "ZL-W1", monthlyAmount: 1000, contractLengthMonths: 24, rentalAmount: 100, rentalLengthMonths: 12, setupAmount: 5000, setupNote: "wg oferty VT/9" };
+  const cli = buildOrderConfirmationMail(setupOrder);
+  ok("W1a: klient — wiersz „Wdrożenie jednorazowo” z kwotą i źródłem", /Wdrożenie jednorazowo: 5\s?000,00\s*zł netto \(wg oferty VT\/9\)/.test(cli.text), cli.text.match(/Wdrożenie.*/)?.[0]);
+  const int = buildOrderInternalMail(setupOrder, {});
+  ok("W1b: wewnętrzny — wiersz „Wdrożenie jednorazowo” w Finansach", /Wdrożenie jednorazowo: 5\s?000,00\s*zł netto/.test(int.text), int.text.match(/Wdrożenie.*/)?.[0]);
+  // 1000 × 24 + 100 × 12 + 5000 = 30 200
+  ok("W1c: „Wartość łączna” = abonament × mies. + dzierżawa × mies. + wdrożenie, z opisem składników",
+    /Wartość łączna: 30\s200,00\s*zł netto \(abonament × 24 mies\. \+ dzierżawa × 12 mies\. \+ wdrożenie jednorazowo\)/.test(int.text), int.text.match(/Wartość łączna.*/)?.[0]);
+  const onlySetup = buildOrderInternalMail({ orderNumber: "ZL-W2", setupAmount: 2500, noSubscription: true, isCameraInstallation: true }, {});
+  ok("W2a: „sam montaż” — abonament opisany „bez abonamentu — sam montaż”, suma = samo wdrożenie",
+    onlySetup.text.includes("Abonament netto/mies.: bez abonamentu — sam montaż / jednorazowo") &&
+      /Wartość łączna: 2\s?500,00\s*zł netto \(wdrożenie jednorazowo\)/.test(onlySetup.text) &&
+      onlySetup.text.includes("Sam montaż (bez abonamentu): Tak"),
+    onlySetup.text.match(/(Abonament|Wartość|Sam montaż).*/g));
+  const onlySetupCli = buildOrderConfirmationMail({ orderNumber: "ZL-W2", setupAmount: 2500, noSubscription: true });
+  ok("W2b: klient — „Abonament: bez abonamentu — sam montaż / jednorazowo”", onlySetupCli.text.includes("Abonament: bez abonamentu — sam montaż / jednorazowo"), onlySetupCli.text.match(/Abonament.*/)?.[0]);
+  const contradiction = buildOrderInternalMail({ orderNumber: "ZL-W3", monthlyAmount: 300, noSubscription: true }, {});
+  ok("W2c: flaga + kwota abonamentu → pokazuje kwotę (kwota wygrywa)", contradiction.text.includes("Abonament netto/mies.: 300,00") && contradiction.text.includes("Sam montaż (bez abonamentu): Nie"), contradiction.text.match(/(Abonament|Sam montaż).*/g));
+  const pub = buildOrderInternalMail({ orderNumber: "ZL-P2" }, { amountPlaceholder: "do ustalenia" });
+  ok("W3: zgłoszenie publiczne — wdrożenie „do ustalenia”", pub.text.includes("Wdrożenie jednorazowo: do ustalenia"), pub.text.match(/Wdrożenie.*/)?.[0]);
 }
 
 console.log(failures === 0 ? "\nWszystko OK" : `\n${failures} test(ów) nie przeszło`);

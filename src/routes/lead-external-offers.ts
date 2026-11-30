@@ -28,7 +28,7 @@ import { touchLead } from "../lib/sales-leads.js";
 import { liveLead } from "../lib/lead-projects.js";
 import { zonedNow } from "../lib/tz.js";
 import { ambiguousAmountError } from "../lib/money.js";
-import { isRealDate, MAX_CONTRACT_MONTHS, MAX_MONTHLY_NET } from "../lib/term-limits.js";
+import { isRealDate, MAX_CONTRACT_MONTHS, MAX_MONTHLY_NET, MAX_SETUP_NET } from "../lib/term-limits.js";
 import {
   externalOfferById,
   externalOfferJson,
@@ -41,8 +41,6 @@ import { chosenLeadOfferInfo, chosenOfferSignature, syncLeadEstimateFromOffers }
 
 const app = new Hono();
 
-/** Kwota jednorazowa (wdrożenie) — sufit „literówki”, nie biznesu. */
-const MAX_SETUP_NET = 10_000_000;
 const MAX_NUMBER_LEN = 60;
 const MAX_DESCRIPTION_LEN = 500;
 const FIELD = "vtools_offer";

@@ -17,6 +17,7 @@
  * Sprząta HARD: obiekty i wydarzenia z prefiksem ZZ-ROUTE, dotknięte wpisy geo_cache
  * i ustawienia `company.*` wracają do stanu sprzed testu.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { inArray, like } from "drizzle-orm";
 import { db, schema } from "../src/db/index.js";

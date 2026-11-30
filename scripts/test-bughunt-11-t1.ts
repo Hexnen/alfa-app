@@ -13,6 +13,7 @@
  * ∪ przełączniki (montaż kamer → kamery, wideo recepcja, grupa interwencyjna) ∪ dopisane chipy; kamery z liczbą
  * z pola „Ilość kamer” (puste → liczba z kartoteki). `monthlyGi`/`monthlyOfi` tylko, gdy formularz pokazuje pole.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { eq } from "drizzle-orm";
 import { db, schema } from "../src/db/index.js";

@@ -2,6 +2,7 @@
  * Szybki test generatora wystąpień serii kalendarza.
  * Uruchomienie: npx tsx scripts/test-recurrence.ts
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import {
   expandOccurrences,
   MAX_OCCURRENCES,

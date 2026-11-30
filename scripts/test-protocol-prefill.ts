@@ -18,6 +18,7 @@
  * Dane testowe: prefiks ZZ-PREFILL (kontrahent, obiekty, cenniki, technik, realizacje),
  * daty w 2029-09 — poza danymi produkcyjnymi. Sprząta po sobie HARD, także przy błędzie.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { and, asc, eq, inArray, like } from "drizzle-orm";
 import { db, schema } from "../src/db/index.js";

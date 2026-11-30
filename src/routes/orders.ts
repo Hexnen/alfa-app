@@ -1300,7 +1300,7 @@ app.put("/:id{[0-9]+}", async (c) => {
           {
             success: false,
             error: personAtSource
-              ? "Zlecenie ma płatnika z kartoteki kontrahentów — najpierw odepnij kontrahenta osobnym zapisem, potem oznacz płatnika jako osobę prywatną"
+              ? "Zlecenie ma płatnika z kartoteki kontrahentów — osobą prywatną (bez NIP-u) może być tylko zlecenie bez kontrahenta, a kontrahenta nie da się odpiąć edycją zlecenia"
               : "To zlecenie firmy — NIP płatnika jest wymagany (osobą prywatną może być tylko zlecenie przyjęte jako zgłoszenie osoby prywatnej)",
             code: "PAYER_NIP_REQUIRED",
           },
@@ -1334,6 +1334,47 @@ app.put("/:id{[0-9]+}", async (c) => {
           `Kontrahenta z NIP-em ${f.payerNip} nie ma w kartotece — dodaj go w Kontrahentach i zapisz zlecenie ponownie, wtedy zostanie podpięty`
         );
       }
+    }
+  }
+
+  /*
+   * R4 (retest 2026-11-30 runda 2, domknięcie): zlecenie z podpiętym kontrahentem albo obiektem NIE daje się od nich
+   * odpiąć przez `null` w PUT — odpięcie zostawiało kartotekę `pending` (z formularza publicznego) jako sierotę, a UI
+   * takiej akcji nie ma (dialog edycji odsyła te same id). Przepięcie na INNEGO kontrahenta/obiekt zostaje (API,
+   * spójność płatnik = właściciel obiektu pilnuje L1 niżej); podpięcie zlecenia bez kartoteki — też (uzupełnienie NIP-u).
+   */
+  {
+    const f = fields as Record<string, unknown>;
+    const unlinkPayer = "payerContractorId" in f && f.payerContractorId == null && cur.payerContractorId != null;
+    const unlinkObject = "objectId" in f && f.objectId == null && cur.objectId != null;
+    if (unlinkPayer || unlinkObject) {
+      const what = unlinkPayer && unlinkObject ? "kontrahenta i obiektu" : unlinkPayer ? "kontrahenta (płatnika)" : "obiektu";
+      return c.json(
+        {
+          success: false,
+          error: `Zlecenia nie można odpiąć od ${what} z kartoteki — można je przepiąć na inny wpis kartoteki albo usunąć zlecenie`,
+          code: "ORDER_UNLINK_FORBIDDEN",
+        },
+        409
+      );
+    }
+  }
+
+  /*
+   * Migracja 0128 (D2/D4): wdrożenie i „sam montaż”. Kwota abonamentu ≥ 0,01 zł wygrywa z „bez abonamentu” (jak przy
+   * przyjęciu i w arkuszu wygranej) — wpisanie abonamentu zdejmuje oznaczenie; wyczyszczona kwota wdrożenia czyści opis.
+   */
+  {
+    const f = fields as Record<string, unknown>;
+    const monthlyAfter = ("monthlyAmount" in f ? f.monthlyAmount : cur.monthlyAmount) as number | null | undefined;
+    const noSubAfter = ("noSubscription" in f ? f.noSubscription : cur.noSubscription) === true;
+    if (noSubAfter && Number(monthlyAfter) >= 0.01) {
+      f.noSubscription = false;
+      if (!cur.noSubscription) delete f.noSubscription;
+    }
+    if ("setupAmount" in f && !f.setupAmount) {
+      f.setupAmount = null;
+      f.setupNote = null;
     }
   }
 

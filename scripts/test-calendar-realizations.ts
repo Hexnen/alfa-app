@@ -14,6 +14,7 @@
  * Sprząta po sobie HARD (events + assignees + activity_log + realizacje + protokoły + ustawienia
  * calendar.* dodane przez test), także przy błędzie.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { and, eq, inArray, like, sql } from "drizzle-orm";
 import { db, schema } from "../src/db/index.js";
 import {

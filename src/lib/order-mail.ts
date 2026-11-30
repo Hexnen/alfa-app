@@ -218,6 +218,23 @@ function servicePeriodLine(p: MailServicePeriod): string {
   return head;
 }
 
+/**
+ * Migracja 0128 (D2): wdrożenie jednorazowo — „12 500,00 zł netto (wg oferty VT/2026/0012)”. Pusta kwota → null
+ * (stare zlecenia trzymają linię „Wdrożenie wg oferty …” w uwagach — mail pokazuje ją tam, jak dotąd).
+ */
+function setupValue(order: OrderMailInput): string | null {
+  const value = money(order.setupAmount);
+  if (!value) return null;
+  const note = text(order.setupNote);
+  return `${value} netto${note ? ` (${note})` : ""}`;
+}
+
+/** Migracja 0128 (D4): zlecenie jawnie „sam montaż / jednorazowo — bez abonamentu” (bez kwoty abonamentu). */
+function isNoSubscription(order: OrderMailInput): boolean {
+  return order.noSubscription === true && !money(order.monthlyAmount);
+}
+const NO_SUBSCRIPTION_LABEL = "bez abonamentu — sam montaż / jednorazowo";
+
 /** Kwota z okresem: „1 200,00 zł netto/mies. × 24 mies.”. */
 function amountPerMonths(amount: unknown, months: unknown): string | null {
   const value = money(amount);
@@ -343,7 +360,7 @@ function rowHtml(row: Row, showEmpty = false): string {
   return `
               <tr>
                 <td style="padding:6px 0;border-bottom:1px solid #edf1f5;font-size:13px;width:42%;vertical-align:top;">${inkHtml(esc(row.label), GREY, "font-size:13px;")}</td>
-                <td style="padding:6px 0;border-bottom:1px solid #edf1f5;font-size:13px;vertical-align:top;">${value}</td>
+                <td style="padding:6px 0;border-bottom:1px solid #edf1f5;font-size:13px;vertical-align:top;word-break:break-word;overflow-wrap:anywhere;">${value}</td>
               </tr>`;
 }
 
@@ -467,8 +484,10 @@ export function wrapMailShell(params: {
   <tr>
     <td align="center" ${cellBg(PAPER, "padding:24px 12px;")}>
       <!-- width JAKO ATRYBUT: Word ignoruje max-width, więc bez tego mail
-           rozjeżdża się na całą szerokość okna Outlooka. -->
-      <table ${TABLE_ATTRS} width="640" ${cellBg(WHITE, `width:640px;max-width:640px;border-collapse:collapse;font-family:${FONT};`)}>
+           rozjeżdża się na całą szerokość okna Outlooka. W stylu 100% + max-width
+           („fluid hybrid”, retest runda 3 — S5): na telefonie bez autoskalowania
+           mail zwęża się do ekranu zamiast przewijać się w poziomie. -->
+      <table ${TABLE_ATTRS} width="640" ${cellBg(WHITE, `width:100%;max-width:640px;border-collapse:collapse;font-family:${FONT};`)}>
 
         <!-- Pasek nagłówka -->
         <tr>
@@ -615,8 +634,12 @@ function collect(order: OrderMailInput): MailContent {
   const termsRows: Row[] = [
     { label: "Płatnik", value: text(order.payerName) },
     { label: "NIP", value: text(order.payerNip) },
-    { label: "Abonament", value: amountPerMonths(order.monthlyAmount, order.contractLengthMonths) },
+    {
+      label: "Abonament",
+      value: isNoSubscription(order) ? NO_SUBSCRIPTION_LABEL : amountPerMonths(order.monthlyAmount, order.contractLengthMonths),
+    },
     { label: "Dzierżawa", value: amountPerMonths(order.rentalAmount, order.rentalLengthMonths) },
+    { label: "Wdrożenie jednorazowo", value: setupValue(order) },
     { label: "Wystawca faktury", value: text(order.invoiceIssuer) },
     { label: "E-mail do faktur", value: text(order.payerInvoiceEmail) },
   ];
@@ -792,23 +815,25 @@ function months(value: unknown): string | null {
 }
 
 /**
- * Wartość łączna umowy: abonament × długość umowy + dzierżawa × długość dzierżawy.
- * Składnik wchodzi do sumy tylko wtedy, gdy ZNAMY i kwotę, i liczbę miesięcy —
- * inaczej „suma” kłamałaby o zakresie, którego nie obejmuje.
+ * Wartość łączna umowy: abonament × długość umowy + dzierżawa × długość dzierżawy + wdrożenie jednorazowo
+ * (migracja 0128). Składnik miesięczny wchodzi do sumy tylko wtedy, gdy ZNAMY i kwotę, i liczbę miesięcy —
+ * inaczej „suma” kłamałaby o zakresie, którego nie obejmuje. Opis w nawiasie mówi, CO weszło do sumy.
  */
 function totalValue(order: OrderMailInput): string | null {
-  const parts: number[] = [];
-  const add = (amount: unknown, len: unknown) => {
-    const a = typeof amount === "number" && Number.isFinite(amount) ? amount : null;
+  const parts: { value: number; label: string }[] = [];
+  const add = (amount: unknown, len: unknown, label: string) => {
+    const a = typeof amount === "number" && Number.isFinite(amount) && amount > 0 ? amount : null;
     const m = count(len);
-    if (a !== null && m !== null && m > 0) parts.push(a * m);
+    if (a !== null && m !== null && m > 0) parts.push({ value: a * m, label: `${label} × ${m} mies.` });
   };
-  add(order.monthlyAmount, order.contractLengthMonths);
-  add(order.rentalAmount, order.rentalLengthMonths);
+  add(order.monthlyAmount, order.contractLengthMonths, "abonament");
+  add(order.rentalAmount, order.rentalLengthMonths, "dzierżawa");
+  const setup = typeof order.setupAmount === "number" && Number.isFinite(order.setupAmount) && order.setupAmount > 0 ? order.setupAmount : null;
+  if (setup !== null) parts.push({ value: setup, label: "wdrożenie jednorazowo" });
   if (parts.length === 0) return null;
-  const sum = parts.reduce((acc, v) => acc + v, 0);
+  const sum = parts.reduce((acc, p) => acc + p.value, 0);
   const formatted = money(sum);
-  return formatted ? `${formatted} netto (${parts.length === 2 ? "abonament + dzierżawa" : "za cały okres"})` : null;
+  return formatted ? `${formatted} netto (${parts.map((p) => p.label).join(" + ")})` : null;
 }
 
 /** Wszystkie sekcje zlecenia — kolejność i grupowanie jak w schemacie `orders`. */
@@ -892,6 +917,8 @@ function collectInternal(order: OrderMailInput, base: string, amountPlaceholder?
         { label: "Liczba kamer", value: pieces(order.cameraCount) },
         { label: "Liczba megafonów", value: pieces(order.megaphoneCount) },
         { label: "Numer oferty Vtools", value: text(order.vtoolsOfferNumber) },
+        // Migracja 0128 (D4): „sam montaż” widoczny wprost, nie tylko jako pusty abonament.
+        { label: "Sam montaż (bez abonamentu)", value: yesNo(isNoSubscription(order)) },
         { label: "Internet w ramach usługi", value: yesNo(order.internetIncluded) },
         { label: "Grupa interwencyjna", value: yesNo(order.interventionGroup) },
         { label: "Wideo recepcja", value: yesNo(order.videoReception) },
@@ -902,12 +929,19 @@ function collectInternal(order: OrderMailInput, base: string, amountPlaceholder?
       rows: [
         {
           label: "Abonament netto/mies.",
-          value: amount(order.monthlyAmount),
+          value: isNoSubscription(order) ? NO_SUBSCRIPTION_LABEL : amount(order.monthlyAmount),
         },
         { label: "Długość umowy", value: months(order.contractLengthMonths) },
         { label: "Dzierżawa netto/mies.", value: amount(order.rentalAmount) },
         { label: "Długość dzierżawy", value: months(order.rentalLengthMonths) },
-        { label: "Wartość łączna", value: totalValue(order) ?? (amountPlaceholder && !money(order.monthlyAmount) && !money(order.rentalAmount) ? amountPlaceholder : null) },
+        // Migracja 0128 (D2): wdrożenie jako pole zlecenia (zgłoszenie od klienta: „do ustalenia”).
+        { label: "Wdrożenie jednorazowo", value: setupValue(order) ?? amountPlaceholder ?? null },
+        {
+          label: "Wartość łączna",
+          value:
+            totalValue(order) ??
+            (amountPlaceholder && !money(order.monthlyAmount) && !money(order.rentalAmount) && !money(order.setupAmount) ? amountPlaceholder : null),
+        },
       ],
     },
     {

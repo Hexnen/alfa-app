@@ -19,6 +19,7 @@
  *
  * Nie ma tu frameworka testowego — to konwencja z pozostałych scripts/test-*.ts.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { db, schema } from "../src/db/index.js";
 import { eq, inArray, like } from "drizzle-orm";
 import analyticsApp from "../src/routes/analytics.js";

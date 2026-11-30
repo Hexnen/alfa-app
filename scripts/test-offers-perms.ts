@@ -13,6 +13,7 @@
  *
  * Kasuje konta i sesje HARD, także przy błędzie.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { db, schema } from "../src/db/index.js";
 import { and, eq, like } from "drizzle-orm";
 import { createSession, SESSION_COOKIE } from "../src/lib/auth/sessions.js";

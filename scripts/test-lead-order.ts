@@ -24,6 +24,7 @@
  * Sprząta po sobie HARD (zlecenia, oferty, szanse, kontakty, obiekty, kontrahenci,
  * handlowcy, konta, dziennik), także przy błędzie.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { and, eq, inArray, like, or } from "drizzle-orm";
 import { db, schema } from "../src/db/index.js";
@@ -32,12 +33,16 @@ import contactsRoutes from "../src/routes/contacts.js";
 import ordersRoutes from "../src/routes/orders.js";
 import offersRoutes from "../src/routes/offers.js";
 import publicRoutes from "../src/routes/public.js";
+import { ensurePublicFormController } from "./lib/public-form-controller.js";
 import { issueFormToken } from "../src/lib/public-intake-guard.js";
 import { tabPermissionGuard } from "../src/middleware/auth.js";
 import { validateNIP } from "../src/utils/nip.js";
 import { syncObjectServiceFlags } from "../src/lib/object-services.js";
 import type { PermissionMap } from "../src/lib/auth/permissions.js";
 import type { User } from "../src/db/schema.js";
+
+// Retest runda 3 (S1): formularz publiczny wymaga jawnie wybranego administratora danych (inaczej 503).
+ensurePublicFormController();
 
 let failures = 0;
 function ok(label: string, cond: boolean, extra?: unknown) {
@@ -790,6 +795,7 @@ try {
 
     type FormPrefill = {
       monthlyAmount: string; contractLengthMonths: string; cameraCount: string; notes: string; vtoolsOfferNumber: string;
+      setupAmount?: string; setupNote?: string;
       serviceStartDate: string; objectInstallationType: string; requesterName: string; payerInvoiceEmail: string;
       offer: { id: number; source: string; label: string } | null; win: { possible: boolean; reason: string | null };
       objectServices: { service: string; startDate: string; cameraCount?: number | null }[];
@@ -797,7 +803,9 @@ try {
     const fp = dataOf<FormPrefill>(await S("GET", `/leads/${fLead.id}/order-prefill`));
     ok("A5: prefill — abonament z wybranej oferty V-Tools, nie szacunek szansy", fp.monthlyAmount === "1850.5", fp);
     ok("A5: prefill — numer V-Tools wybranej oferty", fp.vtoolsOfferNumber === "VT/2026/11/0457", fp.vtoolsOfferNumber);
-    ok("A5: prefill — linia „Wdrożenie wg oferty …” w uwagach", /Wdrożenie wg oferty V-Tools.*0457: 12 500,00 zł netto/.test(fp.notes), fp.notes);
+    // Migracja 0128 (D2): wdrożenie z oferty w POLU formularza, uwagi bez linii „Wdrożenie wg oferty …”.
+    ok("A5/D2: prefill — wdrożenie 12500 w polu (z opisem oferty), bez linii w uwagach",
+      fp.setupAmount === "12500" && /0457/.test(fp.setupNote ?? "") && !/Wdrożenie wg oferty/.test(fp.notes), { setup: fp.setupAmount, note: fp.setupNote, notes: fp.notes });
     ok("A5: prefill — długość umowy i kamery z oferty", fp.contractLengthMonths === "36" && fp.cameraCount === "8", fp);
     ok("A5: prefill — wybrana oferta opisana (V-Tools, id ujemne)", fp.offer?.source === "vtools" && fp.offer.id === -extNew.id, fp.offer);
     ok("A4: prefill — wysłanie formularza może zamknąć szansę (win.possible)", fp.win?.possible === true, fp.win);
@@ -833,6 +841,7 @@ try {
       contractLengthMonths: 36,
       rentalAmount: null,
       rentalLengthMonths: null,
+      setupAmount: Number(fp.setupAmount),
       invoiceIssuer: "ALFA GROUP SP Z O.O.",
       serviceStartDate: fp.serviceStartDate || new Date().toISOString().slice(0, 10),
       installationStartDate: "",
@@ -846,8 +855,9 @@ try {
     const fo = fl.orderId != null ? db.select().from(schema.orders).where(eq(schema.orders.id, fl.orderId)).get() : undefined;
     ok("A4: zlecenie niesie pola formularza (megafony, internet, nr V-Tools)",
       fo?.megaphoneCount === 2 && fo?.internetIncluded === true && fo?.vtoolsOfferNumber === "VT/2026/11/0457", fo);
-    ok("A4: kwota z oferty, linia wdrożenia raz w uwagach",
-      fo?.monthlyAmount === 1850.5 && ((fo?.notes ?? "").match(/Wdrożenie wg oferty/g) ?? []).length === 1, { m: fo?.monthlyAmount, notes: fo?.notes });
+    ok("A4/D2: kwota z oferty, wdrożenie 12500 w polu zlecenia (z opisem), uwagi bez dubla",
+      fo?.monthlyAmount === 1850.5 && fo?.setupAmount === 12500 && /0457/.test(fo?.setupNote ?? "") && !/Wdrożenie wg oferty/.test(fo?.notes ?? ""),
+      { m: fo?.monthlyAmount, s: fo?.setupAmount, sn: fo?.setupNote, notes: fo?.notes });
     const eNew = db.select().from(schema.leadExternalOffers).where(eq(schema.leadExternalOffers.id, extNew.id)).get();
     const eOld = db.select().from(schema.leadExternalOffers).where(eq(schema.leadExternalOffers.id, extOld.id)).get();
     ok("A4: wybrana oferta V-Tools zaakceptowana, druga zamknięta (ta sama logika co wygrana)", eNew?.status === "accepted" && eOld?.status === "rejected", { eNew: eNew?.status, eOld: eOld?.status });

@@ -5,6 +5,7 @@
  * Telefony PL w różnych zapisach i linki do map → kafle „Zadzwoń”/„Nawiguj”
  * w panelu technika i na stronie linku `/u/:token`. Czysta funkcja, bez sieci.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import {
   extractMaps,
   extractNoteActions,

@@ -16,6 +16,7 @@
  *   • ścieżka BEZ rozszerzenia (trasa SPA) → 200 z `index.html`,
  *   • `..` w adresie nie wychodzi poza katalog frontu.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

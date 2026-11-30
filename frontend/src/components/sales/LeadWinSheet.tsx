@@ -96,6 +96,7 @@ import {
   AMOUNT_RULES,
   COUNT_RULES,
   MONTHS_RULES,
+  SETUP_AMOUNT_RULES,
   numberFieldError,
   numberToField,
   parseDecimalFieldValue,
@@ -155,6 +156,7 @@ const FIELD_LABEL: Partial<Record<Key, string>> = {
   contractLengthMonths: "Długość umowy (mies.)",
   rentalAmount: "Dzierżawa (zł/mies.)",
   rentalLengthMonths: "Okres dzierżawy (mies.)",
+  setupAmount: "Wdrożenie / montaż jednorazowo (zł netto)",
   invoiceIssuer: "Wystawca faktury",
   serviceStartDate: "Start usług",
   installationStartDate: "Start montażu",
@@ -201,6 +203,7 @@ const NUM_RULES: Partial<Record<Key, DecimalRules>> = {
   monthlyOfi: AMOUNT_RULES,
   cameraCount: COUNT_RULES,
   contractLengthMonths: MONTHS_RULES,
+  setupAmount: SETUP_AMOUNT_RULES,
 };
 const numRules = (k: Key): DecimalRules => NUM_RULES[k] ?? { min: 0, empty: "null" };
 
@@ -1620,9 +1623,14 @@ export function LeadWinSheet({
             icon={FileText}
             title="Dzierżawa i uwagi"
             summary={
-              values.rentalAmount
-                ? `dzierżawa ${formatCurrency(values.rentalAmount)}/mies.${values.rentalLengthMonths ? ` · ${values.rentalLengthMonths} mies.` : ""}`
-                : groupSummary(["notes"]) || "brak"
+              [
+                values.rentalAmount
+                  ? `dzierżawa ${formatCurrency(values.rentalAmount)}/mies.${values.rentalLengthMonths ? ` · ${values.rentalLengthMonths} mies.` : ""}`
+                  : null,
+                values.setupAmount ? `wdrożenie ${formatCurrency(values.setupAmount)}` : null,
+              ]
+                .filter(Boolean)
+                .join(" · ") || groupSummary(["notes"]) || "brak"
             }
             open={!!openGroups.extra}
             onToggle={() => toggle("extra")}
@@ -1630,6 +1638,14 @@ export function LeadWinSheet({
             <div className="grid gap-3 sm:grid-cols-2">
               {termNum("rentalAmount", values.rentalAmount != null ? `${formatCurrency(values.rentalAmount)}/mies.` : "—", { decimal: true })}
               {termNum("rentalLengthMonths", values.rentalLengthMonths ? `${values.rentalLengthMonths} mies.` : "—")}
+              {/* Migracja 0128 (D2): wdrożenie z oferty trafia do POLA zlecenia (nie do uwag) — handlowiec może je poprawić. */}
+              {num("setupAmount", {
+                decimal: true,
+                hint:
+                  values.setupNote && values.setupAmount != null && !touched.has("setupAmount")
+                    ? `${values.setupNote.charAt(0).toUpperCase()}${values.setupNote.slice(1)} — kwota jednorazowa, osobno od abonamentu.`
+                    : "Kwota jednorazowa — osobno od abonamentu (puste = brak).",
+              })}
               {text("contactEmail", { type: "email", inputMode: "email" })}
               <div className="sm:col-span-2">
                 <WinField {...fp("notes")}>

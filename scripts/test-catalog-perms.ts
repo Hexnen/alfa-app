@@ -14,6 +14,7 @@
  *   • GET /calendar/pick/contacts|protocols|quotes|realizations — bramka działu, wąskie pola;
  *   • /technicians — zapis wyłącznie z `technical/technicy` (S1).
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { eq, inArray, like } from "drizzle-orm";
 import { db, schema } from "../src/db/index.js";

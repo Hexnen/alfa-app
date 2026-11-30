@@ -13,6 +13,7 @@
  *
  * Sprząta po sobie (projekty, obiekt, szansa, prośba, użytkownik tymczasowy), także przy błędzie.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { eq, like } from "drizzle-orm";
 import { readFileSync } from "node:fs";

@@ -6,6 +6,7 @@
  * Zakres: reguła województwa, reguła 100 km dla techników bez województw, „bez obszaru”,
  * nieznane województwo obiektu, granica promienia, sortowanie po dystansie, formatowanie.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import {
   TECHNICIAN_RANGE_KM,
   TRAVEL_FALLBACK_KMH,

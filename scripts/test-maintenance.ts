@@ -26,6 +26,7 @@
  *     i jedna kopia naraz, #7 błąd po commicie podmiany ≠ „bez zmian”, #8 designer
  *     ładuje bramę maintenance.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import Database from "better-sqlite3";
 import { cpSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";

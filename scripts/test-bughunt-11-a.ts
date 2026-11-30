@@ -5,6 +5,7 @@
  *
  *   MF_OFFLINE=1 npx tsx scripts/test-on-copy.ts scripts/test-bughunt-11-a.ts
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { and, eq, inArray, like, or } from "drizzle-orm";
 import { db, schema } from "../src/db/index.js";

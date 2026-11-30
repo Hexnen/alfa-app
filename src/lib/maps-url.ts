@@ -373,12 +373,17 @@ const GOOGLE_MAPS_TLDS = new Set([
   "co.za", "co.il", "ae", "com.sa", "co.kr", "com.hk", "com.sg", "com.tw",
 ]);
 
-/** `52.2297, 21.0122` · `52.2297 21.0122` · `52,2297 21,0122` · `52,2297; 21,0122` → punkt (z zakresem). */
+/**
+ * `52.2297, 21.0122` · `52.2297 21.0122` · `52,2297 21,0122` · `52,2297; 21,0122` · `52,2297, 21,0122` → punkt (z zakresem).
+ * Retest runda 3 (S3): popularny polski zapis „52,2297, 21,0122” (przecinek dziesiętny I przecinek-separator) —
+ * jednoznaczny tylko, gdy OBIE liczby mają część dziesiętną, więc tylko wtedy go przyjmujemy.
+ */
 export function coordsFromText(raw: string): { lat: number; lng: number } | null {
   const t = (raw ?? "").trim();
   const dot = /^(-?\d{1,3}(?:\.\d+)?)\s*[,;\s]\s*(-?\d{1,3}(?:\.\d+)?)$/.exec(t);
   const comma = dot ? null : /^(-?\d{1,3}(?:,\d+)?)\s*[;\s]\s*(-?\d{1,3}(?:,\d+)?)$/.exec(t);
-  const m = dot ?? comma;
+  const commaComma = dot || comma ? null : /^(-?\d{1,3},\d+)\s*,\s*(-?\d{1,3},\d+)$/.exec(t);
+  const m = dot ?? comma ?? commaComma;
   if (!m) return null;
   const lat = Number(m[1].replace(",", "."));
   const lng = Number(m[2].replace(",", "."));
@@ -419,7 +424,9 @@ export function publicLocationUrl(raw: string): string | null {
   else if (host === "goo.gl") ok = /^\/maps\/[^/]+/.test(path);
   else {
     const g = /^(?:(www|maps)\.)?google\.([a-z.]+)$/.exec(host);
-    if (g && GOOGLE_MAPS_TLDS.has(g[2]) && !/^\/url(\/|$)/.test(path)) {
+    // Retest runda 3 (S3): `/maps/d/…` to „Moje Mapy” — mapy dowolnego użytkownika Google z dowolnym opisem i
+    // linkami (phishing na google.com), a nie wskazanie miejsca. Odrzucamy.
+    if (g && GOOGLE_MAPS_TLDS.has(g[2]) && !/^\/url(\/|$)/.test(path) && !/^\/maps\/d(\/|$)/.test(path)) {
       const mapsPath = /^\/maps(\/|$)/.test(path);
       ok = g[1] === "maps" ? mapsPath || path === "/" : mapsPath;
     }

@@ -27,6 +27,8 @@ import { logActivity, type ActivityUser } from "./activity-log.js";
 import { getCompanyConfig } from "./company-config.js";
 import { backupCurrent } from "./db-backup.js";
 import { isIntegerUnit } from "../routes/warehouse.js";
+import { billingRuleError } from "./offer-item-billing.js";
+import type { OfferItemBilling, OfferItemKind } from "../db/schema.js";
 import {
   SERVICE_CATEGORIES,
   SERVICE_SYSTEMS,
@@ -161,6 +163,9 @@ function enumChecks(data: SeedData) {
       const w = `Pakiet „${p.name}”, pozycja ${i + 1}`;
       enumCheck(OFFER_ITEM_KINDS, it.kind, `${w} — rodzaj`);
       enumCheck(OFFER_ITEM_BILLINGS, it.billing, `${w} — rozliczenie`);
+      // Rozliczenie wynika z rodzaju (Sprzęt/Robocizna jednorazowo, Abonament miesięcznie).
+      const ruleErr = billingRuleError(it.kind as OfferItemKind, it.billing as OfferItemBilling, `${w}: `);
+      if (ruleErr) throw new SeedError(ruleErr);
       enumCheck(OFFER_QTY_ROUNDINGS, it.qtyRound, `${w} — zaokrąglenie`);
     });
   }

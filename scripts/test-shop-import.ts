@@ -11,6 +11,7 @@
  * Reszta to strony syntetyczne: parser ogólny, heurystyka logowania,
  * windows-1250, absolutyzacja adresów przy `<base href=".">` i stub eltroxa.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import fs from "node:fs";
 import path from "node:path";
 import {

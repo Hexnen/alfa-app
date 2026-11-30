@@ -19,6 +19,7 @@
  *
  * Tylko na KOPII bazy (test-on-copy) — fikstur nie sprząta.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import vm from "node:vm";
 import { readFileSync } from "node:fs";
 import { Hono } from "hono";

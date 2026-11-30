@@ -13,6 +13,7 @@
  *
  * Sprząta po sobie HARD (prefiks __OF_TEST__), także przy błędzie.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { db, schema } from "../src/db/index.js";
 import { and, eq, like, inArray } from "drizzle-orm";
@@ -2289,6 +2290,77 @@ try {
 
       for (const id of survivors) db.update(schema.offers).set({ notes: `${PREFIX} T1/T2` }).where(eq(schema.offers.id, id)).run();
     }
+  }
+
+  // --- RB: rozliczenie wynika z rodzaju (docs/PAKIETY-ROZLICZENIE-2026-11-30.md) ---
+  {
+    const o = await call("POST", "/offers", {
+      date: "2026-08-10", site: PREFIX, notes: `${PREFIX} RB`, contractorId: contractor.id,
+      clientName: `${PREFIX} Klient`, clientNip: "1111111111",
+    });
+    const oid = o.data.id as number;
+    const sec = await call("POST", `/offers/${oid}/sections`, { title: "RB" });
+    const sid = sec.data.sections[0].id as number;
+    const add = (b: Record<string, unknown>) => call("POST", `/offers/${oid}/items`, { sectionId: sid, source: "manual", qty: 1, unitPrice: 100, ...b });
+    const itemOf = (name: string) => db.select().from(schema.offerItems).where(and(eq(schema.offerItems.offerId, oid), eq(schema.offerItems.name, name))).get();
+
+    const bad = await add({ name: "RB montaż mies.", kind: "labour", billing: "monthly" });
+    ok("RB1: POST Robocizna + miesięcznie → 400 z komunikatem o rodzaju", bad.status === 400 && /„Robocizna” rozlicza się zawsze jednorazowo/.test(bad.error ?? "") && !itemOf("RB montaż mies."), bad);
+    const badM = await add({ name: "RB sprzęt mies.", kind: "material", billing: "monthly" });
+    ok("RB2: POST Sprzęt + miesięcznie → 400", badM.status === 400 && !itemOf("RB sprzęt mies."), badM);
+    const badS = await add({ name: "RB abo jedn.", kind: "subscription", billing: "one_time" });
+    ok("RB3: POST Abonament + jednorazowo → 400", badS.status === 400 && /miesięcznie/.test(badS.error ?? ""), badS);
+    await add({ name: "RB abo bez rozl.", kind: "subscription" });
+    ok("RB4: POST Abonament bez rozliczenia → miesięcznie", itemOf("RB abo bez rozl.")?.billing === "monthly", itemOf("RB abo bez rozl."));
+    await add({ name: "RB mies. bez rodzaju", billing: "monthly" });
+    ok("RB5: POST samo „miesięcznie” bez rodzaju → Abonament (nie Sprzęt miesięcznie)", itemOf("RB mies. bez rodzaju")?.kind === "subscription", itemOf("RB mies. bez rodzaju"));
+    await add({ name: "RB inne mies.", kind: "other", billing: "monthly" });
+    await add({ name: "RB inne jedn.", kind: "other", billing: "one_time" });
+    ok("RB6: Inne — wolny wybór (miesięcznie i jednorazowo)", itemOf("RB inne mies.")?.billing === "monthly" && itemOf("RB inne jedn.")?.billing === "one_time");
+
+    await add({ name: "RB robota", kind: "labour" });
+    const rid = itemOf("RB robota")!.id;
+    const toSub = await call("PUT", `/offers/${oid}/items/${rid}`, { kind: "subscription" });
+    ok("RB7: PUT sam rodzaj → Abonament przestawia rozliczenie na miesięcznie", toSub.status === 200 && itemOf("RB robota")?.billing === "monthly" && itemOf("RB robota")?.kind === "subscription", itemOf("RB robota"));
+    const back = await call("PUT", `/offers/${oid}/items/${rid}`, { kind: "material" });
+    ok("RB8: PUT rodzaj → Sprzęt przestawia z powrotem na jednorazowo", back.status === 200 && itemOf("RB robota")?.billing === "one_time", itemOf("RB robota"));
+    const badPut = await call("PUT", `/offers/${oid}/items/${rid}`, { billing: "monthly" });
+    ok("RB9: PUT samo „miesięcznie” na Sprzęcie → 400, bez zmiany", badPut.status === 400 && itemOf("RB robota")?.billing === "one_time", badPut);
+
+    // Pozycja sprzed reguły (Robocizna miesięcznie) — wczytuje się, liczy i edytuje jak dotąd.
+    db.insert(schema.offerItems).values({ offerId: oid, sectionId: sid, position: 99, source: "manual", name: "RB legacy", qty: 1, unitPrice: 50, kind: "labour", billing: "monthly" }).run();
+    const lid = itemOf("RB legacy")!.id;
+    const det = await call("GET", `/offers/${oid}`);
+    ok("RB10: oferta z pozycją sprzed reguły się wczytuje i liczy ją miesięcznie", det.status === 200 && (det.data?.totals?.monthlyPriceNet ?? 0) >= 50, det.data?.totals);
+    const qtyPut = await call("PUT", `/offers/${oid}/items/${lid}`, { qty: 2 });
+    ok("RB11: zmiana ilości pozycji sprzed reguły → 200, rozliczenie bez zmian", qtyPut.status === 200 && itemOf("RB legacy")?.qty === 2 && itemOf("RB legacy")?.billing === "monthly", qtyPut);
+    const fix = await call("PUT", `/offers/${oid}/items/${lid}`, { billing: "one_time" });
+    ok("RB12: poprawa „nietypowego rozliczenia” (jednorazowo) → 200", fix.status === 200 && itemOf("RB legacy")?.billing === "one_time", fix);
+
+    // Pakiety
+    const pkgBad = await call("POST", "/offers/packages", { name: `${PREFIX} RB zły`, mode: "fixed", items: [{ source: "manual", name: "Montaż", kind: "labour", billing: "monthly", qtyBase: 1 }] });
+    ok("RB13: pakiet z „Robocizna, miesięcznie” → 400 z numerem pozycji", pkgBad.status === 400 && /Pozycja 1 \(„Montaż”\): rodzaj „Robocizna”/.test(pkgBad.error ?? ""), pkgBad);
+    const pkg = await call("POST", "/offers/packages", { name: `${PREFIX} RB`, mode: "fixed", items: [
+      { source: "manual", name: "Abo", kind: "subscription", qtyBase: 1 },
+      { source: "manual", name: "Montaż", kind: "labour", qtyBase: 1 },
+    ] });
+    const pkgItems = () => db.select().from(schema.offerPackageItems).where(eq(schema.offerPackageItems.packageId, pkg.data?.id ?? -1)).all();
+    ok("RB14: pakiet bez rozliczenia → z rodzaju (Abonament miesięcznie, Robocizna jednorazowo)",
+      pkg.status === 201 && pkgItems().find((i) => i.name === "Abo")?.billing === "monthly" && pkgItems().find((i) => i.name === "Montaż")?.billing === "one_time", pkgItems());
+    // Pozycja sprzed reguły w pakiecie: zapis całego pakietu (np. zmiana nazwy) jej nie blokuje.
+    db.update(schema.offerPackageItems).set({ billing: "monthly" }).where(and(eq(schema.offerPackageItems.packageId, pkg.data.id), eq(schema.offerPackageItems.name, "Montaż"))).run();
+    const keepItems = pkgItems().map((i) => ({ source: i.source, name: i.name, kind: i.kind, billing: i.billing, qtyBase: i.qtyBase }));
+    const putKeep = await call("PUT", `/offers/packages/${pkg.data.id}`, { name: `${PREFIX} RB 2`, mode: "fixed", items: keepItems });
+    ok("RB15: PUT pakietu z niezmienioną pozycją sprzed reguły → 200 (dane zostają)", putKeep.status === 200 && pkgItems().find((i) => i.name === "Montaż")?.billing === "monthly", putKeep);
+    const putNew = await call("PUT", `/offers/packages/${pkg.data.id}`, { name: `${PREFIX} RB 2`, mode: "fixed", items: [...keepItems, { source: "manual", name: "Nowa robota", kind: "labour", billing: "monthly", qtyBase: 1 }] });
+    ok("RB16: PUT pakietu z NOWĄ pozycją „Robocizna, miesięcznie” → 400", putNew.status === 400 && /Pozycja 3/.test(putNew.error ?? ""), putNew);
+    const putFix = await call("PUT", `/offers/packages/${pkg.data.id}`, { name: `${PREFIX} RB 2`, mode: "fixed", items: keepItems.map((i) => (i.name === "Montaż" ? { ...i, billing: "one_time" } : i)) });
+    ok("RB17: poprawa pozycji sprzed reguły w pakiecie → 200, jednorazowo", putFix.status === 200 && pkgItems().find((i) => i.name === "Montaż")?.billing === "one_time", putFix);
+
+    // Front: rozliczenie wymuszone = tekst, podpisy poniżej xl.
+    const pe = readFileSync("frontend/src/components/offers/PackageEditor.tsx", "utf8");
+    ok("RB18 front: edytor pakietu — wybór rozliczenia tylko dla „Inne”, podpisy „Rodzaj”/„Rozliczenie” poniżej xl, ostrzeżenie „nietypowe”",
+      /forcedBilling\(rKind\) === null \?/.test(pe) && /xl:hidden">Rodzaj</.test(pe) && /xl:hidden">Rozliczenie</.test(pe) && /package-item-billing-mismatch/.test(pe));
   }
 } finally {
   cleanup();

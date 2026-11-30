@@ -100,12 +100,24 @@ export function parseCoords(raw: string): LatLng | null {
  * formularze wewnętrzne bez zmian zachowania.
  */
 export function commaDecimalCoords(raw: string): string | null {
-  const m = /^(-?\d{1,3}(?:,\d+)?)\s*[;\s]\s*(-?\d{1,3}(?:,\d+)?)$/.exec((raw ?? "").trim());
+  const t = (raw ?? "").trim();
+  // Retest runda 3 (S3): także „52,2297, 21,0122” (obie liczby z częścią dziesiętną — inaczej niejednoznaczne).
+  const m =
+    /^(-?\d{1,3}(?:,\d+)?)\s*[;\s]\s*(-?\d{1,3}(?:,\d+)?)$/.exec(t) ??
+    /^(-?\d{1,3},\d+)\s*,\s*(-?\d{1,3},\d+)$/.exec(t);
   if (!m) return null;
   const lat = Number(m[1].replace(",", "."));
   const lng = Number(m[2].replace(",", "."));
   if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
   return `${lat}, ${lng}`;
+}
+
+/**
+ * Retest runda 3 (S3): punkt poza (przybliżonym) prostokątem Polski — formularz publiczny podpowiada wtedy, że
+ * kolejność współrzędnych mogła się zamienić (np. „21,0122, 52,2297” = pinezka w Somalii). Tylko ostrzeżenie.
+ */
+export function outsidePoland(p: LatLng): boolean {
+  return !(p.lat >= 48.9 && p.lat <= 55.1 && p.lng >= 14 && p.lng <= 24.2);
 }
 
 /**

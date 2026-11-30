@@ -12,6 +12,7 @@
  * Pliki lądują w <katalog bazy>/attachments/manuals/<id> — na kopii to katalog tymczasowy.
  * Sprząta po sobie HARD (manuale + fikstury magazynu/usług + activity_log + katalogi), także przy błędzie.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { existsSync } from "node:fs";
 import { join } from "node:path";

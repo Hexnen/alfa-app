@@ -12,6 +12,7 @@
  * do mail_log przy wyłączonej wysyłce (sendMail nie łączy się z siecią) i budowę
  * wiadomości testowej. Sprząta po sobie (usuwa klucze mail.* i swoje wiersze mail_log).
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { resolve } from "path";
 
 const dbPath = process.env.ALFA_DB_PATH ?? "";

@@ -7,6 +7,7 @@
  * Nagłówki porównujemy teraz bez względu na wielkość liter i nadmiarowe spacje.
  * Gdy plik eksportu leży w katalogu repo, test sprawdza też jego liczbę obiektów (617).
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";

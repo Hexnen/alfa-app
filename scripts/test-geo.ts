@@ -14,6 +14,7 @@
  * Sprząta po sobie HARD: wpisy geo_cache założone przez test (klucze zapamiętane w toku),
  * testowy obiekt (prefiks ZZ-GEO) i ustawienia `company.*` wracają do stanu sprzed testu.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { eq, inArray, like, sql } from "drizzle-orm";
 import { db, schema } from "../src/db/index.js";
 import {

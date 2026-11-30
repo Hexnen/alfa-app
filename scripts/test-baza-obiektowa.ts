@@ -8,6 +8,7 @@
  * „nip”, dla której znamy kontrahenta, ma mieć obiekt i dowiązaną pozycję rejestru CMA,
  * a żadne hasło z rejestru nie ma prawa wylądować w notatce obiektu.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";

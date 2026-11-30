@@ -12,6 +12,7 @@
  * Sprząta po sobie HARD (wszystko z prefiksem __WHP_TEST__), także przy błędzie.
  * Globalny narzut jest przywracany do wartości sprzed testu.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { db, schema } from "../src/db/index.js";
 import { and, eq, like, inArray } from "drizzle-orm";

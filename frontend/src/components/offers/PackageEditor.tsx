@@ -80,7 +80,9 @@ import {
   OFFER_CATEGORY_META,
   OFFER_CATEGORY_UI,
   OFFER_ITEM_KIND_LABEL,
+  billingMismatch,
   fmtQty,
+  forcedBilling,
   packageFractionWarnings,
 } from "./offersShared";
 
@@ -393,7 +395,11 @@ export function PackageEditor({
         name: picked.name,
         unit: picked.unit,
         kind: sibling?.kind ?? (picked.source === "warehouse" ? "material" : "labour"),
-        billing: sibling?.billing ?? "one_time",
+        // Rozliczenie wynika z rodzaju; wybór tylko dla „Inne”.
+        billing:
+          forcedBilling(sibling?.kind ?? (picked.source === "warehouse" ? "material" : "labour")) ??
+          sibling?.billing ??
+          "one_time",
         qtyBase: sibling?.qtyBase ?? (form.mode === "fixed" ? 1 : slot ? 1 : 0),
         qtyPerParam: sibling?.qtyPerParam ?? (form.mode === "fixed" || slot ? 0 : 1),
         paramKey: form.mode === "fixed" ? null : paramKey,
@@ -536,6 +542,8 @@ export function PackageEditor({
   const renderRow = (r: Row, inSlot: boolean) => {
     const qty = previewQty(r);
     const RowIcon = r.source === "service" ? Wrench : Package;
+    const rKind: OfferItemKind = r.kind ?? "material";
+    const rBilling: OfferItemBilling = r.billing ?? "one_time";
     const dimmed = qty === null;
     return (
       <div
@@ -549,8 +557,8 @@ export function PackageEditor({
           dimmed && "opacity-70"
         )}
       >
-        {/* 1. pozycja */}
-        <div className="flex min-w-0 items-center gap-1.5">
+        {/* 1. pozycja (poniżej xl osobna linia — pod nią podpisane „Rodzaj” i „Rozliczenie”) */}
+        <div className="flex min-w-0 items-center gap-1.5 max-xl:w-full">
           <RowIcon className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
           <span className="truncate text-sm" title={r.name}>
             {r.name}
@@ -562,33 +570,66 @@ export function PackageEditor({
           )}
         </div>
 
-        {/* 2. rodzaj */}
-        <select
-          className={selectClass}
-          value={r.kind}
-          aria-label="Rodzaj"
-          onChange={(e) => patchRow(r.key, { kind: e.target.value as OfferItemKind })}
-        >
-          {OFFER_ITEM_KINDS.map((k) => (
-            <option key={k} value={k}>
-              {OFFER_ITEM_KIND_LABEL[k]}
-            </option>
-          ))}
-        </select>
+        {/* 2. rodzaj — podpisany na każdej szerokości: nagłówek kolumn jest
+            dopiero od xl, a dwa niepodpisane pola wyboru myliły rozliczenie z rodzajem. */}
+        <label className="flex min-w-0 items-center gap-1.5 max-xl:w-[calc(50%-0.25rem)] sm:max-xl:w-52">
+          <span className="shrink-0 text-[11px] text-muted-foreground xl:hidden">Rodzaj</span>
+          <select
+            className={selectClass}
+            value={rKind}
+            aria-label="Rodzaj"
+            data-testid="package-item-kind"
+            onChange={(e) => {
+              const kind = e.target.value as OfferItemKind;
+              // Zmiana rodzaju ustawia rozliczenie (Inne zostawia dotychczasowe).
+              patchRow(r.key, { kind, billing: forcedBilling(kind) ?? rBilling });
+            }}
+          >
+            {OFFER_ITEM_KINDS.map((k) => (
+              <option key={k} value={k}>
+                {OFFER_ITEM_KIND_LABEL[k]}
+              </option>
+            ))}
+          </select>
+        </label>
 
-        {/* 3. rozliczenie */}
-        <select
-          className={selectClass}
-          value={r.billing}
-          aria-label="Rozliczenie"
-          onChange={(e) => patchRow(r.key, { billing: e.target.value as OfferItemBilling })}
-        >
-          {OFFER_ITEM_BILLINGS.map((b) => (
-            <option key={b} value={b}>
-              {OFFER_BILLING_LABEL[b]}
-            </option>
-          ))}
-        </select>
+        {/* 3. rozliczenie — wynika z rodzaju; wybór tylko przy „Inne” */}
+        <div className="flex min-w-0 items-center gap-1.5 max-xl:w-[calc(50%-0.25rem)] sm:max-xl:w-60">
+          <span className="shrink-0 text-[11px] text-muted-foreground xl:hidden">Rozliczenie</span>
+          {forcedBilling(rKind) === null ? (
+            <select
+              className={selectClass}
+              value={rBilling}
+              aria-label="Rozliczenie"
+              data-testid="package-item-billing"
+              onChange={(e) => patchRow(r.key, { billing: e.target.value as OfferItemBilling })}
+            >
+              {OFFER_ITEM_BILLINGS.map((b) => (
+                <option key={b} value={b}>
+                  {OFFER_BILLING_LABEL[b]}
+                </option>
+              ))}
+            </select>
+          ) : billingMismatch(rKind, rBilling) ? (
+            <button
+              type="button"
+              data-testid="package-item-billing-mismatch"
+              className={cn(pillClass("amber", { compact: true }), "whitespace-nowrap")}
+              onClick={() => patchRow(r.key, { billing: forcedBilling(rKind) ?? rBilling })}
+              {...tip(
+                `Nietypowe rozliczenie: „${OFFER_ITEM_KIND_LABEL[rKind]}” ${OFFER_BILLING_LABEL[rBilling]}. ` +
+                  `Pozycja liczy się jak dotąd. Kliknij, żeby ustawić „${OFFER_BILLING_LABEL[forcedBilling(rKind) ?? rBilling]}”, ` +
+                  `albo zmień rodzaj na „Abonament” lub „Inne”.`
+              )}
+            >
+              nietypowe: {OFFER_BILLING_LABEL[rBilling]} · popraw
+            </button>
+          ) : (
+            <span className="px-1 text-xs text-muted-foreground" data-testid="package-item-billing-fixed">
+              {OFFER_BILLING_LABEL[rBilling]}
+            </span>
+          )}
+        </div>
 
         {/* 4. ilość */}
         <div className="flex items-center gap-1 text-xs text-muted-foreground">

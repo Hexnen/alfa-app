@@ -10,6 +10,7 @@
  * skrypt nigdy nie wychodzi do internetu; testy SSRF sprawdzają dodatkowo, że
  * podmieniony `fetch` NIE ZOSTAŁ wywołany.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { lookup } from "node:dns/promises";
 import { Hono } from "hono";
 import {

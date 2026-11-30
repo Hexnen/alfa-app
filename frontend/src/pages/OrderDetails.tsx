@@ -118,7 +118,7 @@ export function OrderDetails() {
         Osoba prywatna: kartoteka kontrahentów wymaga NIP-u, więc zlecenie zostaje bez kontrahenta i obiektu.
       */}
       {order.publicIntake && (() => {
-        const missing = order.monthlyAmount == null && order.rentalAmount == null;
+        const missing = order.monthlyAmount == null && order.rentalAmount == null && order.setupAmount == null && !order.noSubscription;
         const person = order.publicIntake === "osoba" && !order.payerNip;
         return (
           <div
@@ -530,10 +530,21 @@ export function OrderDetails() {
             <CardContent>
               <div className="space-y-3">
                 {/* Zgłoszenie od klienta bez kwot: „do ustalenia” zamiast pustej karty (nic nie udaje ustalonej ceny). */}
-                {order.publicIntake && order.monthlyAmount == null && order.rentalAmount == null && (
+                {order.publicIntake && order.monthlyAmount == null && order.rentalAmount == null && order.setupAmount == null && !order.noSubscription && (
                   <div data-testid="zlecenie-finanse-do-ustalenia">
                     <dt className="text-sm text-muted-foreground">Abonament i warunki</dt>
                     <dd className="font-medium text-amber-700">do ustalenia przez biuro</dd>
+                  </div>
+                )}
+                {/* Migracja 0128 (D4): jawne „sam montaż, bez abonamentu” — wyraźnie, nie jako brak kwoty. */}
+                {order.noSubscription && !(order.monthlyAmount != null && order.monthlyAmount >= 0.01) && (
+                  <div data-testid="zlecenie-no-subscription">
+                    <dt className="text-sm text-muted-foreground">Abonament</dt>
+                    <dd>
+                      <span className="inline-block rounded bg-indigo-100 px-2 py-0.5 text-sm font-medium text-indigo-800">
+                        Sam montaż / jednorazowo — bez abonamentu
+                      </span>
+                    </dd>
                   </div>
                 )}
                 {order.monthlyAmount && (
@@ -564,6 +575,16 @@ export function OrderDetails() {
                         currency: "PLN",
                       })}
                     </dd>
+                  </div>
+                )}
+                {/* Migracja 0128 (D2): wdrożenie jednorazowo jako pole (stare zlecenia: linia w uwagach, jak dotąd). */}
+                {order.setupAmount != null && (
+                  <div data-testid="zlecenie-setup-amount">
+                    <dt className="text-sm text-muted-foreground">Wdrożenie jednorazowo (netto)</dt>
+                    <dd className="font-medium text-lg">
+                      {order.setupAmount.toLocaleString("pl-PL", { style: "currency", currency: "PLN" })}
+                    </dd>
+                    {order.setupNote && <dd className="text-xs text-muted-foreground">{order.setupNote}</dd>}
                   </div>
                 )}
                 {order.rentalLengthMonths != null && (

@@ -19,6 +19,7 @@
  * sobie HARD (realizacje, protokoły, wydarzenia, obiekty, cennik, technik, activity_log,
  * geo_cache), a ustawienia `company.*` wracają do stanu sprzed testu — także po wyjątku.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { and, eq, inArray, like } from "drizzle-orm";
 import { Hono } from "hono";
 import { db, schema } from "../src/db/index.js";

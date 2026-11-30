@@ -14,6 +14,7 @@
  * Sprząta po sobie HARD (wiersze + katalogi załączników + activity_log + mail_log
  * + klucze app_settings + fikstury obiektu i kontrahenta), także przy błędzie.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { existsSync } from "node:fs";
 import { join } from "node:path";

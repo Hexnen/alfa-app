@@ -5,6 +5,7 @@
  *
  *   MF_OFFLINE=1 npx tsx scripts/test-on-copy.ts scripts/test-bughunt-11-b.ts
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { and, eq, inArray, like, or, sql } from "drizzle-orm";
 import { db, schema } from "../src/db/index.js";
@@ -12,6 +13,7 @@ import offersRoutes from "../src/routes/offers.js";
 import objectsRoutes from "../src/routes/objects.js";
 import analyticsRoutes from "../src/routes/analytics.js";
 import publicRoutes from "../src/routes/public.js";
+import { ensurePublicFormController } from "./lib/public-form-controller.js";
 import { issueFormToken } from "../src/lib/public-intake-guard.js";
 import leadProjectsRoutes from "../src/routes/lead-projects.js";
 import { tabPermissionGuard } from "../src/middleware/auth.js";
@@ -28,6 +30,9 @@ import { buildOrderConfirmationMail } from "../src/lib/order-mail.js";
 import { pendingRequest } from "../src/lib/lead-projects.js";
 import { createEvent, parseInput } from "../src/lib/calendar-mutations.js";
 import type { User } from "../src/db/schema.js";
+
+// Retest runda 3 (S1): formularz publiczny wymaga jawnie wybranego administratora danych (inaczej 503).
+ensurePublicFormController();
 
 let failures = 0;
 function ok(label: string, cond: boolean, extra?: unknown) {
@@ -188,7 +193,7 @@ async function main() {
       return r.data.sections[r.data.sections.length - 1].id;
     };
     const item = (offerId: number, sectionId: number, name: string, unitPrice: number, billing: "monthly" | "one_time") =>
-      call("POST", `/offers/${offerId}/items`, { sectionId, source: "manual", name, qty: 1, unitPrice, billing, kind: "labour" });
+      call("POST", `/offers/${offerId}/items`, { sectionId, source: "manual", name, qty: 1, unitPrice, billing, kind: billing === "monthly" ? "subscription" : "labour" });
     const o1 = await call("POST", "/offers", { leadId: L.id, notes: PREFIX });
     ok("H1 setup: oferta 1 dla szansy → 201", o1.status === 201, o1);
     const s1 = await section(o1.data.id);

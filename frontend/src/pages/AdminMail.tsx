@@ -332,6 +332,27 @@ export function AdminMail() {
     val("appUrl").trim() && !APP_URL_RE.test(val("appUrl").trim())
       ? "Wpisz sam adres, np. https://crm.firma.pl (http/https, bez ścieżki)."
       : undefined;
+  /**
+   * Retest runda 3 (S7): adres zapisywalny, ale podejrzany — `http://`, IP albo `localhost` (np. „Użyj tego adresu”
+   * kliknięte z dev/Tailscale). Bez blokady (dev tego potrzebuje), tylko ostrzeżenie przy polu.
+   */
+  const appUrlWarning = (() => {
+    const v = val("appUrl").trim();
+    if (!v || appUrlError) return null;
+    let u: URL;
+    try {
+      u = new URL(v);
+    } catch {
+      return null;
+    }
+    const host = u.hostname.replace(/^\[|\]$/g, "");
+    const ipOrLocal = /^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.includes(":") || host === "localhost" || !host.includes(".");
+    if (ipOrLocal)
+      return "To adres IP albo „localhost” — biuro nie otworzy takiego linku z maila poza tym komputerem/siecią. Wpisz adres z nazwą domeny, np. https://crm.firma.pl.";
+    if (u.protocol !== "https:")
+      return "Adres bez https:// — linki w mailach otworzą się bez szyfrowania. Jeśli aplikacja działa pod https, wpisz https://.";
+    return null;
+  })();
   const hasFieldErrors =
     !!fromError || !!replyError || !!notifyToError || !!appUrlError || internalBad.length > 0 || bccBad.length > 0;
 
@@ -851,6 +872,11 @@ export function AdminMail() {
                 </Button>
               )}
             </div>
+            {appUrlWarning && (
+              <p className="text-xs text-amber-700 dark:text-amber-400" role="note" data-testid="mail-app-url-warning">
+                {appUrlWarning}
+              </p>
+            )}
             {browserOrigin && val("appUrl").trim().replace(/\/+$/, "") !== browserOrigin && (
               <p className="text-xs text-muted-foreground">
                 Teraz masz otwarte: <span className="break-all font-mono">{browserOrigin}</span>

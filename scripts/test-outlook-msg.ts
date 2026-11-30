@@ -24,6 +24,7 @@
  * Bez tego skrypt zostaje czysty (nie dotyka produkcyjnej bazy) i mówi o tym wprost.
  * Sprząta po sobie HARD (kontrahenci, obiekty, kontakty, wydarzenia, notatki), także przy błędzie.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { readFileSync } from "node:fs";
 import { burn, type Entry } from "@kenjiuno/msgreader/lib/Burner.js";
 import { TypeEnum } from "@kenjiuno/msgreader/lib/Reader.js";

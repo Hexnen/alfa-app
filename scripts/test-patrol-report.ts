@@ -11,6 +11,7 @@
  * PATCH obiektu, „utwórz rozliczenie” (400 bez warunków, 201, 409), strażnika
  * uprawnień i rozpoznawanie załącznika w skanie IMAP.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { existsSync, readFileSync } from "node:fs";
 import * as XLSX from "xlsx";

@@ -9,6 +9,7 @@
  *
  * Tylko na KOPII bazy (test-on-copy) — fikstur nie sprząta (prefiks __BH11R7__).
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { and, eq } from "drizzle-orm";
 import { db, schema } from "../src/db/index.js";
@@ -389,7 +390,7 @@ async function main() {
       return r.data.sections[r.data.sections.length - 1].id;
     };
     const item = (offerId: number, sectionId: number, name: string, unitPrice: number, billing: "monthly" | "one_time") =>
-      A("POST", `/offers/${offerId}/items`, { sectionId, source: "manual", name, qty: 1, unitPrice, billing, kind: "labour" });
+      A("POST", `/offers/${offerId}/items`, { sectionId, source: "manual", name, qty: 1, unitPrice, billing, kind: billing === "monthly" ? "subscription" : "labour" });
     const mk = async (label: string, n = nip()) => {
       const l = await A("POST", "/leads", newLeadBody(label, n));
       const o = await A("POST", "/offers", { leadId: l.data.id, notes: P });
@@ -427,7 +428,7 @@ async function main() {
     ok("H1 fikstura: oferta 800 → szansa 800", est(y.leadId) === 800, est(y.leadId));
     const itemId = (it.data?.items ?? []).find((i: { name: string }) => i.name === "Abonament")?.id
       ?? db.select().from(schema.offerItems).where(and(eq(schema.offerItems.offerId, y.offerId), eq(schema.offerItems.name, "Abonament"))).get()?.id;
-    const pu = await A("PUT", `/offers/${y.offerId}/items/${itemId}`, { billing: "one_time" });
+    const pu = await A("PUT", `/offers/${y.offerId}/items/${itemId}`, { billing: "one_time", kind: "labour" });
     ok("ADV2B-11a: oferta bez abonamentu → kwota z oferty wyczyszczona (nie 800)", pu.status === 200 && est(y.leadId) == null, [pu.status, pu.error, est(y.leadId)]);
 
     // ADV2B-11 b: przepięcie oferty do innej szansy.

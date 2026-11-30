@@ -13,6 +13,7 @@
  * Wołania do MF są mockowane — test nie rusza sieci ani bazy (użytkownik jest
  * wstrzykiwany do kontekstu, bez sesji).
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import companyLookup from "../src/routes/company-lookup.js";
 import publicRoutes from "../src/routes/public.js";

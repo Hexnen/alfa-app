@@ -35,6 +35,8 @@ import {
   OFFER_CATEGORY_META,
   OFFER_CATEGORY_UI,
   OFFER_ITEM_KIND_LABEL,
+  billingMismatch,
+  forcedBilling,
   fmtPct,
   fmtPln,
   fmtPlnOrDash,
@@ -368,7 +370,7 @@ export function OfferSectionCard({
               <thead className="border-b text-left text-[11px] uppercase tracking-wide text-muted-foreground max-md:hidden [&_th]:whitespace-nowrap">
                 <tr>
                   <th className="w-full py-1 pr-2 font-medium">Pozycja</th>
-                  <th className="px-2 py-1 font-medium">Rodzaj</th>
+                  <th className="px-2 py-1 font-medium">Rodzaj · rozliczenie</th>
                   <th className="px-2 py-1 text-right font-medium">Ilość</th>
                   <th className="px-2 py-1 font-medium">J.m.</th>
                   {showCosts && <th className="px-2 py-1 text-right font-medium">Koszt jedn.</th>}
@@ -473,59 +475,77 @@ export function OfferSectionCard({
                           </div>
                         </td>
                         <td className="whitespace-nowrap px-2 py-1 text-xs text-muted-foreground max-md:px-0">
-                          {editable && item.source === "manual" ? (
-                            /* Pozycja RĘCZNA wybiera też rodzaj (bughunt O8): słup, szafa
-                               czy rozdzielnica spoza kartoteki to sprzęt — wchodzi do
-                               dzierżawy i do kosztu sprzętu, a nie do robocizny. */
-                            <select
-                              className="h-10 rounded-md border border-input bg-background px-1.5 text-xs text-foreground md:h-7"
-                              value={item.billing === "monthly" ? "monthly" : item.kind}
-                              disabled={busy}
-                              aria-label={`Rodzaj pozycji: ${item.name}`}
-                              data-testid="offer-item-kind"
-                              onChange={(e) => {
-                                const v = e.target.value;
-                                run(() =>
-                                  onUpdateItem(
-                                    item.id,
-                                    v === "monthly"
-                                      ? { billing: "monthly", kind: "subscription" }
-                                      : { billing: "one_time", kind: v }
-                                  )
-                                );
-                              }}
-                            >
-                              <option value="material">Sprzęt</option>
-                              <option value="labour">Robocizna</option>
-                              <option value="other">Inne</option>
-                              <option value="monthly">Abonament (co miesiąc)</option>
-                            </select>
-                          ) : editable && item.kind !== "material" ? (
-                            /* Cykl pozycji jednym wyborem (QA W1): usługa albo pozycja
-                               ręczna może być abonamentem miesięcznym — bez pakietu
-                               z biblioteki. Sprzęt z magazynu zostaje jednorazowy. */
-                            <select
-                              className="h-10 rounded-md border border-input bg-background px-1.5 text-xs text-foreground md:h-7"
-                              value={item.billing}
-                              disabled={busy}
-                              aria-label={`Cykl płatności: ${item.name}`}
-                              data-testid="offer-item-billing"
-                              onChange={(e) => {
-                                const billing = e.target.value as OfferItem["billing"];
-                                run(() =>
-                                  onUpdateItem(item.id, {
-                                    billing,
-                                    kind: billing === "monthly" ? "subscription" : item.kind === "subscription" ? "labour" : item.kind,
-                                  })
-                                );
-                              }}
-                            >
-                              <option value="one_time">jednorazowo</option>
-                              <option value="monthly">co miesiąc</option>
-                            </select>
-                          ) : (
-                            OFFER_ITEM_KIND_LABEL[item.kind]
-                          )}
+                          {/* Rodzaj + rozliczenie. Rozliczenie WYNIKA z rodzaju (Sprzęt i
+                              Robocizna — jednorazowo, Abonament — miesięcznie); wybór tylko
+                              przy „Inne”. Pozycja ręczna i usługa wybierają rodzaj (bughunt O8:
+                              słup spoza kartoteki to sprzęt — wchodzi do dzierżawy); towar
+                              z magazynu zostaje sprzętem. */}
+                          <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 md:flex-nowrap">
+                            <span className="text-[11px] md:hidden">Rodzaj</span>
+                            {editable && item.source !== "warehouse" ? (
+                              <select
+                                className="h-10 rounded-md border border-input bg-background px-1.5 text-xs text-foreground md:h-7"
+                                value={item.kind}
+                                disabled={busy}
+                                aria-label={`Rodzaj pozycji: ${item.name}`}
+                                data-testid="offer-item-kind"
+                                onChange={(e) => {
+                                  const kind = e.target.value as OfferItem["kind"];
+                                  run(() =>
+                                    onUpdateItem(item.id, { kind, billing: forcedBilling(kind) ?? item.billing })
+                                  );
+                                }}
+                              >
+                                <option value="material">Sprzęt</option>
+                                <option value="labour">Robocizna</option>
+                                <option value="subscription">Abonament</option>
+                                <option value="other">Inne</option>
+                              </select>
+                            ) : (
+                              <span className="text-foreground/80">{OFFER_ITEM_KIND_LABEL[item.kind]}</span>
+                            )}
+                            <span className="text-[11px] md:hidden">· rozliczenie</span>
+                            {editable && item.kind === "other" ? (
+                              <select
+                                className="h-10 rounded-md border border-input bg-background px-1.5 text-xs text-foreground md:h-7"
+                                value={item.billing}
+                                disabled={busy}
+                                aria-label={`Rozliczenie: ${item.name}`}
+                                data-testid="offer-item-billing"
+                                onChange={(e) =>
+                                  run(() => onUpdateItem(item.id, { billing: e.target.value as OfferItem["billing"] }))
+                                }
+                              >
+                                <option value="one_time">jednorazowo</option>
+                                <option value="monthly">miesięcznie</option>
+                              </select>
+                            ) : billingMismatch(item.kind, item.billing) ? (
+                              editable ? (
+                                <button
+                                  type="button"
+                                  disabled={busy}
+                                  data-testid="offer-item-billing-mismatch"
+                                  className={cn(pillClass("amber", { compact: true }), "whitespace-nowrap")}
+                                  onClick={() =>
+                                    run(() => onUpdateItem(item.id, { billing: forcedBilling(item.kind) ?? item.billing }))
+                                  }
+                                  {...tip(
+                                    `Nietypowe rozliczenie: „${OFFER_ITEM_KIND_LABEL[item.kind]}” ${OFFER_BILLING_LABEL[item.billing]}. ` +
+                                      `Pozycja liczy się jak dotąd. Kliknij, żeby ustawić „${OFFER_BILLING_LABEL[forcedBilling(item.kind) ?? item.billing]}”, ` +
+                                      `albo zmień rodzaj na „Abonament” lub „Inne”.`
+                                  )}
+                                >
+                                  nietypowe: {OFFER_BILLING_LABEL[item.billing]} · popraw
+                                </button>
+                              ) : (
+                                <span className={pillClass("amber", { compact: true })}>
+                                  nietypowe: {OFFER_BILLING_LABEL[item.billing]}
+                                </span>
+                              )
+                            ) : (
+                              <span data-testid="offer-item-billing-fixed">{OFFER_BILLING_LABEL[item.billing]}</span>
+                            )}
+                          </div>
                         </td>
                         <td className="px-2 py-1 text-right max-md:px-0">
                           <span className="mr-1 text-[11px] text-muted-foreground md:hidden">Ilość</span>

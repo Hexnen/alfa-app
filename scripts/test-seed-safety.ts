@@ -24,6 +24,7 @@
  * opcjonalny, a `await` na wartości niebędącej obietnicą działa) — dzięki temu ten
  * sam plik uruchamia się na kodzie SPRZED poprawek i pokazuje, że wtedy pada.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";

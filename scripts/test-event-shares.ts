@@ -33,10 +33,12 @@
  *
  * Sprząta po sobie (prefiks fikstur), także przy błędzie.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { createHash } from "node:crypto";
 import sharp from "sharp";
 import { removeEventAttachmentDir } from "../src/lib/calendar-attachments.js";
 import { Hono } from "hono";
+import calendarRoutes from "../src/routes/calendar.js";
 import { and, eq, inArray, isNull, like, or } from "drizzle-orm";
 import { db, schema } from "../src/db/index.js";
 import api from "../src/routes/index.js";
@@ -437,6 +439,49 @@ try {
   const otherIp = await publicGet("A".repeat(43), "203.0.113.10");
   ok("inny IP nadal 404", otherIp.status === 404, otherIp.status);
   sharePublicPerIp.reset();
+
+  // -------------------------------------------------------------------------
+  // 6b. Retest runda 3 (S4): adres linku z nagłówków — ta sama walidacja co w mailach (`resolveBaseUrl`)
+  // -------------------------------------------------------------------------
+  {
+    const hApp = new Hono();
+    hApp.use("*", async (c, next) => {
+      c.set("user", editor);
+      return next();
+    });
+    hApp.use("*", tabPermissionGuard);
+    hApp.route("/api/calendar", calendarSharesRoutes);
+    const hostile = await hApp.request(`/api/calendar/events/${ev.id}/shares`, {
+      method: "POST",
+      body: JSON.stringify({ recipientName: "S4", expiresIn: "24h" }),
+      headers: { "Content-Type": "application/json", Host: "evil-host.example", "X-Forwarded-Proto": "javascript" },
+    });
+    const hj = (await hostile.json().catch(() => null)) as { data?: { url?: string; share?: { id: number } } } | null;
+    const url = hj?.data?.url ?? "";
+    ok("S4: POST shares z „X-Forwarded-Proto: javascript” → URL bez schematu javascript: (tylko http/https albo względny)",
+      hostile.status === 201 && !/^javascript:/i.test(url) && (/^https?:\/\//.test(url) || url.startsWith("/")), url);
+    const badHost = await hApp.request(`/api/calendar/events/${ev.id}/shares`, {
+      method: "POST",
+      body: JSON.stringify({ recipientName: "S4b", expiresIn: "24h" }),
+      headers: { "Content-Type": "application/json", "X-Forwarded-Host": "evil.example/<x>" },
+    });
+    const bj = (await badHost.json().catch(() => null)) as { data?: { url?: string } } | null;
+    ok("S4: niepoprawny X-Forwarded-Host nie trafia do URL-a", badHost.status === 201 && !(bj?.data?.url ?? "").includes("<x>"), bj?.data?.url);
+    const fApp = new Hono();
+    fApp.use("*", async (c, next) => {
+      c.set("user", editor);
+      return next();
+    });
+    fApp.route("/api/calendar", calendarRoutes);
+    const feed = await fApp.request("/api/calendar/feed-token", { method: "POST", headers: { Host: "evil-host.example", "X-Forwarded-Proto": "javascript" } });
+    const fj = (await feed.json().catch(() => null)) as { data?: { url?: string } } | null;
+    const furl = fj?.data?.url ?? "";
+    ok("S4: POST /calendar/feed-token z wrogim X-Forwarded-Proto → adres http(s) z /api/calendar/feed.ics (bez javascript:)",
+      feed.status === 200 && /^https?:\/\/[^/]+\/api\/calendar\/feed\.ics\?token=/.test(furl), furl);
+    for (const sid of [hj?.data?.share?.id, (bj?.data as { share?: { id: number } } | undefined)?.share?.id]) {
+      if (sid) db.delete(schema.calendarEventShares).where(eq(schema.calendarEventShares.id, sid)).run();
+    }
+  }
 
   // =========================================================================
   // ETAP 2 — link „do pracy”

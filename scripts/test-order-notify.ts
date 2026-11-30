@@ -29,6 +29,7 @@
  *     z włącznikiem i zakresem;  M11 znaki sterujące w adresie;
  *  B  testowe zlecenie: 3 warianty, podgląd, wysyłka, zero zapisów w CRM, uprawnienia, limit.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { resolve } from "path";
 
 const dbPath = process.env.ALFA_DB_PATH ?? "";
@@ -252,6 +253,10 @@ async function makeSentOffer(): Promise<number> {
   db.update(schema.offers).set({ status: "sent", validUntil: null }).where(eq(schema.offers.id, offerId)).run();
   return offerId;
 }
+
+// Retest runda 3 (S1): bez jawnie wybranego administratora danych formularz publiczny odpowiada 503.
+const { ensurePublicFormController } = await import("./lib/public-form-controller.js");
+ensurePublicFormController();
 
 try {
   __resetPublicIntakeLimits();
@@ -618,8 +623,10 @@ try {
     sent.length = 0;
 
     const expect: Record<string, { subject: RegExp; must: string[] }> = {
-      internal: { subject: /^\[TEST\] Nowe zlecenie ZL-TEST-0001 — /, must: ["Abonament netto/mies.: 1290,00 zł", "Dzierżawa netto/mies.: 350,00 zł", "Długość umowy: 36 mies.", "Przykładowa Firma Sp. z o.o.", "1234563218", "Magazyn Przykładowy (TEST)", "Kamery 8 szt.", "Anna Testowa", "faktury@przykladowa-firma.example", "VT/TEST/0001"] },
-      public: { subject: /^\[TEST\] Zgłoszenie od klienta ZL-TEST-0001 — /, must: ["Zgłoszenie od klienta z formularza", "do ustalenia"] },
+      internal: { subject: /^\[TEST\] Nowe zlecenie ZL-TEST-0001 — /, must: ["Abonament netto/mies.: 1290,00 zł", "Dzierżawa netto/mies.: 350,00 zł", "Długość umowy: 36 mies.", "Przykładowa Firma Sp. z o.o.", "1234563218", "Magazyn Przykładowy (TEST)", "Kamery 8 szt.", "Anna Testowa", "faktury@przykladowa-firma.example", "VT/TEST/0001",
+        // Migracja 0128 (D2): przykładowe wdrożenie jednorazowe i jego udział w „Wartość łączna”.
+        "Wdrożenie jednorazowo: 4500,00 zł netto (wg oferty VT/TEST/0001)", "(abonament × 36 mies. + dzierżawa × 36 mies. + wdrożenie jednorazowo)"] },
+      public: { subject: /^\[TEST\] Zgłoszenie od klienta ZL-TEST-0001 — /, must: ["Zgłoszenie od klienta z formularza", "do ustalenia", "Wdrożenie jednorazowo: do ustalenia"] },
       lead: { subject: /^\[TEST\] Nowe zlecenie z szansy ZL-TEST-0001 — /, must: ["wdrożenie: nowy obiekt", "oferta V-Tools VT/TEST/0001"] },
     };
     for (const variant of ["internal", "public", "lead"] as const) {
@@ -651,6 +658,18 @@ try {
     const l1 = await ADM("POST", "/admin/mail/test-order/send", { variant: "internal" });
     const l2 = await ADM("POST", "/admin/mail/test-order/send", { variant: "internal" });
     ok("B4: limit częstotliwości — druga wysyłka od razu → 429, bez maila", l1.status === 200 && l2.status === 429 && sent.length === nSent + 1, { l1: l1.status, l2: l2.status });
+
+    // Retest runda 3 (S2): `/test-smtp` (dowolny adresat) objęty TYM SAMYM limitem — po testowym zleceniu od razu → 429.
+    const smtpAfter = await ADM("POST", "/admin/mail/test-smtp", { to: "dowolny1@evil.invalid" });
+    ok("B4b (S2): test SMTP tuż po testowym zleceniu → 429 (wspólny limit), bez maila", smtpAfter.status === 429 && sent.length === nSent + 1, { st: smtpAfter.status, e: smtpAfter.error });
+    __resetTestOrderRateLimit();
+    const s1 = await ADM("POST", "/admin/mail/test-smtp", { to: "dowolny2@evil.invalid" });
+    const s2 = await ADM("POST", "/admin/mail/test-smtp", { to: "dowolny3@evil.invalid" });
+    ok("B4c (S2): dwa testy SMTP od razu → 200 i 429, jeden mail", s1.status === 200 && s2.status === 429 && sent.length === nSent + 2, { s1: s1.status, s2: s2.status, e: s1.error });
+    // Szablon powiadomienia „fluid hybrid” (S5): atrybut 640 dla Worda, w stylu 100% + max-width — bez poziomego przewijania na 390 px.
+    const lastHtml = sent.find((m) => /ZL-TEST/.test(m.subject))?.html ?? "";
+    ok("B4d (S5): mail testowego zlecenia — tabela width=\"640\" z „width:100%;max-width:640px”, bez sztywnego „width:640px”",
+      /width="640"[^>]*width:100%;max-width:640px/.test(lastHtml) && !/[^-]width:640px/.test(lastHtml), lastHtml.slice(0, 200));
 
     // Bez adresu powiadomień → adres zalogowanego admina.
     __resetTestOrderRateLimit();
@@ -688,7 +707,7 @@ try {
     const actAfter = (db.$client.prepare("SELECT COUNT(*) AS n FROM activity_log WHERE entity_type IN ('order','object','contractor')").get() as { n: number }).n;
     ok("B9: zero zapisów w CRM — tyle samo zleceń, obiektów, kontrahentów i wpisów ich dziennika", JSON.stringify(before) === JSON.stringify(after) && actBefore === actAfter, { before, after, actBefore, actAfter });
     const mailLogAfter = (db.$client.prepare("SELECT COUNT(*) AS n FROM mail_log WHERE variant = 'test'").get() as { n: number }).n;
-    ok("B10: każda wysyłka w historii jako „Testowy” (mail_log.variant = test)", mailLogAfter - mailLogBefore === 7, mailLogAfter - mailLogBefore);
+    ok("B10: każda wysyłka w historii jako „Testowy” (mail_log.variant = test)", mailLogAfter - mailLogBefore === 8, mailLogAfter - mailLogBefore); // 7 + test SMTP z B4c (S2)
     await ADM("PUT", "/admin/mail/settings", { orderNotifyEnabled: true });
   }
 } catch (err) {

@@ -31,19 +31,24 @@
  *  R12 telefon/e-mail formularza w ustawieniach walidowane;
  *  RH  link do lokalizacji tylko z Map Google.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { and, eq } from "drizzle-orm";
 import { db, schema, sqliteRaw } from "../src/db/index.js";
 import ordersRoutes from "../src/routes/orders.js";
 import publicRoutes, { __resetPublicIntakeLimits, __setPublicIntakeLimits } from "../src/routes/public.js";
+import { ensurePublicFormController } from "./lib/public-form-controller.js";
 import adminCompanyRoutes from "../src/routes/admin-company.js";
-import { setSetting } from "../src/lib/settings.js";
+import { deleteSetting, setSetting } from "../src/lib/settings.js";
 import { __resetFormTokens } from "../src/lib/public-intake-guard.js";
 import { tabPermissionGuard } from "../src/middleware/auth.js";
 import { validateNIP } from "../src/utils/nip.js";
 import { todayIso } from "../src/lib/object-services.js";
 import { issueFormToken } from "../src/lib/public-intake-guard.js";
 import type { User } from "../src/db/schema.js";
+
+// Retest runda 3 (S1): formularz publiczny wymaga jawnie wybranego administratora danych (inaczej 503).
+ensurePublicFormController();
 
 let failures = 0;
 function ok(label: string, cond: boolean, extra?: unknown) {
@@ -163,6 +168,8 @@ const internal = {
   objectServices: [{ service: "gi", startDate: TODAY }, { service: "ofi", startDate: TODAY }],
   status: "completed", salespersonId: 1, leadId: 1, objectId: 1, payerContractorId: 1, createObject: false,
   contractorEmail: "inny@hack.invalid", contractorPhone: "999999999",
+  // Migracja 0128: wdrożenie i „sam montaż” to też decyzje biura — z formularza publicznego zawsze ignorowane.
+  setupAmount: 9999, setupNote: "wg oferty HACK", noSubscription: true,
 };
 const good = await PUB("POST", "/order-intake", base({ ...internal, rodoVersion }));
 const row = orderByNumber(good.data?.orderNumber);
@@ -174,6 +181,8 @@ ok(
     row.vtoolsOfferNumber == null && row.invoiceIssuer == null && row.megaphoneCount == null && row.internetIncluded === false,
   row
 );
+ok("P2b2: zgłoszenie publiczne bez wdrożenia i bez „sam montaż” (pola wewnętrzne, kwoty do ustalenia przez biuro)",
+  !!row && row.setupAmount == null && row.setupNote == null && row.noSubscription === false, row);
 ok("P2c: status „new”, bez szansy i handlowca, z NOWYM obiektem (nie obiekt 1)", !!row && row.status === "new" && row.leadId == null && row.salespersonId == null && row.objectId != null && row.objectId !== 1, row);
 const services = (row?.objectServices as { service: string; cameraCount?: number | null }[] | null) ?? [];
 ok(
@@ -422,6 +431,7 @@ __resetPublicIntakeLimits();
       ok("R5d: spółka bez NIP-u jako administrator → 400", r.status === 400 && /nie ma NIP-u/.test(r.error ?? ""), r);
     }
     await ADM("/settings", "PUT", { publicFormControllerCompany: null }, "/api/admin/company");
+    ensurePublicFormController(); // S1: bez jawnego wyboru formularz odpowiada 503
   } else ok("R5b: w kopii jest spółka z NIP-em", false);
   const badPhone = await ADM("/settings", "PUT", { publicFormPhone: "nie-telefon" }, "/api/admin/company");
   const badMail = await ADM("/settings", "PUT", { publicFormPrivacyEmail: "<b>abc</b>" }, "/api/admin/company");
@@ -528,6 +538,120 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   }
 }
 
+// --------------------------------------------------------------------------------------------- 3S1 brak wyboru = brak zgadywania
+{
+  __resetPublicIntakeLimits();
+  const KEY = "company.public_form_controller";
+  const SNAP = "company.public_form_controller_snapshot";
+  const candidates = () =>
+    db.select().from(schema.companies).all().filter((x) => x.active && (x.nip ?? "").trim() !== "");
+  const tmpIds: number[] = [];
+  while (candidates().length < 2) {
+    tmpIds.push(db.insert(schema.companies).values({ name: `${P}SP${tmpIds.length}`, fullName: `${P} Spółka ${tmpIds.length}`, nip: nip(), active: true }).returning().get().id);
+  }
+  const activeBefore = candidates().map((x) => x.id);
+  const setting = () => db.select().from(schema.appSettings).where(eq(schema.appSettings.key, KEY)).get()?.value ?? "";
+  deleteSetting(KEY);
+  deleteSetting(SNAP);
+  const n0 = countOrders();
+  const st = await PUB("GET", "/order-intake/start", undefined, "10.61.0.1");
+  ok("3S1a: brak wyboru + kilka aktywnych spółek z NIP-em → /start 503 PUBLIC_FORM_UNAVAILABLE, komunikat dla klienta bez przyczyny",
+    st.status === 503 && st.code === "PUBLIC_FORM_UNAVAILABLE" && /^Formularz jest chwilowo niedostępny — skontaktuj się z nami/.test(st.error ?? "") && !/administrator|spółk|RODO/i.test(st.error ?? "") && !st.data?.token, st);
+  const sub = await PUB("POST", "/order-intake", base(), "10.61.0.2");
+  ok("3S1b: zgłoszenie bez wybranego administratora → 503, nic nie zapisane", sub.status === 503 && sub.code === "PUBLIC_FORM_UNAVAILABLE" && countOrders() === n0, sub);
+  const stat = await PUB("GET", "/order-intake/status", undefined, "10.61.0.3");
+  ok("3S1c: /order-intake/status → available=false (biuro nie skopiuje linku)", stat.status === 200 && stat.data?.available === false, stat);
+  const prev = await ADM("/public-form-preview", "POST", {}, "/api/admin/company");
+  ok("3S1d: panel Firma: savedController „unselected” z wyraźnym ostrzeżeniem, nic nie zapisane w ustawieniu",
+    prev.data?.savedController?.status === "unselected" && /NIE przyjmuje zgłoszeń/.test(prev.data?.savedController?.warning ?? "") && setting() === "", { saved: prev.data?.savedController, setting: setting() });
+  const logged = db.select().from(schema.activityLog).where(and(eq(schema.activityLog.entityType, "public_form"), eq(schema.activityLog.field, "controller_unselected"))).all();
+  ok("3S1e: ostrzeżenie trafia do dziennika formularza (lista „ostatnie ostrzeżenia” w panelu)", logged.length >= 1, logged.length);
+
+  // Jedna kandydatka → zapisana jawnie przy pierwszym odczycie, potem logika R2 (archiwizacja ≠ inna spółka).
+  const keep = activeBefore[0]!;
+  const others = activeBefore.filter((id) => id !== keep);
+  for (const id of others) db.update(schema.companies).set({ active: false }).where(eq(schema.companies.id, id)).run();
+  const keepRow = db.select().from(schema.companies).where(eq(schema.companies.id, keep)).get()!;
+  const st1 = await PUB("GET", "/order-intake/start", undefined, "10.61.0.4");
+  ok("3S1f: dokładnie jedna aktywna spółka z NIP-em → /start 200, zapisana JAWNIE jako administrator (id + migawka)",
+    st1.status === 200 && setting() === String(keep) && !!db.select().from(schema.appSettings).where(eq(schema.appSettings.key, SNAP)).get() && (st1.data?.rodo?.text ?? "").includes(`NIP ${keepRow.nip!.trim()}`), { st: st1.status, setting: setting() });
+  for (const id of others) db.update(schema.companies).set({ active: true }).where(eq(schema.companies.id, id)).run();
+  db.update(schema.companies).set({ active: false }).where(eq(schema.companies.id, keep)).run();
+  const st2 = await PUB("GET", "/order-intake/start", undefined, "10.61.0.5");
+  ok("3S1g: po archiwizacji tej spółki klauzula dalej o NIEJ (migawka), nie o innej aktywnej spółce",
+    st2.status === 200 && (st2.data?.rodo?.text ?? "").includes(`NIP ${keepRow.nip!.trim()}`) && others.every((id) => {
+      const o = db.select().from(schema.companies).where(eq(schema.companies.id, id)).get();
+      return !(st2.data?.rodo?.text ?? "").includes(`NIP ${(o?.nip ?? "").trim()}`) || (o?.nip ?? "").trim() === keepRow.nip!.trim();
+    }), (st2.data?.rodo?.text ?? "").slice(0, 300));
+  db.update(schema.companies).set({ active: true }).where(eq(schema.companies.id, keep)).run();
+
+  // Żadnej kandydatki → 503 (status „none”).
+  deleteSetting(KEY);
+  deleteSetting(SNAP);
+  for (const id of activeBefore) db.update(schema.companies).set({ active: false }).where(eq(schema.companies.id, id)).run();
+  const st3 = await PUB("GET", "/order-intake/start", undefined, "10.61.0.6");
+  const prev3 = await ADM("/public-form-preview", "POST", {}, "/api/admin/company");
+  ok("3S1h: żadnej aktywnej spółki z NIP-em → 503 i status „none” z ostrzeżeniem", st3.status === 503 && prev3.data?.savedController?.status === "none" && /NIE przyjmuje/.test(prev3.data?.savedController?.warning ?? ""), { st3: st3.status, saved: prev3.data?.savedController });
+  for (const id of activeBefore) db.update(schema.companies).set({ active: true }).where(eq(schema.companies.id, id)).run();
+
+  // H3: stary zapis skrótem złożonym z cyfr (brak spółki o takim id) → spółka po skrócie, zamiana na id.
+  const digits = String(900000 + Math.floor(Math.random() * 99999));
+  const dCo = db.insert(schema.companies).values({ name: digits, fullName: `${P} Spółka cyfrowa`, nip: nip(), active: true }).returning().get();
+  tmpIds.push(dCo.id);
+  setSetting(KEY, digits, null);
+  deleteSetting(SNAP);
+  const st4 = await PUB("GET", "/order-intake/start", undefined, "10.61.0.7");
+  ok("3S1i (H3): stary zapis skrótem „cyfry” bez spółki o takim id → klauzula tej spółki, ustawienie zamienione na id",
+    st4.status === 200 && (st4.data?.rodo?.text ?? "").includes(`NIP ${dCo.nip}`) && setting() === String(dCo.id), { st: st4.status, setting: setting() });
+
+  // H5: ten sam wiersz, inny NIP (inna osoba prawna) → ślad w dzienniku formularza.
+  const newNip = nip();
+  db.update(schema.companies).set({ nip: newNip, fullName: `${P} Zupełnie Inna Sp. z o.o.` }).where(eq(schema.companies.id, dCo.id)).run();
+  await PUB("GET", "/order-intake/start", undefined, "10.61.0.8");
+  const h5 = db.select().from(schema.activityLog).where(and(eq(schema.activityLog.entityType, "public_form"), eq(schema.activityLog.field, "controller_nip_changed"))).all();
+  ok("3S1j (H5): zmiana NIP-u spółki-administratora pod tym samym id → wpis „controller_nip_changed” dla admina",
+    h5.some((l) => (l.summary ?? "").includes(newNip) && (l.summary ?? "").includes(dCo.nip!)), h5.map((l) => l.summary));
+
+  deleteSetting(KEY);
+  deleteSetting(SNAP);
+  for (const id of tmpIds) db.delete(schema.companies).where(eq(schema.companies.id, id)).run();
+  ensurePublicFormController();
+  __resetPublicIntakeLimits();
+  const st5 = await PUB("GET", "/order-intake/start", undefined, "10.61.0.9");
+  ok("3S1k: po jawnym wyborze administratora formularz znów działa", st5.status === 200 && !!st5.data?.token, st5.status);
+}
+
+// --------------------------------------------------------------------------------------------- 3S3 / 3S6
+{
+  __resetPublicIntakeLimits();
+  for (const link of ["https://www.google.com/maps/d/viewer?mid=1AbC", "https://www.google.pl/maps/d/u/0/edit?mid=1AbC", "https://www.google.com/maps/d/"]) {
+    const r = await PUB("POST", "/order-intake", base({ objectLocationUrl: link }), "10.62.0.1");
+    ok(`3S3a: „Moje Mapy” „${link}” → 400 przy polu`, r.status === 400 && r.code === "PUBLIC_LOCATION_URL", r);
+  }
+  const mapsDomain = await PUB("POST", "/order-intake", base({ objectLocationUrl: "https://www.google.com/maps/dir/52.1,21.1/52.2,21.2" }), "10.62.0.2");
+  ok("3S3b: zwykła ścieżka „/maps/dir” dalej przechodzi (nie myli z „/maps/d/”)", mapsDomain.status === 201, mapsDomain);
+  __resetPublicIntakeLimits();
+  for (const [txt, q] of [["52,2297, 21,0122", "52.2297,21.0122"], ["52,2297,21,0122", "52.2297,21.0122"], ["-33,8688, 151,2093", "-33.8688,151.2093"]] as const) {
+    const r = await PUB("POST", "/order-intake", base({ objectLocationUrl: txt }), "10.62.0.3");
+    const row = orderByNumber(r.data?.orderNumber);
+    ok(`3S3c: współrzędne „${txt}” (przecinek dziesiętny + przecinek-separator) → 201, zapisane q=${q}`,
+      r.status === 201 && row?.objectLocationUrl === `https://www.google.com/maps?q=${q}`, { st: r.status, e: r.error, saved: row?.objectLocationUrl });
+    __resetPublicIntakeLimits();
+  }
+  const amb = await PUB("POST", "/order-intake", base({ objectLocationUrl: "52,21,0122" }), "10.62.0.4");
+  ok("3S3d: niejednoznaczne „52,21,0122” → 400 (nie zgadujemy)", amb.status === 400 && amb.code === "PUBLIC_LOCATION_URL", amb);
+
+  __resetPublicIntakeLimits();
+  const same = await PUB("POST", "/order-intake", base({ requesterPhone: "22 123 45 67 wew. 12", contactPhone: "22 123 45 67 wew. 12" }), "10.62.0.5");
+  const sRow = orderByNumber(same.data?.orderNumber);
+  const extLines = (sRow?.notes ?? "").split("\n").filter((l) => /numer wewnętrzny 12/.test(l));
+  ok("3S6a: ten sam numer z „wew. 12” u zgłaszającego i osoby na miejscu → jedna linia w uwagach", same.status === 201 && extLines.length === 1, { st: same.status, notes: sRow?.notes });
+  __resetPublicIntakeLimits();
+  const diff = await PUB("POST", "/order-intake", base({ requesterPhone: "22 123 45 67 wew. 12", contactPhone: "22 765 43 21 wew. 12" }), "10.62.0.6");
+  const dRow = orderByNumber(diff.data?.orderNumber);
+  ok("3S6b: różne numery z tym samym wewnętrznym → dwie linie (nic nie ginie)", diff.status === 201 && (dRow?.notes ?? "").split("\n").filter((l) => /numer wewnętrzny 12/.test(l)).length === 2, dRow?.notes);
+}
+
 // --------------------------------------------------------------------------------------------- 2R3 link do lokalizacji
 {
   __resetPublicIntakeLimits();
@@ -588,7 +712,11 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const unlink = fr2 ? await ADM(`/${fr2.id}`, "PUT", { expectedUpdatedAt: fr2.updatedAt, payerContractorId: null, objectId: null }) : null;
   const fr3 = fr ? db.select().from(schema.orders).where(eq(schema.orders.id, fr.id)).get() : undefined;
   const blank = fr3 ? await ADM(`/${fr3.id}`, "PUT", { expectedUpdatedAt: fr3.updatedAt, payerNip: "" }) : null;
-  ok("2R4b: po odpięciu kartoteki pusty NIP na zleceniu firmy dalej → 400 PAYER_NIP_REQUIRED", blank?.status === 400 && blank.code === "PAYER_NIP_REQUIRED", { unlink: unlink?.status, blank });
+  ok("2R4b: po próbie odpięcia kartoteki pusty NIP na zleceniu firmy dalej → 400 PAYER_NIP_REQUIRED", blank?.status === 400 && blank.code === "PAYER_NIP_REQUIRED", { unlink: unlink?.status, blank });
+  // R4 domknięte (docs/ZLECENIA-WDROZENIE-SAM-MONTAZ-2026-11-30.md): samo odpięcie kontrahenta/obiektu → 409, bez sierot `pending`.
+  ok("2R4c: PUT {payerContractorId:null, objectId:null} → 409 ORDER_UNLINK_FORBIDDEN, kontrahent i obiekt zostają",
+    unlink?.status === 409 && unlink.code === "ORDER_UNLINK_FORBIDDEN" && fr3?.payerContractorId === fr?.payerContractorId && fr3?.objectId === fr?.objectId,
+    { unlink, fr3: [fr3?.payerContractorId, fr3?.objectId] });
 }
 
 // --------------------------------------------------------------------------------------------- 2R5 adnotacja duplikatu

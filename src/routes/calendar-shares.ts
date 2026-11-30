@@ -81,6 +81,7 @@ import {
   type JobJson,
 } from "./technik.js";
 import { appBaseUrl } from "../lib/mail-config.js";
+import { resolveBaseUrl } from "../lib/app-url.js";
 
 const app = new Hono();
 export const sharePublicRoutes = new Hono();
@@ -123,10 +124,9 @@ function publicOrigin(c: Context): string {
   // „Adres aplikacji” z Administracja → Poczta (albo APP_PUBLIC_URL) — ten sam, co w mailach (M1).
   const configured = appBaseUrl();
   if (configured) return configured;
-  const url = new URL(c.req.url);
-  const proto = c.req.header("x-forwarded-proto")?.split(",")[0]?.trim() || url.protocol.replace(/:$/, "");
-  const host = c.req.header("x-forwarded-host")?.split(",")[0]?.trim() || c.req.header("host") || url.host;
-  return `${proto}://${host}`;
+  // Retest runda 3 (S4): ta sama reguła co maile (`resolveBaseUrl`): host z walidacją formatu, schemat tylko
+  // http/https — wcześniej `X-Forwarded-Proto: javascript` dawało `javascript://…/u/<token>`.
+  return resolveBaseUrl(c);
 }
 
 // ---------------------------------------------------------------------------

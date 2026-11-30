@@ -8,6 +8,7 @@
  *
  * Tylko na KOPII bazy (test-on-copy) — fikstur nie sprząta (prefiks __BH11K__).
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { eq } from "drizzle-orm";
 import { db, schema } from "../src/db/index.js";

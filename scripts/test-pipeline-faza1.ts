@@ -14,6 +14,7 @@
  *
  *   npx tsx scripts/test-on-copy.ts scripts/test-pipeline-faza1.ts
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { and, eq, inArray, like, or } from "drizzle-orm";
 import { db, schema } from "../src/db/index.js";
@@ -390,7 +391,11 @@ try {
     payerInvoiceEmail: "faktury@example.invalid",
     cameraCount: 6,
     serviceStartDate: "2026-12-15",
-    noSubscription: true,   // Ekipa S (S-3): nowy obiekt z usługą abonamentową bez kwoty — jawne „bez abonamentu”
+    // Ekipa S (S-3) wymaga przy usłudze abonamentowej kwoty albo jawnego „bez abonamentu”. Od migracji 0128 (D4/A7)
+    // „bez abonamentu” = sam montaż: nowy obiekt NIE dostaje usług abonamentowych — a 2k sprawdza okresy usług,
+    // więc wygrana idzie z abonamentem.
+    monthlyAmount: 450,
+    contractLengthMonths: 24,
   });
   ok("2k: wygrana prospekta bez oferty → 201 (nowy klient i obiekt)", winP.status === 201 && winP.data.createdContractor && winP.data.createdObject, winP);
   if (winP.status === 201) {

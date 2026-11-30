@@ -9,6 +9,7 @@
  * Sieci nie ma: OSRM i Nominatim idą przez wstrzyknięty `setGeoFetch`, więc
  * wynik zależy wyłącznie od tego, co ten mock odpowie (albo czego nie odpowie).
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { eq } from "drizzle-orm";
 import { db, schema } from "../src/db/index.js";

@@ -10,6 +10,7 @@
  *
  * Nie dotyka bazy — testuje wyłącznie src/lib/mf-whitelist.ts.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import {
   lookupCompanyByNip,
   isMfError,

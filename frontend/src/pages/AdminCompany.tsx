@@ -669,7 +669,7 @@ export function AdminCompany() {
             label="Spółka-administrator danych"
             source={source("publicFormControllerCompany")}
             dirty={isDirty("publicFormControllerCompany")}
-            description="Spółka z kartoteki Spółek — z niej bierzemy pełną nazwę, adres, NIP i KRS do klauzuli. Domyślnie: pierwsza aktywna spółka z NIP-em."
+            description="Spółka z kartoteki Spółek — z niej bierzemy pełną nazwę, adres, NIP i KRS do klauzuli. Bez wyboru: jedyna aktywna spółka z NIP-em zostaje wybrana automatycznie; przy kilku formularz NIE przyjmuje zgłoszeń, dopóki tu nie wybierzesz."
           >
             {/* Retest P5: lista wyboru zamiast tekstu — literówka nie podmieni po cichu administratora danych. */}
             <select
@@ -680,7 +680,7 @@ export function AdminCompany() {
               aria-invalid={pfPreview?.controller.matched === false ? true : undefined}
               onChange={(e) => setField("publicFormControllerCompany", e.target.value)}
             >
-              <option value="">— domyślna (pierwsza aktywna spółka z NIP-em) —</option>
+              <option value="">— nie wybrano —</option>
               {/* Retest runda 2 (R2): wartość = id spółki (trwały identyfikator), nie skrót. */}
               {pfController && pfPreview && !pfPreview.companies.some((c) => String(c.id) === pfController) && (
                 <option value={pfController}>

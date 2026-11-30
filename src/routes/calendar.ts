@@ -20,6 +20,7 @@
  *  - re-eksporty (ApiError, etykiety, loadEvents, parseInput) dla dotychczasowych importów
  */
 import { Hono, type Context } from "hono";
+import { resolveBaseUrl } from "../lib/app-url.js";
 import { randomBytes } from "crypto";
 import { createReadStream, statSync } from "node:fs";
 import { Readable } from "node:stream";
@@ -1270,9 +1271,13 @@ app.get("/pick/contacts", (c) => {
 // Feed ICS: POST /feed-token (chronione) + GET /feed.ics?token= (publiczne)
 // ---------------------------------------------------------------------------
 
-function feedUrl(c: { req: { url: string } }, token: string): string {
-  const origin = new URL(c.req.url).origin;
-  return `${origin}/api/calendar/feed.ics?token=${token}`;
+/**
+ * Retest runda 3 (S4): adres z `resolveBaseUrl` (adres aplikacji z ustawień → `Origin` → nagłówki proxy z walidacją
+ * hosta, schemat tylko http/https) — jedna reguła z mailami i linkami do wydarzeń. Bez poprawnego źródła: ścieżka
+ * względna (front i tak składa pełny adres z `window.location`).
+ */
+function feedUrl(c: { req: { url: string; header(name: string): string | undefined } }, token: string): string {
+  return `${resolveBaseUrl(c)}/api/calendar/feed.ics?token=${token}`;
 }
 
 app.post("/feed-token", (c) => {

@@ -25,6 +25,7 @@
 // MUSI stać przed pierwszym wywołaniem serwisu importu (czytany przy każdym parse).
 process.env.ALFA_SHOP_IMPORT_NO_FETCH = "1";
 
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";

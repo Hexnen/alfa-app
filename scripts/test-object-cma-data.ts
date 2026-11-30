@@ -17,6 +17,7 @@
  *
  * Sprząta po sobie (prefiks fikstur), także przy błędzie.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { existsSync, readFileSync } from "node:fs";
 import { Hono } from "hono";
 import Database from "better-sqlite3";

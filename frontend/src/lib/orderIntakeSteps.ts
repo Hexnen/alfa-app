@@ -3,7 +3,8 @@ import type { Dispatch, SetStateAction } from "react";
 import { validateNIP } from "./nip";
 import { todayIsoLocal } from "./utils";
 import type { ObjectServiceInput } from "./api";
-import { AMOUNT_RULES, COUNT_RULES, MONTHS_RULES, numberFieldError, numberFieldValue, type DecimalRules } from "./numberField";
+import { AMOUNT_RULES, COUNT_RULES, MONTHS_RULES, SETUP_AMOUNT_RULES, numberFieldError, numberFieldValue, type DecimalRules } from "./numberField";
+import { SERVICE_BY_KEY, type ServiceKey } from "./serviceRegistry";
 
 /**
  * Shared 8-step config for BOTH order-intake forms (internal
@@ -59,6 +60,18 @@ export interface OrderIntakeFormState {
   contractLengthMonths: string;
   rentalAmount: string;
   rentalLengthMonths: string;
+  /**
+   * Migracja 0128 (D2): wdrożenie / montaż jednorazowo netto — tekst pola (A1). Tylko formularz wewnętrzny;
+   * publiczny go nie pokazuje ani nie wysyła (kwoty ustala biuro).
+   */
+  setupAmount: string;
+  /** Źródło kwoty wdrożenia z prefillu oferty („wg oferty VT/…”) — bez pola na ekranie, idzie z kwotą. */
+  setupNote: string;
+  /**
+   * Migracja 0128 (D4, błąd A7): jawne „sam montaż / jednorazowo — bez abonamentu”. Bez abonamentu (puste/0) i bez tego
+   * zaznaczenia formularz wewnętrzny nie wyśle zlecenia. Nowy obiekt „sam montaż” nie dostaje okresów usług abonamentowych.
+   */
+  noSubscription: boolean;
   // 7. Terminy
   installationStartDate: string;
   serviceStartDate: string;
@@ -107,6 +120,9 @@ export const emptyIntakeState: OrderIntakeFormState = {
   contractLengthMonths: "",
   rentalAmount: "",
   rentalLengthMonths: "",
+  setupAmount: "",
+  setupNote: "",
+  noSubscription: false,
   installationStartDate: "",
   serviceStartDate: "",
   notes: "",
@@ -138,6 +154,17 @@ export function servicesFromAnswers(
     out.push({ service: "wideorecepcja", startDate, endDate: null });
   }
   return out;
+}
+
+/** Migracja 0128 (D4): okresy bez usług abonamentowych — zakres nowego obiektu „sam montaż, bez abonamentu”. */
+export function withoutSubscriptionServices(services: ObjectServiceInput[]): ObjectServiceInput[] {
+  return services.filter((s) => !SERVICE_BY_KEY[s.service as ServiceKey]?.subscription);
+}
+
+/** Kwota abonamentu z tekstu pola ≥ 1 grosz (pusta, 0, 0,004 = brak abonamentu — jak backend i arkusz wygranej). */
+export function hasSubscriptionAmount(raw: string): boolean {
+  const n = numberFieldValue(raw);
+  return n != null && n >= 0.01;
 }
 
 /**
@@ -296,6 +323,7 @@ export const NUMBER_FIELDS: { key: keyof OrderIntakeFormState; label: string; ru
   { key: "monthlyGi", label: "w tym grupa interwencyjna", rules: AMOUNT_RULES },
   { key: "monthlyOfi", label: "w tym ochrona fizyczna", rules: AMOUNT_RULES },
   { key: "rentalAmount", label: "Dzierżawa", rules: AMOUNT_RULES },
+  { key: "setupAmount", label: "Wdrożenie / montaż jednorazowo", rules: SETUP_AMOUNT_RULES },
   { key: "contractLengthMonths", label: "Długość kontraktu", rules: MONTHS_RULES },
   { key: "rentalLengthMonths", label: "Długość dzierżawy", rules: MONTHS_RULES },
 ];
@@ -350,6 +378,8 @@ export const FIELD_STEP: Partial<Record<keyof OrderIntakeFormState, OrderIntakeS
   contractLengthMonths: "scope",
   rentalAmount: "scope",
   rentalLengthMonths: "scope",
+  setupAmount: "scope",
+  noSubscription: "scope",
   objectServices: "scope",
   installationStartDate: "terms",
   serviceStartDate: "terms",
@@ -383,6 +413,8 @@ const SERVER_LABEL_FIELD: [RegExp, keyof OrderIntakeFormState][] = [
   [/Długość umowy/, "contractLengthMonths"],
   [/Długość dzierżawy/, "rentalLengthMonths"],
   [/Dzierżawa/, "rentalAmount"],
+  [/Wdrożenie/, "setupAmount"],
+  [/bez abonamentu|Sam montaż/i, "noSubscription"],
   [/rozpoczęcia montażu|Termin montażu/, "installationStartDate"],
   [/rozpoczęcia usługi|startu usługi|Data zmiany/, "serviceStartDate"],
   [/Uwagi/, "notes"],
@@ -457,10 +489,10 @@ export function validateStep(
      * łapie oba formularze: wewnętrzny ma jawną listę okresów, publiczny tylko
      * odpowiedzi, z których ta lista dopiero powstanie (`servicesFromAnswers`).
      */
-    const needsStart =
-      form.objectServices.length > 0 ||
-      form.isCameraInstallation ||
-      form.videoReception;
+    // Migracja 0128 (D4/A7): „sam montaż, bez abonamentu” nie zakłada usług abonamentowych — bez wymaganej daty startu.
+    const needsStart = form.noSubscription
+      ? withoutSubscriptionServices(form.objectServices).length > 0
+      : form.objectServices.length > 0 || form.isCameraInstallation || form.videoReception;
     if (needsStart && form.serviceStartDate.trim() === "") {
       return fail(
         "serviceStartDate",

@@ -8,6 +8,7 @@
  * zestawów, izolację między userami (cudzy zestaw → 404) i przełączanie domyślnego.
  * Sprząta po sobie HARD (zestawy o nazwach z prefiksem), także przy błędzie.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { db, schema } from "../src/db/index.js";
 import { and, eq, like, or } from "drizzle-orm";

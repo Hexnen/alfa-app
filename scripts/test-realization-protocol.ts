@@ -15,6 +15,7 @@
  * (poza danymi produkcyjnymi — realne realizacje 1–26 i protokoły 1–25 nie są dotykane).
  * Sprząta po sobie HARD (protokoły + realizacje testowe), także przy błędzie.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { db, schema } from "../src/db/index.js";
 import { asc, eq, inArray, like } from "drizzle-orm";

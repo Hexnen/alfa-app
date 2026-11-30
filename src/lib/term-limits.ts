@@ -14,6 +14,8 @@ export const MIN_CONTRACT_MONTHS = 1;
 export const MAX_CONTRACT_MONTHS = 120;
 /** Kwota miesięczna netto (abonament, linie ZDW/OFI/GI, dzierżawa) — sufit „literówki”, nie biznesu. */
 export const MAX_MONTHLY_NET = 1_000_000;
+/** Kwota jednorazowa netto (wdrożenie/montaż: oferta V-Tools, zlecenie — migracja 0128) — sufit „literówki”. */
+export const MAX_SETUP_NET = 10_000_000;
 /** Najwcześniejsza sensowna data warunków (start usługi, koniec umowy). */
 export const MIN_TERM_DATE = "2000-01-01";
 /** Start usługi najpóźniej tyle lat od dziś. */
@@ -75,11 +77,11 @@ export function monthsError(v: unknown, label: string): string | null {
   return null;
 }
 
-export function amountError(v: unknown, label: string): string | null {
+export function amountError(v: unknown, label: string, max: number = MAX_MONTHLY_NET): string | null {
   if (v === null || v === undefined || v === "") return null;
   const n = strictNumber(v);
   if (!Number.isFinite(n) || n < 0) return `${label}: kwota nie może być ujemna`;
-  if (n > MAX_MONTHLY_NET) return `${label}: maksymalnie ${MAX_MONTHLY_NET.toLocaleString("pl-PL")} zł`;
+  if (n > max) return `${label}: maksymalnie ${max.toLocaleString("pl-PL")} zł`;
   return null;
 }
 

@@ -17,6 +17,7 @@
  * kamer, pakiety 6–10 nieaktywne, ilości całkowite, wysyłka oferty.
  * Dodatkowo: odmowa przy nieaktualnych migracjach i przy nieistniejącej bazie.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, copyFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";

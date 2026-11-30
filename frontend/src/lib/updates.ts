@@ -63,10 +63,25 @@ export interface VersionUpdate {
  */
 export const UPDATES_CURRENT: VersionUpdate[] = [
   {
-    version: "1.26.3–1.27.0",
+    version: "1.26.3–1.27.1",
     date: "2026-11-30",
     title: "Powiadomienia o zleceniach i formularz dla klienta",
     entries: [
+      {
+        text: "Kwota wdrożenia ma w zleceniu własne pole, zamiast ginąć w uwagach",
+        type: "feat",
+        module: "kadry",
+      },
+      {
+        text: "Zlecenie bez abonamentu wymaga zaznaczenia „sam montaż”, więc nie wyjdzie przez pomyłkę z pustym abonamentem",
+        type: "tweak",
+        module: "kadry",
+      },
+      {
+        text: "W pakietach i ofertach rozliczenie wynika z rodzaju pozycji: sprzęt i robocizna jednorazowo, abonament miesięcznie",
+        type: "fix",
+        module: "techniczny",
+      },
       {
         text: "Każde nowe zlecenie może przychodzić mailem na jedną wskazaną skrzynkę, bez zaglądania na listę zleceń",
         type: "feat",

@@ -16,6 +16,7 @@
  * admin dostaje dokładnie plik (+ wpis w dzienniku), nie-admin 403, nazwy z `..`, `/`,
  * ścieżki bezwzględne, spoza listy i dowiązanie do pliku poza katalogiem kopii → 400/404.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -46,6 +47,20 @@ async function main() {
   if (!source || resolve(source) === resolve("data/alfa.db")) {
     console.error("Ten test zapisuje do bazy — uruchom go przez scripts/test-on-copy.ts (ALFA_DB_PATH = kopia).");
     process.exit(1);
+  }
+  // Rozliczenie wynika z rodzaju (docs/PAKIETY-ROZLICZENIE-2026-11-30.md) — katalog startowy zgodny z regułą.
+  {
+    const { billingRuleError } = await import("../src/lib/offer-item-billing.js");
+    const items = (pakiety as { name: string; items: { kind: string; billing: string; ref?: string }[] }[]).flatMap((p) =>
+      p.items.map((it) => ({ pkg: p.name, ref: it.ref, err: billingRuleError(it.kind as never, it.billing as never) }))
+    );
+    const bad = items.filter((i) => i.err);
+    ok(`RB: katalog startowy — wszystkie ${items.length} pozycji pakietów mają rozliczenie zgodne z rodzajem`, bad.length === 0, bad);
+    ok("RB: reguła odrzuca „Robocizna, miesięcznie” i „Abonament, jednorazowo”, „Inne” — wolny wybór",
+      !!billingRuleError("labour", "monthly") && !!billingRuleError("subscription", "one_time") && !!billingRuleError("material", "monthly") &&
+        billingRuleError("other", "monthly") === null && billingRuleError("other", "one_time") === null);
+    const seedSrc = readFileSync("src/lib/catalog-seed.ts", "utf8");
+    ok("RB: walidacja seeda (enumChecks) stosuje regułę → SeedError", /billingRuleError\(it\.kind[\s\S]{0,120}throw new SeedError\(ruleErr\)/.test(seedSrc));
   }
   const repoBackups = existsSync("data/backups") ? readdirSync("data/backups").length : 0;
   const work = mkdtempSync(join(tmpdir(), "admin-seed-"));

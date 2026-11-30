@@ -29,6 +29,7 @@
  *
  * Sprząta po sobie (technicy, konta, wpisy geo_cache testu), także przy błędzie.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { Hono } from "hono";
 import { inArray, like, sql } from "drizzle-orm";
 import { db, schema } from "../src/db/index.js";

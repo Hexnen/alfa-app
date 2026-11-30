@@ -7,6 +7,7 @@
  * GeoJSON-u (porty, rzeka graniczna — tolerancja VOIVODESHIP_EDGE_TOLERANCE_KM),
  * zagranica i otwarte morze → null. BUGHUNT-2026-11-D (Ustka port, Gubin).
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {

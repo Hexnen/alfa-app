@@ -489,8 +489,18 @@ export const orders = sqliteTable("orders", {
   /** Dzierżawa w zł NETTO (bez VAT). */
   rentalAmount: real("rental_amount"),
   rentalLengthMonths: integer("rental_length_months"),
+  /**
+   * Migracja 0128 (decyzja D2): jednorazowa kwota wdrożenia/montażu w zł NETTO. Nie jest abonamentem —
+   * nie wchodzi w kwoty miesięczne obiektu ani w MRR analityki (docs/ZLECENIA-WDROZENIE-SAM-MONTAZ-2026-11-30.md).
+   * Starsze zlecenia mają ją tylko jako linię „Wdrożenie wg oferty …” w uwagach (bez backfillu).
+   */
+  setupAmount: real("setup_amount"),
+  /** Krótki opis źródła kwoty wdrożenia („wg oferty VT/2026/0012”). */
+  setupNote: text("setup_note"),
+  /** Migracja 0128 (decyzja D4): jawne „sam montaż / jednorazowo — bez abonamentu”. */
+  noSubscription: integer("no_subscription", { mode: "boolean" }).default(false).notNull(),
   invoiceIssuer: text("invoice_issuer"),
-  
+
   // Status i daty
   /**
    * OKRESY USŁUG zakładanego obiektu (`ObjectServiceInput[]` jako JSON).

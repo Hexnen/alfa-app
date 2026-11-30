@@ -346,6 +346,10 @@ app.post("/test-smtp", async (c) => {
     return c.json({ success: false, error: `„${to}” nie jest poprawnym adresem e-mail` }, 400);
   }
 
+  // Retest runda 3 (S2): ten sam limit co testowe zlecenie/powiadomienie (dowolny adresat = ta sama furtka).
+  const limited = testOrderRateLimit(user.id);
+  if (limited) return c.json({ success: false, error: limited }, 429);
+
   const mail = buildTestMail(values);
   const result = await sendMail({
     to: [to],
@@ -415,30 +419,40 @@ function payloadWithCheck() {
 
 /**
  * Limit nadużyć (poza `requireAdmin`): na admina najwyżej 1 wysyłka na 5 s i 10 na 10 min —
- * wspólny dla testowego zlecenia i testowego powiadomienia. W pamięci procesu (restart zeruje).
+ * wspólny dla testowego zlecenia, testowego powiadomienia i testu SMTP (`/test-smtp`, retest runda 3 — S2).
+ * Do tego limit GLOBALNY (wszyscy admini razem): 20 na 10 min — drugi admin nie otwiera drugiej puli.
+ * W pamięci procesu (restart zeruje).
  */
 const TEST_ORDER_MIN_GAP_MS = 5_000;
 const TEST_ORDER_WINDOW_MS = 10 * 60_000;
 const TEST_ORDER_MAX_IN_WINDOW = 10;
+const TEST_ORDER_MAX_GLOBAL = 20;
 const testOrderHits = new Map<number, number[]>();
+let testOrderGlobalHits: number[] = [];
 
 function testOrderRateLimit(userId: number): string | null {
   const now = Date.now();
   const hits = (testOrderHits.get(userId) ?? []).filter((t) => now - t < TEST_ORDER_WINDOW_MS);
+  testOrderGlobalHits = testOrderGlobalHits.filter((t) => now - t < TEST_ORDER_WINDOW_MS);
   if (hits.length && now - hits[hits.length - 1] < TEST_ORDER_MIN_GAP_MS) {
     return "Poczekaj kilka sekund przed kolejną wysyłką testową.";
   }
   if (hits.length >= TEST_ORDER_MAX_IN_WINDOW) {
     return `Limit wysyłek testowych: ${TEST_ORDER_MAX_IN_WINDOW} na 10 minut — spróbuj za chwilę.`;
   }
+  if (testOrderGlobalHits.length >= TEST_ORDER_MAX_GLOBAL) {
+    return `Limit wysyłek testowych dla wszystkich administratorów: ${TEST_ORDER_MAX_GLOBAL} na 10 minut — spróbuj za chwilę.`;
+  }
   hits.push(now);
   testOrderHits.set(userId, hits);
+  testOrderGlobalHits.push(now);
   return null;
 }
 
 /** TYLKO DLA TESTÓW: czyści limit wysyłek testowych. */
 export function __resetTestOrderRateLimit() {
   testOrderHits.clear();
+  testOrderGlobalHits = [];
 }
 
 /** Adres zalogowanego admina — tylko gdy login jest adresem e-mail (bywa samą nazwą, np. „msajdak”). */

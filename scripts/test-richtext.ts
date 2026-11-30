@@ -7,6 +7,7 @@
  * zamienia zwrócone bloki na elementy, więc to jest właściwe miejsce na
  * pilnowanie składni.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import {
   findQuotedHistory,
   findSignature,

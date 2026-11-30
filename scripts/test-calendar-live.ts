@@ -17,6 +17,7 @@
  * importuje `src/db/index.js` (otworzyłby produkcyjną bazę) — do sesji używa surowego
  * better-sqlite3 na kopii.
  */
+import "./lib/require-copy.js"; // strażnik: tylko kopia bazy, nigdy serwer dev (pierwszy import — przed src/db)
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, rmSync } from "node:fs";

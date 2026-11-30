@@ -555,6 +555,10 @@ export function sampleTestOrder(variant: TestOrderVariant): OrderMailInput {
     contractLengthMonths: 36,
     rentalAmount: 350,
     rentalLengthMonths: 36,
+    // Migracja 0128 (D2): przykładowe wdrożenie jednorazowe — widać wiersz „Wdrożenie jednorazowo” i jego udział w sumie.
+    setupAmount: 4500,
+    setupNote: "wg oferty VT/TEST/0001",
+    noSubscription: false,
     objectServices: [
       { service: "kamery", startDate: start, endDate: end, cameraCount: 8 },
       { service: "gi", startDate: start, endDate: end, cameraCount: null },
@@ -576,6 +580,8 @@ export function sampleTestOrder(variant: TestOrderVariant): OrderMailInput {
       contractLengthMonths: null,
       rentalAmount: null,
       rentalLengthMonths: null,
+      setupAmount: null,
+      setupNote: null,
       vtoolsOfferNumber: null,
       invoiceIssuer: null,
       megaphoneCount: null,

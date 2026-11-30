@@ -91,6 +91,7 @@ import { pickLeadOffer } from "../lib/lead-offer-choice.js";
 import { externalOfferLabel, externalOffersOf, mergeOfferCandidates } from "../lib/lead-external-offers.js";
 import { zonedNow, zonedToday } from "../lib/tz.js";
 import { ambiguousAmountError } from "../lib/money.js";
+import { billingRuleError, forcedBilling, packageItemLegacyKey } from "../lib/offer-item-billing.js";
 
 const app = new Hono();
 
@@ -1478,7 +1479,13 @@ interface PackageItemInput {
   unitPriceOverride: number | null;
 }
 
-function parsePackageItems(raw: unknown): PackageItemInput[] {
+/**
+ * `legacyKeys` — kombinacje rodzaj×rozliczenie pozycji, które pakiet MIAŁ przed
+ * zapisem (PUT podmienia pozycje w całości). Taka pozycja przechodzi bez zmian
+ * mimo reguły „rozliczenie wynika z rodzaju” — dane sprzed reguły nie blokują
+ * zapisu nazwy pakietu; edytor pokazuje przy nich „nietypowe rozliczenie”.
+ */
+function parsePackageItems(raw: unknown, legacyKeys?: Set<string>): PackageItemInput[] {
   if (!Array.isArray(raw)) return [];
   const parsed = raw.map((entry, i) => {
     if (typeof entry !== "object" || entry === null)
@@ -1513,14 +1520,25 @@ function parsePackageItems(raw: unknown): PackageItemInput[] {
         `Pozycja ${i + 1}: zakres od ${paramMin} do ${paramMax} jest pusty — ta pozycja nigdy by nie weszła`
       );
 
+    // Rozliczenie wynika z rodzaju (docs/PAKIETY-ROZLICZENIE-2026-11-30.md):
+    // pominięte → narzucone przez rodzaj; sprzeczne → 400 (chyba że to pozycja sprzed reguły).
+    const kind = oneOf(e.kind, OFFER_ITEM_KINDS, "material");
+    const billing =
+      e.billing === undefined || e.billing === null || e.billing === ""
+        ? forcedBilling(kind) ?? "one_time"
+        : oneOf(e.billing, OFFER_ITEM_BILLINGS, "one_time");
+    const ruleErr = billingRuleError(kind, billing, `Pozycja ${i + 1}${name ? ` („${name}”)` : ""}: `);
+    if (ruleErr && !legacyKeys?.has(packageItemLegacyKey({ source, warehouseItemId, serviceId, name, kind, billing })))
+      throw new ApiError(400, ruleErr);
+
     return {
       source,
       warehouseItemId,
       serviceId,
       name,
       unit: str(e.unit) || "szt",
-      kind: oneOf(e.kind, OFFER_ITEM_KINDS, "material"),
-      billing: oneOf(e.billing, OFFER_ITEM_BILLINGS, "one_time"),
+      kind,
+      billing,
       qtyBase: qtyNum(e.qtyBase, `Pozycja ${i + 1}: ilość stała`, 0) ?? 0,
       qtyPerParam: qtyNum(e.qtyPerParam, `Pozycja ${i + 1}: mnożnik parametru`, 0) ?? 0,
       paramKey: str(e.paramKey) || null,
@@ -1846,7 +1864,11 @@ app.put("/packages/:id{[0-9]+}", async (c) => {
   return guard(c, () => {
     const id = requireId(c.req.param("id"), "identyfikator pakietu");
     const head = parsePackageHead(body);
-    const items = parsePackageItems(body.items);
+    const legacyKeys = new Set(
+      db.select().from(schema.offerPackageItems).where(eq(schema.offerPackageItems.packageId, id)).all()
+        .map((it) => packageItemLegacyKey(it))
+    );
+    const items = parsePackageItems(body.items, legacyKeys);
     const updated = db.transaction((tx) => {
       const before = tx
         .select()
@@ -3673,6 +3695,19 @@ app.post("/:id{[0-9]+}/items", async (c) => {
 
       const name = str(body.name) || label?.name || "";
       if (!name) throw new ApiError(400, "Pozycja musi mieć nazwę");
+      // Rozliczenie wynika z rodzaju (docs/PAKIETY-ROZLICZENIE-2026-11-30.md).
+      // Pominięte pole dopasowuje się do podanego; sprzeczna para → 400.
+      const billingGiven = body.billing !== undefined && body.billing !== null && body.billing !== "";
+      const kind = oneOf(
+        body.kind,
+        OFFER_ITEM_KINDS,
+        body.kind === undefined && billingGiven && str(body.billing) === "monthly" ? "subscription" : "material"
+      );
+      const billing = billingGiven
+        ? oneOf(body.billing, OFFER_ITEM_BILLINGS, "one_time")
+        : forcedBilling(kind) ?? "one_time";
+      const ruleErr = billingRuleError(kind, billing, `Pozycja „${name}”: `);
+      if (ruleErr) throw new ApiError(400, ruleErr);
       const qty = qtyNum(body.qty, "Ilość", 1) ?? 1;
       // O2: ilość niepodzielna sprawdzana przy zapisie, nie dopiero przy akceptacji.
       assertWholeQtySync(tx, [{ name, qty, source, warehouseItemId }]);
@@ -3694,8 +3729,8 @@ app.post("/:id{[0-9]+}/items", async (c) => {
           name,
           unit: str(body.unit) || label?.unit || "szt",
           qty,
-          kind: oneOf(body.kind, OFFER_ITEM_KINDS, "material"),
-          billing: oneOf(body.billing, OFFER_ITEM_BILLINGS, "one_time"),
+          kind,
+          billing,
           // Domyślnie ceny z kartoteki; jawnie podane w body mają pierwszeństwo.
           // O12: koszt z ciała tylko od konta, które koszty WIDZI — inaczej kartoteka.
           unitCost:
@@ -3740,6 +3775,20 @@ app.put("/:id{[0-9]+}/items/:iid{[0-9]+}", async (c) => {
         .all()[0];
       if (!item) throw new ApiError(404, "Nie znaleziono pozycji");
       const nextQty = body.qty === undefined ? item.qty : qtyNum(body.qty, "Ilość", item.qty) ?? item.qty;
+      // Rozliczenie wynika z rodzaju. Zmiana samego rodzaju przestawia rozliczenie;
+      // sprzeczna para → 400. Pozycja sprzed reguły (np. Robocizna miesięcznie)
+      // edytuje się dalej (ilość, cena), dopóki nikt nie rusza rodzaju/rozliczenia.
+      const nextKind = body.kind === undefined ? item.kind : oneOf(body.kind, OFFER_ITEM_KINDS, item.kind);
+      const nextBilling =
+        body.billing !== undefined && body.billing !== null && body.billing !== ""
+          ? oneOf(body.billing, OFFER_ITEM_BILLINGS, item.billing)
+          : nextKind !== item.kind
+            ? forcedBilling(nextKind) ?? item.billing
+            : item.billing;
+      if (nextKind !== item.kind || nextBilling !== item.billing) {
+        const ruleErr = billingRuleError(nextKind, nextBilling, `Pozycja „${item.name}”: `);
+        if (ruleErr) throw new ApiError(400, ruleErr);
+      }
       // O2: ilość niepodzielna — przy zapisie, z nazwą pozycji.
       assertWholeQtySync(tx, [{ ...item, qty: nextQty }]);
 
@@ -3748,8 +3797,8 @@ app.put("/:id{[0-9]+}/items/:iid{[0-9]+}", async (c) => {
           name: body.name === undefined ? item.name : str(body.name) || item.name,
           unit: body.unit === undefined ? item.unit : str(body.unit) || item.unit,
           qty: nextQty,
-          kind: oneOf(body.kind, OFFER_ITEM_KINDS, item.kind),
-          billing: oneOf(body.billing, OFFER_ITEM_BILLINGS, item.billing),
+          kind: nextKind,
+          billing: nextBilling,
           // `null` czyści koszt („nieznany”); pominięte pole nic nie zmienia.
           // O12: konto bez klucza kosztów nie zmienia kosztu (pole ignorowane).
           unitCost:
@@ -4096,8 +4145,10 @@ function leaseMonthsOf(offer: Pick<Offer, "leaseMode" | "leaseMonths">): number 
  */
 export function offerToOrderFields(
   offer: Pick<Offer, "site" | "address" | "contractMonths" | "leaseMode" | "leaseMonths" | "salespersonId" | "number">,
-  totals: Pick<OfferTotals, "monthlyPriceNet" | "leaseMonthlyNet">
+  totals: Pick<OfferTotals, "monthlyPriceNet" | "leaseMonthlyNet" | "oneTimePayable">
 ) {
+  // Migracja 0128 (D2): wdrożenie (kwota jednorazowa po rabacie, jak `estimated_setup` szansy) — pole zlecenia.
+  const setup = totals.oneTimePayable != null && totals.oneTimePayable >= 0.005 ? Math.round(totals.oneTimePayable * 100) / 100 : null;
   return {
     objectName: offer.site || "—",
     objectAddress: offer.address || null,
@@ -4105,6 +4156,8 @@ export function offerToOrderFields(
     contractLengthMonths: offer.contractMonths ?? null,
     rentalAmount: totals.leaseMonthlyNet || null,
     rentalLengthMonths: leaseMonthsOf(offer),
+    setupAmount: setup,
+    setupNote: setup != null ? `wg oferty nr ${offer.number}` : null,
     salespersonId: offer.salespersonId,
     notes: `Z oferty ${offer.number}`,
   } satisfies Partial<typeof schema.orders.$inferInsert>;
