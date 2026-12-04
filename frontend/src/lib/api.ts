@@ -7971,6 +7971,11 @@ export interface CalendarFilterSetFilters {
   technicianIds: number[];
   protocol: "" | "with" | "without";
   realization: "" | "with" | "without";
+  /**
+   * Filtr „Utworzył” (id użytkowników; 0 = wydarzenia bez autora). Opcjonalne —
+   * zestawy zapisane przed wprowadzeniem filtra nie mają tego pola.
+   */
+  createdByIds?: number[];
   /** "dayGridMonth" | "timeGridWeek" | "timeGridDay" | "listWeek" | "board" */
   view?: string;
   weekends?: boolean;

@@ -61,7 +61,7 @@ import {
   ListChecks,
   Loader2,
   Mail,
-  MoreHorizontal,
+  MoreVertical,
   MousePointerClick,
   MoveRight,
   Pencil,
@@ -188,8 +188,17 @@ import {
 } from "@/components/CalendarEventBadges";
 import { WeatherMark } from "@/components/CalendarWeather";
 import { FilterSets } from "@/components/calendar/FilterSets";
+import {
+  AppliedFilters,
+  CreatedByFilter,
+  FilterGroup,
+  FiltersPopover,
+  NO_AUTHOR_ID,
+  type AppliedFilterChip,
+  type CreatedByOption,
+} from "@/components/calendar/CalendarFilterBar";
 import { RoutePlanner } from "@/components/calendar/RoutePlanner";
-import { Tooltip, applyTip, blockTooltips, hideTooltip, tip } from "@/components/ui/tooltip";
+import { applyTip, blockTooltips, hideTooltip, tip, type RichTip } from "@/components/ui/tooltip";
 import { AssistantDrawer, type AssistantEventChangeKind, type AssistantPreview } from "@/components/assistant/AssistantDrawer";
 import { departureAt, departureLine } from "@/lib/travel";
 import { cn } from "@/lib/utils";
@@ -297,6 +306,14 @@ const plEvents = (n: number) => {
   return t >= 2 && t <= 4 && (h < 12 || h > 14) ? "wydarzenia" : "wydarzeń";
 };
 
+/** Dymek kafelka + dyskretna linia „Utworzył: …” (filtr „Utworzył” musi mieć odbicie na wydarzeniu). */
+const withAuthorRow = (t: RichTip, ev: CalendarEvent): RichTip =>
+  ev.createdByLabel ? { ...t, rows: [...(t.rows ?? []), { label: "Utworzył", text: ev.createdByLabel }] } : t;
+
+/** Nazwa autora do filtra „Utworzył” (z mapy znanych nazw albo zastępcza). */
+const authorLabel = (id: number, names: Record<string, string>) =>
+  id === NO_AUTHOR_ID ? "Bez autora (konto usunięte)" : (names[id] ?? `Użytkownik #${id}`);
+
 /** Wartość chipa rozliczenia: konkretne rozliczenie albo „bez rozliczenia”. */
 type BillingFilterValue = CalendarBilling | "none";
 /** Filtr protokołu: „” = wszystkie. */
@@ -316,6 +333,13 @@ interface StoredFilters {
   billings: BillingFilterValue[];
   protocol: ProtocolFilterValue;
   realization: RealizationFilterValue;
+  /** Filtr „Utworzył” — id autorów; `NO_AUTHOR_ID` (0) = wydarzenia bez autora. */
+  createdByIds: number[];
+  /**
+   * Ostatnio znane nazwy wybranych autorów — żeby czip „Utworzył: …” miał nazwę
+   * także po odświeżeniu i w okresie, w którym ta osoba nic nie utworzyła.
+   */
+  createdByNames: Record<string, string>;
 }
 const isType = (v: unknown): v is CalendarEventType =>
   typeof v === "string" && v in EVENT_TYPE_META;
@@ -335,6 +359,8 @@ const EMPTY_FILTERS: StoredFilters = {
   billings: [],
   protocol: "",
   realization: "",
+  createdByIds: [],
+  createdByNames: {},
 };
 
 /** Filtry z localStorage (walidowane — nieznane wartości pomijamy). */
@@ -355,6 +381,17 @@ function readStoredFilters(cfg: CalendarConfig): StoredFilters {
       billings: Array.isArray(j.billings) ? j.billings.filter(isBilling) : [],
       protocol: isProtocolFilter(j.protocol) ? j.protocol : "",
       realization: isRealizationFilter(j.realization) ? j.realization : "",
+      createdByIds: Array.isArray(j.createdByIds)
+        ? j.createdByIds.filter((x): x is number => Number.isInteger(x) && (x as number) >= 0)
+        : [],
+      createdByNames:
+        j.createdByNames && typeof j.createdByNames === "object" && !Array.isArray(j.createdByNames)
+          ? Object.fromEntries(
+              Object.entries(j.createdByNames as Record<string, unknown>).filter(
+                (e): e is [string, string] => typeof e[1] === "string"
+              )
+            )
+          : {},
     };
   } catch {
     return EMPTY_FILTERS;
@@ -369,7 +406,8 @@ function storeFilters(cfg: CalendarConfig, f: StoredFilters) {
       !f.statuses.length &&
       !f.billings.length &&
       !f.protocol &&
-      !f.realization
+      !f.realization &&
+      !f.createdByIds.length
     ) {
       window.localStorage.removeItem(storageKey(cfg, "filters"));
     } else {
@@ -774,6 +812,14 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
   const [billingFilter, setBillingFilter] = useState<Set<BillingFilterValue>>(() => new Set(stored.billings));
   const [protocolFilter, setProtocolFilter] = useState<ProtocolFilterValue>(() => stored.protocol);
   const [realizationFilter, setRealizationFilter] = useState<RealizationFilterValue>(() => stored.realization);
+  /** Filtr „Utworzył” (po stronie klienta, jak status/rozliczenie). */
+  const [createdByFilter, setCreatedByFilter] = useState<Set<number>>(() => new Set(stored.createdByIds));
+  /**
+   * Znane nazwy autorów (id → etykieta) — zbierane z każdego wczytania wydarzeń,
+   * startowo z localStorage. Dzięki temu wybrany autor ma nazwę także w okresie,
+   * w którym nic nie utworzył.
+   */
+  const [authorNames, setAuthorNames] = useState<Record<string, string>>(() => stored.createdByNames);
   const [assignees, setAssignees] = useState<AssigneeRef[]>([]);
   /** Filtr szansy sprzedaży (tylko dział handlowy). */
   const [leadFilter, setLeadFilter] = useState<LeadPickItem | null>(null);
@@ -808,9 +854,11 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
     (billingFilter.size > 0 ? 1 : 0) +
     (protocolFilter ? 1 : 0) +
     (realizationFilter ? 1 : 0) +
-    (leadFilter ? 1 : 0);
+    (leadFilter ? 1 : 0) +
+    (createdByFilter.size > 0 ? 1 : 0);
   const clearFilters = () => {
     setTypeFilter(new Set());
+    setCreatedByFilter(new Set());
     setAssigneeFilter(new Set());
     setStatusFilter(new Set());
     setBillingFilter(new Set());
@@ -827,8 +875,14 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
       billings: Array.from(billingFilter),
       protocol: protocolFilter,
       realization: realizationFilter,
+      createdByIds: Array.from(createdByFilter),
+      createdByNames: Object.fromEntries(
+        Array.from(createdByFilter)
+          .filter((id) => authorNames[id] != null)
+          .map((id) => [String(id), authorNames[id]])
+      ),
     });
-  }, [cfg, typeFilter, assigneeFilter, statusFilter, billingFilter, protocolFilter, realizationFilter]);
+  }, [cfg, typeFilter, assigneeFilter, statusFilter, billingFilter, protocolFilter, realizationFilter, createdByFilter, authorNames]);
 
   useEffect(() => {
     let cancelled = false;
@@ -881,7 +935,17 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
         ...assigneeQuery(Array.from(assigneeFilter), cfg),
         ...(leadFilter ? { leadId: leadFilter.id } : {}),
       });
-      setAllEvents(res.data || []);
+      const rows = res.data || [];
+      setAllEvents(rows);
+      setAuthorNames((prev) => {
+        let next: Record<string, string> | null = null;
+        for (const e of rows) {
+          if (e.createdBy == null || !e.createdByLabel || prev[e.createdBy] === e.createdByLabel) continue;
+          next ??= { ...prev };
+          next[e.createdBy] = e.createdByLabel;
+        }
+        return next ?? prev;
+      });
       setLoadError(null);
     } catch (err) {
       setLoadError(errMsg(err, "Błąd wczytywania kalendarza"));
@@ -892,9 +956,11 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
   }, [cfg, range, typeFilter, assigneeFilter, leadFilter]);
 
   const events = useMemo(() => {
-    if (!statusFilter.size && !billingFilter.size && !protocolFilter && !realizationFilter) return allEvents;
+    if (!statusFilter.size && !billingFilter.size && !protocolFilter && !realizationFilter && !createdByFilter.size)
+      return allEvents;
     return allEvents.filter((e) => {
       if (statusFilter.size && !statusFilter.has(e.status)) return false;
+      if (createdByFilter.size && !createdByFilter.has(e.createdBy ?? NO_AUTHOR_ID)) return false;
       if (billingFilter.size) {
         const b = billingFilterValue(e);
         if (b == null || !billingFilter.has(b)) return false;
@@ -907,7 +973,34 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
       if (realizationFilter === "without" && (e.realization || !realizationApplies(e.type))) return false;
       return true;
     });
-  }, [allEvents, statusFilter, billingFilter, protocolFilter, realizationFilter]);
+  }, [allEvents, statusFilter, billingFilter, protocolFilter, realizationFilter, createdByFilter]);
+  /**
+   * Opcje filtra „Utworzył”: autorzy wydarzeń w bieżącym zakresie z licznikami.
+   * Wybrana osoba zostaje na liście (z zerem), nawet gdy w zakresie nic nie utworzyła.
+   * Wydarzenia bez autora (`createdBy = NULL` — konto usunięte, stare dane) mają
+   * osobną pozycję, tylko gdy występują albo są wybrane.
+   */
+  const createdByOptions = useMemo<CreatedByOption[]>(() => {
+    const counts = new Map<number, number>();
+    for (const e of allEvents) {
+      if (e.deletedAt) continue;
+      const id = e.createdBy ?? NO_AUTHOR_ID;
+      counts.set(id, (counts.get(id) ?? 0) + 1);
+    }
+    for (const id of createdByFilter) if (!counts.has(id)) counts.set(id, 0);
+    const opts = Array.from(counts, ([id, count]) => ({
+      id,
+      count,
+      label: authorLabel(id, authorNames),
+      me: id !== NO_AUTHOR_ID && id === user?.id,
+    }));
+    return opts.sort(
+      (a, b) =>
+        Number(a.id === NO_AUTHOR_ID) - Number(b.id === NO_AUTHOR_ID) ||
+        b.count - a.count ||
+        a.label.localeCompare(b.label, "pl")
+    );
+  }, [allEvents, createdByFilter, authorNames, user?.id]);
   const statusCounts = useMemo(() => {
     const m: Record<CalendarEventStatus, number> = { planned: 0, confirmed: 0, done: 0, cancelled: 0 };
     for (const e of allEvents) if (!e.deletedAt) m[e.status] = (m[e.status] ?? 0) + 1;
@@ -1814,7 +1907,7 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
     // obsługiwane przez delegowany listener z `components/ui/tooltip`.
     if (ev) {
       el.dataset.alfaEv = String(ev.id);
-      applyTip(el, eventTipData(ev, { compactDate: true, departure: departureFor(ev) }));
+      applyTip(el, withAuthorRow(eventTipData(ev, { compactDate: true, departure: departureFor(ev) }), ev));
       el.setAttribute("aria-label", eventTipAria(ev));
     }
     // Klasy od razu przy montowaniu — inaczej przewijanie tygodni przy otwartym
@@ -1840,7 +1933,7 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
     for (const el of Array.from(root.querySelectorAll<HTMLElement>("[data-alfa-ev]"))) {
       const ev = eventsByIdRef.current.get(Number(el.dataset.alfaEv));
       if (!ev) continue;
-      applyTip(el, eventTipData(ev, { compactDate: true, departure: departureFor(ev) }));
+      applyTip(el, withAuthorRow(eventTipData(ev, { compactDate: true, departure: departureFor(ev) }), ev));
       el.setAttribute("aria-label", eventTipAria(ev));
       // Obiekt wydarzenia mógł się zmienić przy edycji — atrybut musi za tym nadążyć.
       if (ev.objectId != null) el.dataset.alfaObject = String(ev.objectId);
@@ -2308,6 +2401,8 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
   const [datePickerOpen, setDatePickerOpen] = useState(false);
   /** Menu „⋯” (mobile) — kotwiczone przy przycisku, korzysta z `ContextMenu`. */
   const [moreMenu, setMoreMenu] = useState<{ x: number; y: number } | null>(null);
+  /** Przycisk „⋮” — po zamknięciu menu (Esc / wybór) fokus wraca na niego. */
+  const moreBtnRef = useRef<HTMLButtonElement>(null);
 
   // Ogłaszaj zmianę okresu czytnikom ekranu.
   useEffect(() => {
@@ -2629,12 +2724,13 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
       statuses: Array.from(statusFilter),
       billings: Array.from(billingFilter),
       technicianIds: Array.from(assigneeFilter),
+      createdByIds: Array.from(createdByFilter),
       protocol: protocolFilter,
       realization: realizationFilter,
       view,
       weekends,
     }),
-    [typeFilter, statusFilter, billingFilter, assigneeFilter, protocolFilter, realizationFilter, view, weekends]
+    [typeFilter, statusFilter, billingFilter, assigneeFilter, createdByFilter, protocolFilter, realizationFilter, view, weekends]
   );
   /** Wczytanie zestawu: filtry (zapis do localStorage robi efekt niżej) + opcjonalnie widok i weekendy. */
   const applyFilterSet = useCallback(
@@ -2643,6 +2739,7 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
       setStatusFilter(new Set(f.statuses));
       setBillingFilter(new Set(f.billings));
       setAssigneeFilter(new Set(f.technicianIds));
+      setCreatedByFilter(new Set(f.createdByIds ?? []));
       setProtocolFilter(f.protocol);
       setRealizationFilter(f.realization);
       if (f.view && isViewName(f.view, views)) changeView(f.view);
@@ -2737,106 +2834,181 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
         ? "tydzień"
         : "miesiąc";
 
-  /** Chipy typów + selecty — wspólne dla paska desktop i arkusza mobile. */
-  const filterControls = (
+  /**
+   * Grupy filtrów — jedno źródło dla panelu „Filtry” (desktop, dwie kolumny)
+   * i arkusza na telefonie (jedna kolumna). Luzem w pasku nie stoi żadna kontrolka.
+   */
+  const filterLeft = (
     <>
-      <div className="flex flex-wrap gap-1.5" role="group" aria-label="Typy wydarzeń">
-        {cfg.typeOrder.map((t) => {
-          const m = EVENT_TYPE_META[t];
-          const active = typeFilter.has(t);
-          const dimmed = typeFilter.size > 0 && !active;
-          const Icon = m.icon;
-          return (
-            <button
-              key={t}
-              type="button"
-              aria-pressed={active}
-              onClick={(e) => toggleType(t, e.altKey)}
-              onDoubleClick={(e) => {
-                e.preventDefault();
-                toggleType(t, true);
-              }}
-              {...tip(
-                active
-                  ? `Ukryj: ${m.label}\nAlt+klik lub dwuklik: zostaw wyłącznie ten typ`
-                  : `${typeFilter.size === 0 ? "Pokaż tylko" : "Pokaż też"}: ${m.label}\nAlt+klik lub dwuklik: zostaw wyłącznie ten typ`
-              )}
-              className={cn(
-                "inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:h-7",
-                active
-                  ? cn(m.chipActive, "shadow-sm")
-                  : cn(
-                      "border-border bg-background text-muted-foreground hover:border-foreground/30 hover:text-foreground",
-                      dimmed && "opacity-60"
-                    )
-              )}
-            >
-              <Icon
-                className="h-3.5 w-3.5"
-                style={active ? undefined : { color: typeColor(t) }}
-                aria-hidden
-              />
-              {m.label}
-              {active && <Check className="h-3 w-3" aria-hidden />}
-            </button>
-          );
-        })}
-      </div>
-      <span className="hidden h-5 w-px bg-border md:block" aria-hidden />
-      <StatusFilter
-        value={statusFilter}
-        counts={statusCounts}
-        order={cfg.statusOrder}
-        onChange={setStatusFilter}
-      />
+      <FilterGroup label="Typ" testId="filter-group-types">
+        <div className="flex flex-wrap gap-1.5" role="group" aria-label="Typy wydarzeń">
+          {cfg.typeOrder.map((t) => {
+            const m = EVENT_TYPE_META[t];
+            const active = typeFilter.has(t);
+            const dimmed = typeFilter.size > 0 && !active;
+            const Icon = m.icon;
+            return (
+              <button
+                key={t}
+                type="button"
+                aria-pressed={active}
+                onClick={(e) => toggleType(t, e.altKey)}
+                onDoubleClick={(e) => {
+                  e.preventDefault();
+                  toggleType(t, true);
+                }}
+                {...tip(
+                  active
+                    ? `Ukryj: ${m.label}\nAlt+klik lub dwuklik: zostaw wyłącznie ten typ`
+                    : `${typeFilter.size === 0 ? "Pokaż tylko" : "Pokaż też"}: ${m.label}\nAlt+klik lub dwuklik: zostaw wyłącznie ten typ`
+                )}
+                className={cn(
+                  "inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:h-7",
+                  active
+                    ? cn(m.chipActive, "shadow-sm")
+                    : cn(
+                        "border-border bg-background text-muted-foreground hover:border-foreground/30 hover:text-foreground",
+                        dimmed && "opacity-60"
+                      )
+                )}
+              >
+                <Icon
+                  className="h-3.5 w-3.5"
+                  style={active ? undefined : { color: typeColor(t) }}
+                  aria-hidden
+                />
+                {m.label}
+                {active && <Check className="h-3 w-3" aria-hidden />}
+              </button>
+            );
+          })}
+        </div>
+      </FilterGroup>
+      <FilterGroup label="Status" testId="filter-group-statuses">
+        <StatusFilter value={statusFilter} counts={statusCounts} order={cfg.statusOrder} onChange={setStatusFilter} />
+      </FilterGroup>
       {cfg.features.billing && (
-        <>
-          <span className="hidden h-5 w-px bg-border md:block" aria-hidden />
+        <FilterGroup label="Rozliczenie" testId="filter-group-billings">
           <BillingFilter value={billingFilter} counts={billingCounts} onChange={setBillingFilter} />
-        </>
+        </FilterGroup>
       )}
       {cfg.features.protocol && (
-        <>
-          <span className="hidden h-5 w-px bg-border md:block" aria-hidden />
+        <FilterGroup label="Protokół" testId="filter-group-protocol">
           <ProtocolFilter value={protocolFilter} counts={protocolCounts} onChange={setProtocolFilter} />
-        </>
+        </FilterGroup>
       )}
       {cfg.features.realization && (
-        <>
-          <span className="hidden h-5 w-px bg-border md:block" aria-hidden />
+        <FilterGroup label="Realizacja" testId="filter-group-realization">
           <RealizationFilter value={realizationFilter} counts={realizationCounts} onChange={setRealizationFilter} />
-        </>
+        </FilterGroup>
       )}
-      <span className="hidden h-5 w-px bg-border md:block" aria-hidden />
+      {/* Przełącznik tylko dla widzących cały dział (kierownik/admin) z własnym portfelem —
+          zwykłemu handlowcowi backend i tak zwraca wyłącznie jego wydarzenia. */}
+      {isSales && (!scopeHidden || scopeUnlinked) && (
+        <FilterGroup label="Zakres">
+          <div className="flex flex-wrap items-center gap-2">
+            {!scopeHidden && <SalesScopeToggle value={scope} onChange={setScope} />}
+            {scopeUnlinked && <SalesUnlinkedNotice compact />}
+          </div>
+        </FilterGroup>
+      )}
+    </>
+  );
+  const filterRight = (
+    <>
       <AssigneeFilter
         assignees={assignees}
         labels={cfg.assignees.labels}
         value={assigneeFilter}
         onLeave={onLeave}
         onChange={setAssigneeFilter}
-        inline={mobile}
+        inline
+        touch={mobile}
       />
-      {cfg.features.leadPicker && (
-        <>
-          <span className="hidden h-5 w-px bg-border md:block" aria-hidden />
-          <LeadFilter value={leadFilter} onChange={setLeadFilter} inline={mobile} />
-        </>
-      )}
-      {/* Przełącznik tylko dla widzących cały dział (kierownik/admin) z własnym portfelem —
-          zwykłemu handlowcowi backend i tak zwraca wyłącznie jego wydarzenia. */}
-      {isSales && !scopeHidden && (
-        <>
-          <span className="hidden h-5 w-px bg-border md:block" aria-hidden />
-          <SalesScopeToggle value={scope} onChange={setScope} />
-        </>
-      )}
-      {isSales && scopeUnlinked && (
-        <>
-          <span className="hidden h-5 w-px bg-border md:block" aria-hidden />
-          <SalesUnlinkedNotice compact />
-        </>
-      )}
+      <CreatedByFilter
+        options={createdByOptions}
+        value={createdByFilter}
+        onChange={setCreatedByFilter}
+        touch={mobile}
+      />
+      {cfg.features.leadPicker && <LeadFilter value={leadFilter} onChange={setLeadFilter} inline />}
     </>
+  );
+
+  /** Czipy WYŁĄCZNIE faktycznie ustawionych filtrów (rząd pod paskiem narzędzi). */
+  const listLabel = (items: string[], max = 3) =>
+    items.length <= max ? items.join(", ") : `${items.slice(0, max).join(", ")} +${items.length - max}`;
+  const appliedChips: AppliedFilterChip[] = [];
+  if (typeFilter.size)
+    appliedChips.push({
+      key: "types",
+      label: "Typ",
+      value: listLabel(cfg.typeOrder.filter((t) => typeFilter.has(t)).map((t) => EVENT_TYPE_META[t].label)),
+      onRemove: () => setTypeFilter(new Set()),
+    });
+  if (assigneeFilter.size)
+    appliedChips.push({
+      key: "assignees",
+      label: cfg.assignees.labels.many,
+      value: listLabel(
+        Array.from(assigneeFilter).map((id) => {
+          const a = assignees.find((x) => x.id === id);
+          return a ? `${a.firstName} ${a.lastName}`.trim() : `#${id}`;
+        })
+      ),
+      onRemove: () => (isSales ? setScope("all") : setAssigneeFilter(new Set())),
+    });
+  if (createdByFilter.size)
+    appliedChips.push({
+      key: "createdBy",
+      label: "Utworzył",
+      value: listLabel(Array.from(createdByFilter).map((id) => authorLabel(id, authorNames))),
+      onRemove: () => setCreatedByFilter(new Set()),
+    });
+  if (statusFilter.size)
+    appliedChips.push({
+      key: "statuses",
+      label: "Status",
+      value: listLabel(cfg.statusOrder.filter((x) => statusFilter.has(x)).map((x) => EVENT_STATUS_META[x].label)),
+      onRemove: () => setStatusFilter(new Set()),
+    });
+  if (billingFilter.size)
+    appliedChips.push({
+      key: "billings",
+      label: "Rozliczenie",
+      value: listLabel(
+        Array.from(billingFilter).map((b) => (b === "none" ? "bez rozliczenia" : BILLING_META[b].label))
+      ),
+      onRemove: () => setBillingFilter(new Set()),
+    });
+  if (protocolFilter)
+    appliedChips.push({
+      key: "protocol",
+      label: "Protokół",
+      value: protocolFilter === "with" ? "z protokołem" : "bez protokołu",
+      onRemove: () => setProtocolFilter(""),
+    });
+  if (realizationFilter)
+    appliedChips.push({
+      key: "realization",
+      label: "Realizacja",
+      value: realizationFilter === "with" ? "z realizacją" : "bez realizacji",
+      onRemove: () => setRealizationFilter(""),
+    });
+  if (leadFilter)
+    appliedChips.push({
+      key: "lead",
+      label: "Szansa",
+      value: leadFilter.title,
+      onRemove: () => setLeadFilter(null),
+    });
+  const appliedRow = (
+    <AppliedFilters
+      chips={appliedChips}
+      onOpen={() => setFiltersOpen(true)}
+      onClear={clearFilters}
+      mobile={mobile}
+    />
   );
 
   /**
@@ -2897,7 +3069,7 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
    * przyciski (Aktywność, Asystent, ICS, legenda) plus rzeczy, które na mobile
    * były dotąd niedostępne: przełącznik weekendów i skrót do wydarzeń po terminie.
    */
-  const moreItems: ContextMenuItem[] = [
+  const moreItemsMobile: ContextMenuItem[] = [
     {
       key: "activity",
       label: activityOpen ? "Zamknij aktywność" : "Aktywność",
@@ -2963,6 +3135,46 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
       onSelect: () => setHelpOpen(true),
     },
   ];
+  /**
+   * Menu „⋮” na desktopie — rzadziej używane akcje, które wcześniej stały w pasku
+   * jako osobne przyciski. Otwarta Aktywność jest w menu zaznaczona (i wyróżnia „⋮”).
+   */
+  const moreItemsDesktop: ContextMenuItem[] = [
+    {
+      key: "activity",
+      label: "Aktywność",
+      icon: activityOpen ? Check : Activity,
+      hint: activityOpen ? "otwarta · zamknij" : "dziennik zmian",
+      onSelect: () => {
+        setAssistantOpen(false);
+        setActivityOpen((o) => !o);
+      },
+    },
+    {
+      key: "ics",
+      label: "Subskrybuj (ICS)",
+      icon: Rss,
+      hint: "Outlook / Google",
+      onSelect: () => setIcsOpen(true),
+    },
+    { key: "sep-help", label: null, separator: true },
+    {
+      key: "help",
+      label: "Legenda i skróty",
+      icon: HelpCircle,
+      hint: "?",
+      onSelect: () => setHelpOpen(true),
+    },
+  ];
+  const moreItems = mobile ? moreItemsMobile : moreItemsDesktop;
+  const closeMoreMenu = () => {
+    setMoreMenu(null);
+    // Fokus wraca na „⋮”, chyba że akcja przeniosła go gdzie indziej (dialog ICS, panel).
+    requestAnimationFrame(() => {
+      const a = document.activeElement;
+      if (!a || a === document.body) moreBtnRef.current?.focus({ preventScroll: true });
+    });
+  };
 
   return (
     // Bez space-y na korzeniu: pusty węzeł aria-live dostawał margines, który
@@ -3003,16 +3215,27 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
           {/* Toolbar — rząd 1: nawigacja + tytuł | widoki */}
           <div
             className={cn(
-              "flex flex-wrap items-center justify-between gap-2",
+              // Desktop bez odstępu pionowego: rząd-łamacz (h-0) dokładałby drugi odstęp,
+              // więc rzędy 2+ dostają własne `mt-2`.
+              "flex flex-wrap items-center gap-x-2",
               // Na telefonie pasek to dwa zwarte rzędy (nawigacja + akcje) —
               // razem ~96 px zamiast rozlewających się trzech linijek przycisków.
               // Ujemny margines musi odpowiadać paddingowi <main> (px-3), inaczej
               // pasek wystaje 8 px poza ekran i jest przycinany.
-              mobile && "sticky top-16 z-20 -mx-3 flex-col items-stretch gap-1.5 border-b bg-background px-3 py-1.5"
+              // `flex-nowrap`: w kolumnie z zawijaniem linia brała szerokość z najszerszego
+              // dziecka (czipy filtrów) i wypychała przyciski poza ekran.
+              mobile && "sticky top-16 z-20 -mx-3 flex-col flex-nowrap items-stretch gap-1.5 border-b bg-background px-3 py-1.5"
             )}
             data-testid="calendar-toolbar"
           >
-            <div className={cn("flex min-w-0 items-center gap-1", mobile && "relative")}>
+            <div
+              className={cn(
+                "flex min-w-0 items-center gap-1",
+                // Desktop: nawigacja + tytuł biorą resztę miejsca (tytuł się skraca),
+                // a grupa akcji spada do drugiej linii dopiero, gdy nie zmieści się obok 18rem.
+                mobile ? "relative" : "order-1 shrink-0"
+              )}
+            >
               <Button
                 variant="outline"
                 size="icon"
@@ -3110,12 +3333,8 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
                 </button>
               )}
             </div>
-            <div
-              className={cn(
-                "flex items-center justify-end min-w-0",
-                mobile ? "flex-nowrap gap-1.5" : "flex-wrap gap-2"
-              )}
-            >
+            {mobile && (
+            <div className="flex min-w-0 flex-nowrap items-center justify-end gap-1.5">
               {/* Mobile: jeden zwarty rząd — wybór widoku (select mieści 6 opcji
                   w jednym polu), filtry z licznikiem, menu „⋯” i „+”. Reszta akcji
                   (Aktywność, Asystent, ICS, Pomoc) siedzi w menu „⋯”. */}
@@ -3156,7 +3375,9 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
                     variant="outline"
                     size="icon"
                     className="h-10 w-10 shrink-0"
+                    ref={moreBtnRef}
                     aria-label="Więcej akcji: aktywność, asystent, ICS, legenda"
+                    aria-haspopup="menu"
                     aria-expanded={moreMenu !== null}
                     data-testid="calendar-more"
                     onClick={(e) => {
@@ -3164,7 +3385,7 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
                       setMoreMenu(moreMenu ? null : { x: r.right, y: r.bottom + 4 });
                     }}
                   >
-                    <MoreHorizontal className="h-4 w-4" />
+                    <MoreVertical className="h-4 w-4" />
                   </Button>
                   {editable && (
                     <Button
@@ -3179,177 +3400,159 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
                   )}
                 </>
               )}
-              {!mobile && (
-                <>
-              {isBoard && (
-                <SegmentedControl
-                  label="Grupowanie tablicy"
-                  value={boardGroup}
-                  onChange={(k) => setBoardGroup(k as BoardGroupBy)}
-                  tone="secondary"
-                  options={[
-                    { key: "status", label: "wg statusu", icon: ListChecks, hint: "Grupuj kolumny wg statusu wydarzenia" },
-                    { key: "type", label: "wg typu", icon: Tags, hint: "Grupuj kolumny wg typu wydarzenia" },
-                  ]}
-                />
-              )}
-              <SegmentedControl
-                label="Widok"
-                value={view}
-                onChange={(k) => changeView(k as ViewName)}
-                options={orderedViews.map((v) => ({
-                  key: v.key,
-                  label: v.label,
-                  hint: v.key === view ? `Bieżący widok: ${v.label}` : `Przełącz na widok: ${v.label}`,
-                  shortcut: v.keys[0].toUpperCase(),
-                }))}
-              />
-              {isFc && (
-                <Button
-                  variant={weekends ? "secondary" : "outline"}
-                  size="icon"
-                  className="hidden h-10 w-10 md:inline-flex md:h-9 md:w-9"
-                  aria-pressed={weekends}
-                  onClick={() => setWeekends(!weekends)}
-                  aria-label={weekends ? "Ukryj weekendy" : "Pokaż weekendy"}
-                  {...tip(
-                    weekends
-                      ? "Ukryj soboty i niedziele — dni robocze dostaną więcej miejsca"
-                      : "Pokaż soboty i niedziele w siatce",
-                    { shortcut: "S" }
-                  )}
-                  data-testid="weekend-toggle"
-                >
-                  {weekends ? <CalendarDays className="h-4 w-4" /> : <CalendarRange className="h-4 w-4" />}
-                </Button>
-              )}
-              {cfg.features.filterSets && (
-                <FilterSets
-                  current={currentFilterState}
-                  onApply={applyFilterSet}
-                  technicians={assignees}
-                />
-              )}
-              {/* Przycisk filtrów na telefonie stoi w gałęzi `mobile` wyżej
-                  (`filters-open-mobile`) — tutaj, w gałęzi desktopowej, jego
-                  odpowiednik z `md:hidden` nigdy by się nie pokazał. */}
-              <div className="relative hidden md:block">
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className="h-9 w-9 text-muted-foreground"
-                  onClick={() => setHelpOpen((o) => !o)}
-                  aria-label="Pomoc: legenda i skróty"
-                  aria-expanded={helpOpen}
-                  {...tip("Legenda kolorów, znaczników i skrótów klawiszowych", { shortcut: "?" })}
-                >
-                  <HelpCircle className="h-4 w-4" />
-                </Button>
-                {helpOpen && <HelpPopover cfg={cfg} onClose={() => setHelpOpen(false)} editable={editable} />}
-              </div>
-              {/* Akcje strony (aktywność, asystent, ICS, nowe wydarzenie) —
-                  w tym samym rzędzie co widoki, żeby siatka dostała wyżej start. */}
-              <div className="flex flex-wrap gap-2">
-                <Button
-                  variant={activityOpen ? "secondary" : "outline"}
-                  size="sm"
-                  className="h-10 md:h-9"
-                  aria-pressed={activityOpen}
-                  onClick={() => {
-                    setAssistantOpen(false);
-                    setActivityOpen((o) => !o);
-                  }}
-                  {...tip(
-                    activityOpen
-                      ? "Zamknij panel aktywności"
-                      : "Dziennik zmian w kalendarzu — kto, co i kiedy zmienił"
-                  )}
-                >
-                  <Activity className="mr-1 h-4 w-4" /> Aktywność
-                </Button>
-                {assistantAllowed && (
-                  <Button
-                    variant={assistantOpen ? "secondary" : "outline"}
-                    size="sm"
-                    className="h-10 md:h-9"
-                    aria-pressed={assistantOpen}
-                    onClick={() => {
-                      setActivityOpen(false);
-                      setAssistantOpen((o) => !o);
-                    }}
-                    {...tip(
-                      assistantOpen
-                        ? "Zamknij panel asystenta"
-                        : "Asystent AI — opisz zwykłym zdaniem, co zaplanować lub zmienić w kalendarzu"
-                    )}
-                    data-testid="assistant-toggle"
-                  >
-                    <Sparkles className="mr-1 h-4 w-4" /> Asystent
-                  </Button>
-                )}
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="h-10 md:h-9"
-                  onClick={() => setIcsOpen(true)}
-                  {...tip("Subskrybuj kalendarz w Outlooku lub Google — link ICS tylko do odczytu")}
-                >
-                  <Rss className="mr-1 h-4 w-4" /> <span className="hidden sm:inline">Subskrybuj (ICS)</span>
-                  <span className="sm:hidden">ICS</span>
-                </Button>
-                {editable && (
-                  <Button
-                    size="sm"
-                    className="h-10 md:h-9"
-                    onClick={() => openCreate()}
-                    {...tip("Dodaj wydarzenie — otwiera pusty formularz", { shortcut: "N" })}
-                  >
-                    <Plus className="mr-1 h-4 w-4" /> Nowe wydarzenie
-                  </Button>
-                )}
-              </div>
-                </>
-              )}
             </div>
-          </div>
-
-          {/* Toolbar — rząd 2: filtry (desktop) */}
-          <div className="hidden flex-wrap items-center gap-2 md:flex">
-            <span className="inline-flex items-center gap-1 text-xs font-medium uppercase tracking-wide text-muted-foreground">
-              <Filter className="h-3.5 w-3.5" aria-hidden /> Filtry
-              {activeFilterCount > 0 && (
-                <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-primary px-1 text-[10px] font-bold text-primary-foreground">
-                  {activeFilterCount}
-                </span>
-              )}
-            </span>
-            {filterControls}
-            {activeFilterCount > 0 && (
-              <Tooltip content={`Zdejmij wszystkie filtry (aktywne: ${activeFilterCount}) i pokaż pełny kalendarz`}>
-                <button
-                  type="button"
-                  onClick={clearFilters}
-                  className="inline-flex h-8 items-center gap-1 rounded-md px-2 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <FilterX className="h-3.5 w-3.5" aria-hidden /> Wyczyść filtry
-                </button>
-              </Tooltip>
             )}
-            {isBoard && mobile && null}
+            {/* Desktop. Węższe ekrany (z menu bocznym to ~1000–1200 px treści) — dwa
+                stałe rzędy: [nawigacja + tytuł] … [Asystent][Nowe][⋮] / [widoki][weekendy]
+                · [Filtry][Zestawy] · [grupowanie Tablicy] + czipy zastosowanych filtrów.
+                Szeroki ekran (≥1800 px) — jedna linia. Elementy zależne od widoku
+                (grupowanie) stoją NA KOŃCU swojej grupy, a weekendy poza siatką są
+                wyszarzone zamiast znikać — przełączanie widoków nie przesuwa reszty paska. */}
+            {!mobile && (
+              <>
+                <div
+                  className="order-2 ml-auto flex shrink-0 items-center gap-1.5 min-[1800px]:order-3"
+                  data-testid="calendar-toolbar-actions"
+                >
+                  {assistantAllowed && (
+                    <Button
+                      variant={assistantOpen ? "secondary" : "outline"}
+                      size="sm"
+                      className="shrink-0"
+                      aria-pressed={assistantOpen}
+                      onClick={() => {
+                        setActivityOpen(false);
+                        setAssistantOpen((o) => !o);
+                      }}
+                      {...tip(
+                        assistantOpen
+                          ? "Zamknij panel asystenta"
+                          : "Asystent AI — opisz zwykłym zdaniem, co zaplanować lub zmienić w kalendarzu"
+                      )}
+                      data-testid="assistant-toggle"
+                    >
+                      <Sparkles className="mr-1 h-4 w-4" /> Asystent
+                    </Button>
+                  )}
+                  {editable && (
+                    <Button
+                      size="sm"
+                      className="shrink-0"
+                      onClick={() => openCreate()}
+                      {...tip("Dodaj wydarzenie — otwiera pusty formularz", { shortcut: "N" })}
+                      data-testid="calendar-create"
+                    >
+                      <Plus className="mr-1 h-4 w-4" /> Nowe wydarzenie
+                    </Button>
+                  )}
+                  {/* „⋮”: Aktywność, Subskrybuj (ICS), Legenda — legenda otwiera się
+                      jako popover pod tym przyciskiem (także skrótem „?”). */}
+                  <div className="relative shrink-0">
+                    <Button
+                      ref={moreBtnRef}
+                      variant={activityOpen ? "secondary" : "outline"}
+                      size="icon"
+                      className="h-9 w-9"
+                      aria-label="Więcej: aktywność, subskrypcja ICS, legenda"
+                      aria-haspopup="menu"
+                      aria-expanded={moreMenu !== null}
+                      data-testid="calendar-more"
+                      onClick={(e) => {
+                        const r = e.currentTarget.getBoundingClientRect();
+                        // Prawą krawędzią do przycisku (menu ma max. 18rem) — nie wchodzi na panel boczny.
+                        setMoreMenu(moreMenu ? null : { x: r.right - 288, y: r.bottom + 4 });
+                      }}
+                      {...tip("Więcej: aktywność, subskrypcja ICS, legenda i skróty")}
+                    >
+                      <MoreVertical className="h-4 w-4" />
+                    </Button>
+                    {helpOpen && <HelpPopover cfg={cfg} onClose={() => setHelpOpen(false)} editable={editable} />}
+                  </div>
+                </div>
+                <div className="order-3 h-0 basis-full min-[1800px]:hidden" aria-hidden />
+                <div
+                  className="order-4 mt-2 flex min-w-0 flex-wrap items-center gap-1.5 min-[1800px]:order-2 min-[1800px]:mt-0"
+                  data-testid="calendar-toolbar-view"
+                >
+                  <SegmentedControl
+                    label="Widok"
+                    value={view}
+                    onChange={(k) => changeView(k as ViewName)}
+                    options={orderedViews.map((v) => ({
+                      key: v.key,
+                      label: v.label,
+                      hint: v.key === view ? `Bieżący widok: ${v.label}` : `Przełącz na widok: ${v.label}`,
+                      shortcut: v.keys[0].toUpperCase(),
+                    }))}
+                  />
+                  <Button
+                    variant={weekends && isFc ? "secondary" : "outline"}
+                    size="icon"
+                    className="h-9 w-9 shrink-0"
+                    aria-pressed={weekends}
+                    disabled={!isFc}
+                    onClick={() => setWeekends(!weekends)}
+                    aria-label={weekends ? "Ukryj weekendy" : "Pokaż weekendy"}
+                    {...tip(
+                      !isFc
+                        ? "Weekendy dotyczą siatki (Miesiąc, Tydzień, Dzień, Lista)"
+                        : weekends
+                          ? "Ukryj soboty i niedziele — dni robocze dostaną więcej miejsca"
+                          : "Pokaż soboty i niedziele w siatce",
+                      { shortcut: "S" }
+                    )}
+                    data-testid="weekend-toggle"
+                  >
+                    {weekends ? <CalendarDays className="h-4 w-4" /> : <CalendarRange className="h-4 w-4" />}
+                  </Button>
+                  <span className="mx-0.5 h-6 w-px shrink-0 bg-border" aria-hidden />
+                  <FiltersPopover
+                    open={filtersOpen}
+                    onOpenChange={setFiltersOpen}
+                    count={activeFilterCount}
+                    onClear={clearFilters}
+                    left={filterLeft}
+                    right={filterRight}
+                  />
+                  {cfg.features.filterSets && (
+                    <FilterSets
+                      current={currentFilterState}
+                      onApply={applyFilterSet}
+                      technicians={assignees}
+                      createdByLabel={(id) => authorLabel(id, authorNames)}
+                    />
+                  )}
+                  {isBoard && <span className="mx-0.5 h-6 w-px shrink-0 bg-border" aria-hidden />}
+                  {isBoard && (
+                    <SegmentedControl
+                      label="Grupowanie tablicy"
+                      value={boardGroup}
+                      onChange={(k) => setBoardGroup(k as BoardGroupBy)}
+                      tone="secondary"
+                      options={[
+                        { key: "status", label: "wg statusu", icon: ListChecks, hint: "Grupuj kolumny wg statusu wydarzenia" },
+                        { key: "type", label: "wg typu", icon: Tags, hint: "Grupuj kolumny wg typu wydarzenia" },
+                      ]}
+                    />
+                  )}
+                </div>
+              </>
+            )}
+            {/* Rząd zastosowanych filtrów — istnieje tylko, gdy coś ustawiono.
+                Na telefonie siedzi w przyklejonym pasku (jedna linia, przewijana). */}
+            {appliedChips.length > 0 && (
+              <div
+                className={cn(
+                  "min-w-0",
+                  // Desktop: w drugim rzędzie zaraz za [Filtry][Zestawy], a gdy brak
+                  // miejsca (lub w trybie jednej linii) — własny rząd pod paskiem.
+                  mobile ? "" : "order-5 mt-2 flex-1 basis-auto min-[1800px]:basis-full"
+                )}
+              >
+                {appliedRow}
+              </div>
+            )}
           </div>
-
-          {/* Aktywne filtry na mobile — pasek podsumowania */}
-          {mobile && activeFilterCount > 0 && (
-            <div className="flex items-center gap-2 text-xs text-muted-foreground">
-              <span>
-                Filtry: {activeFilterCount} aktywne
-                {typeFilter.size > 0 && ` · ${Array.from(typeFilter).map((t) => EVENT_TYPE_META[t].label).join(", ")}`}
-              </span>
-              <button type="button" onClick={clearFilters} className="ml-auto underline">
-                wyczyść
-              </button>
-            </div>
-          )}
 
           {/* Strefa upuszczenia maila .msg — nasłuch na wrapperze, cel liczony per komórka */}
           <div
@@ -3668,11 +3871,11 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
         items={moreItems.map((it) => ({
           ...it,
           onSelect: () => {
-            setMoreMenu(null);
+            closeMoreMenu();
             it.onSelect?.();
           },
         }))}
-        onClose={() => setMoreMenu(null)}
+        onClose={closeMoreMenu}
         header="Kalendarz"
         headerIcon={CalendarDays}
       />
@@ -3733,7 +3936,7 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
       </AlertDialog>
 
       {/* Arkusz filtrów (mobile) */}
-      {filtersOpen && (
+      {mobile && filtersOpen && (
         <FiltersSheet
           count={activeFilterCount}
           onClear={clearFilters}
@@ -3751,7 +3954,8 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
               {weekends ? "Weekendy widoczne" : "Weekendy ukryte (więcej miejsca)"}
             </button>
           )}
-          {filterControls}
+          {filterLeft}
+          {filterRight}
         </FiltersSheet>
       )}
 
@@ -4630,6 +4834,7 @@ function AssigneeFilter({
   onLeave,
   onChange,
   inline,
+  touch,
 }: {
   assignees: AssigneeRef[];
   labels: CalendarConfig["assignees"]["labels"];
@@ -4637,6 +4842,8 @@ function AssigneeFilter({
   onLeave: Set<number>;
   onChange: (next: Set<number>) => void;
   inline?: boolean;
+  /** Arkusz mobilny — wyższe wiersze i dłuższa lista pod palec. */
+  touch?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
@@ -4706,7 +4913,7 @@ function AssigneeFilter({
           />
         </div>
       )}
-      <ul className="max-h-64 overflow-y-auto p-1">
+      <ul className={cn("overflow-y-auto p-1", inline && !touch ? "max-h-44" : "max-h-64")}>
         {list.length === 0 && (
           <li className="px-2 py-3 text-center text-xs text-muted-foreground">
             {assignees.length === 0 ? labels.empty : "Nikt nie pasuje"}
@@ -4720,7 +4927,7 @@ function AssigneeFilter({
               <label
                 className={cn(
                   "flex cursor-pointer items-center gap-2 rounded-sm px-2 py-1.5 text-xs hover:bg-accent",
-                  inline && "py-2.5"
+                  touch && "py-2.5"
                 )}
               >
                 <input
@@ -4777,8 +4984,11 @@ function AssigneeFilter({
 
   if (inline) {
     return (
-      <div className="space-y-1.5">
-        <p className="text-xs font-medium text-muted-foreground">{label}</p>
+      <div className="space-y-1.5" data-testid="filter-assignees">
+        <p className="flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+          <Users className="h-3.5 w-3.5" aria-hidden /> {labels.many}
+          {value.size > 0 && <span className="font-normal normal-case">· wybrano {value.size}</span>}
+        </p>
         {panel}
       </div>
     );
@@ -5286,9 +5496,10 @@ function LeadFilter({
 
   if (inline) {
     return (
-      <div className="space-y-1.5">
-        <p className="text-xs font-medium text-muted-foreground">
-          {value ? `Szansa: ${value.title}` : "Szansa"}
+      <div className="space-y-1.5" data-testid="lead-filter">
+        <p className="flex min-w-0 items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
+          <Handshake className="h-3.5 w-3.5 shrink-0" aria-hidden /> Szansa
+          {value && <span className="min-w-0 truncate font-normal normal-case">· {value.title}</span>}
         </p>
         {panel}
       </div>

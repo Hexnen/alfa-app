@@ -37,6 +37,12 @@ export interface FilterSetFilters {
   technicianIds: number[];
   protocol: string;
   realization: string;
+  /**
+   * Filtr „Utworzył” — id użytkowników-autorów wydarzeń; 0 = wydarzenia bez autora
+   * (konto usunięte / import). Pole opcjonalne: zestawy sprzed jego wprowadzenia go nie mają
+   * i zwracamy je bez niego (porównania na froncie traktują brak jak pustą listę).
+   */
+  createdByIds?: number[];
   view?: string;
   weekends?: boolean;
 }
@@ -72,6 +78,11 @@ export function sanitizeFilters(raw: unknown): FilterSetFilters {
     protocol: pickEnum(j.protocol, TRISTATE, ""),
     realization: pickEnum(j.realization, TRISTATE, ""),
   };
+  if (Array.isArray(j.createdByIds)) {
+    out.createdByIds = [
+      ...new Set(j.createdByIds.filter((x): x is number => Number.isInteger(x) && (x as number) >= 0)),
+    ].slice(0, 200);
+  }
   if (typeof j.view === "string" && (VIEW_NAMES as readonly string[]).includes(j.view)) out.view = j.view;
   if (typeof j.weekends === "boolean") out.weekends = j.weekends;
   return out;

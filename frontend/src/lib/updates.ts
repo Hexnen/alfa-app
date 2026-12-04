@@ -63,6 +63,28 @@ export interface VersionUpdate {
  */
 export const UPDATES_CURRENT: VersionUpdate[] = [
   {
+    version: "1.28.0",
+    date: "2026-12-04",
+    title: "Kalendarz: filtry pod jednym przyciskiem",
+    entries: [
+      {
+        text: "W kalendarzu technicznym i handlowym filtry są pod jednym przyciskiem, a pod paskiem widać tylko te faktycznie ustawione, każdy do zdjęcia jednym kliknięciem",
+        type: "feat",
+        module: "ogolne",
+      },
+      {
+        text: "Nowy filtr „Utworzył” pokazuje wydarzenia dodane przez wybrane osoby, a autora widać też w dymku wydarzenia, bez otwierania go",
+        type: "feat",
+        module: "ogolne",
+      },
+      {
+        text: "Aktywność, subskrypcja kalendarza i legenda są w menu pod trzema kropkami, a pasek kalendarza ma stały, uporządkowany układ",
+        type: "tweak",
+        module: "ogolne",
+      },
+    ],
+  },
+  {
     version: "1.26.3–1.27.1",
     date: "2026-11-30",
     title: "Powiadomienia o zleceniach i formularz dla klienta",

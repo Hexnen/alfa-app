@@ -88,6 +88,7 @@ async function main() {
   ok("nazwa przycięta (trim)", set?.name === `${PREFIX} Serwisy Wojtka`, set?.name);
   ok("filters zserializowane 1:1", JSON.stringify(set?.filters) === JSON.stringify(BASE_FILTERS), set?.filters);
   ok("nowy zestaw nie jest domyślny", set?.isDefault === false, set);
+  ok("zestaw bez createdByIds → pole nieobecne (stare zestawy)", !("createdByIds" in (set?.filters ?? {})), set?.filters);
 
   // --- 2. Walidacja nazwy ---
   const emptyName = await A("POST", "/", { name: "   ", filters: {} });
@@ -110,6 +111,7 @@ async function main() {
       statuses: ["planned", "zombie"],
       billings: ["paid", "kredyt", "none"],
       technicianIds: [3, -1, 0, "x", 3],
+      createdByIds: [5, -2, 0, "y", 5, 1.5],
       protocol: "wtf",
       realization: "with",
       view: "timeGridWeek",
@@ -124,6 +126,11 @@ async function main() {
   ok("statuses przefiltrowane", JSON.stringify(df?.statuses) === JSON.stringify(["planned"]), df?.statuses);
   ok("billings przefiltrowane", JSON.stringify(df?.billings) === JSON.stringify(["paid", "none"]), df?.billings);
   ok("technicianIds: tylko dodatnie int, bez duplikatów", JSON.stringify(df?.technicianIds) === JSON.stringify([3]), df?.technicianIds);
+  ok(
+    "createdByIds: int ≥ 0 (0 = bez autora), bez duplikatów",
+    JSON.stringify(df?.createdByIds) === JSON.stringify([5, 0]),
+    df?.createdByIds
+  );
   ok("protocol nieznany → ''", df?.protocol === "", df?.protocol);
   ok("realization zachowany", df?.realization === "with", df?.realization);
   ok("view zachowany", df?.view === "timeGridWeek", df?.view);

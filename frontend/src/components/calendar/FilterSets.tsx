@@ -81,6 +81,8 @@ export interface CurrentCalendarFilters {
   statuses: CalendarEventStatus[];
   billings: (CalendarBilling | "none")[];
   technicianIds: number[];
+  /** Filtr „Utworzył” — id autorów (0 = bez autora). */
+  createdByIds: number[];
   protocol: "" | "with" | "without";
   realization: "" | "with" | "without";
   view: string;
@@ -92,6 +94,8 @@ export interface FilterSetsProps {
   /** Wczytanie zestawu — Calendar ustawia stan filtrów (i opcjonalnie widok/weekendy). */
   onApply: (filters: CalendarFilterSetFilters) => void;
   technicians: { id: number; firstName: string; lastName: string }[];
+  /** Nazwa autora do opisu zestawu (filtr „Utworzył”); brak = „#id”. */
+  createdByLabel?: (id: number) => string;
   className?: string;
 }
 
@@ -106,6 +110,7 @@ const filtersKey = (f: Partial<CalendarFilterSetFilters>): string =>
     statuses: sorted(f.statuses),
     billings: sorted(f.billings),
     technicianIds: sorted(f.technicianIds),
+    createdByIds: sorted(f.createdByIds),
     protocol: f.protocol ?? "",
     realization: f.realization ?? "",
   });
@@ -127,7 +132,8 @@ const joinMax = (items: string[], max = 2): string =>
 /** Druga linia w wierszu listy: „Serwis, Montaż · Zaplanowane · JK, AB · Miesiąc”. */
 function describeFilters(
   f: CalendarFilterSetFilters,
-  technicians: { id: number; firstName: string; lastName: string }[]
+  technicians: { id: number; firstName: string; lastName: string }[],
+  createdByLabel?: (id: number) => string
 ): string {
   const parts: string[] = [];
   if (f.types?.length) parts.push(joinMax(f.types.map((t) => EVENT_TYPE_META[t]?.label ?? t)));
@@ -140,6 +146,9 @@ function describeFilters(
       return t ? techShort(t) : `#${id}`;
     });
     parts.push(joinMax(names));
+  }
+  if (f.createdByIds?.length) {
+    parts.push(`utworzył: ${joinMax(f.createdByIds.map((id) => createdByLabel?.(id) ?? `#${id}`))}`);
   }
   if (f.protocol) parts.push(TRISTATE_LABELS.protocol[f.protocol]);
   if (f.realization) parts.push(TRISTATE_LABELS.realization[f.realization]);
@@ -177,7 +186,7 @@ function storeActiveId(id: number | null) {
   }
 }
 
-export function FilterSets({ current, onApply, technicians, className }: FilterSetsProps) {
+export function FilterSets({ current, onApply, technicians, createdByLabel, className }: FilterSetsProps) {
   const [sets, setSets] = useState<CalendarFilterSet[]>([]);
   const [activeId, setActiveId] = useState<number | null>(() => {
     const raw = readStored(ACTIVE_SET_STORAGE_KEY);
@@ -306,6 +315,8 @@ export function FilterSets({ current, onApply, technicians, className }: FilterS
     statuses: current.statuses,
     billings: current.billings,
     technicianIds: current.technicianIds,
+    // Puste pomijamy — zestaw bez „Utworzył” wygląda jak zestawy sprzed tego filtra.
+    ...(current.createdByIds.length ? { createdByIds: current.createdByIds } : {}),
     protocol: current.protocol,
     realization: current.realization,
     ...(withView ? { view: current.view } : {}),
@@ -412,37 +423,30 @@ export function FilterSets({ current, onApply, technicians, className }: FilterS
         aria-label={`Zestawy filtrów${shown ? `: ${shown.name}${dirty ? " (zmieniony)" : ""}` : ""}`}
         title="Zapisane zestawy filtrów (F)"
         className={cn(
-          "inline-flex h-10 items-center gap-1.5 rounded-md border border-input bg-background px-2 text-xs font-medium hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:h-8",
+          "inline-flex h-10 items-center gap-1.5 rounded-md border border-input bg-background px-3 text-sm font-medium hover:bg-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring md:h-9",
           shown && "border-primary/40 bg-primary/5"
         )}
         data-testid="filter-sets-toggle"
       >
         <Bookmark className={cn("h-4 w-4 shrink-0 text-muted-foreground", shown && "text-primary")} aria-hidden />
-        <span className="hidden md:inline">Zestawy</span>
+        {/* Nazwa aktywnego zestawu siedzi w samym przycisku — osobny napis obok
+            rozpychał pasek narzędzi kalendarza do dwóch linii. */}
+        <span className="hidden max-w-[9rem] truncate md:inline" data-testid="filter-sets-indicator">
+          {shown ? shown.name : "Zestawy"}
+        </span>
         {dirty && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" aria-hidden />}
       </button>
 
-      {shown && (
-        <span
-          className="hidden min-w-0 items-center gap-1 text-xs text-muted-foreground lg:inline-flex"
-          data-testid="filter-sets-indicator"
+      {shown && dirty && (
+        <button
+          type="button"
+          onClick={restore}
+          title={`Zestaw „${shown.name}” zmieniony — przywróć zapisane filtry`}
+          className="hidden h-9 items-center gap-1 rounded-md px-1.5 text-xs font-medium text-amber-700 hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring dark:text-amber-400 2xl:inline-flex"
+          data-testid="filter-sets-restore"
         >
-          <span className="min-w-0 max-w-[16rem] truncate">
-            Zestaw: <span className="font-medium text-foreground">{shown.name}</span>
-            {dirty && <span className="text-amber-600 dark:text-amber-400"> · zmieniony</span>}
-          </span>
-          {dirty && (
-            <button
-              type="button"
-              onClick={restore}
-              title={`Przywróć filtry zapisane w zestawie „${shown.name}”`}
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-xs font-medium text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-              data-testid="filter-sets-restore"
-            >
-              <RotateCcw className="h-3 w-3" aria-hidden /> Przywróć
-            </button>
-          )}
-        </span>
+          <RotateCcw className="h-3 w-3" aria-hidden /> Przywróć
+        </button>
       )}
 
       {open &&
@@ -549,7 +553,7 @@ export function FilterSets({ current, onApply, technicians, className }: FilterS
                               )}
                             </span>
                             <span className="block truncate text-[11px] text-muted-foreground">
-                              {describeFilters(s.filters, technicians)}
+                              {describeFilters(s.filters, technicians, createdByLabel)}
                             </span>
                           </span>
                         </button>
@@ -674,7 +678,7 @@ export function FilterSets({ current, onApply, technicians, className }: FilterS
                     aria-label="Nazwa nowego zestawu filtrów"
                     data-testid="filter-sets-name"
                   />
-                  <p className="text-[11px] text-muted-foreground">{describeFilters(filtersOf(saveView, saveWeekends), technicians)}</p>
+                  <p className="text-[11px] text-muted-foreground">{describeFilters(filtersOf(saveView, saveWeekends), technicians, createdByLabel)}</p>
                   <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs">
                     <label className="inline-flex items-center gap-1.5">
                       <input
