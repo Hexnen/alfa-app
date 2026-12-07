@@ -63,10 +63,15 @@ export interface VersionUpdate {
  */
 export const UPDATES_CURRENT: VersionUpdate[] = [
   {
-    version: "1.29.0",
+    version: "1.29.0–1.29.1",
     date: "2026-12-07",
     title: "Kalendarz: tablica wg technika i Twoje wydarzenia",
     entries: [
+      {
+        text: "Tablica wg technika i wg typu to jeden rząd kolumn przewijany w bok, z nieprzypisanymi na początku, zamiast ściany zawiniętych kart",
+        type: "tweak",
+        module: "techniczny",
+      },
       {
         text: "Tablicę w kalendarzu można ułożyć według techników, od najbardziej zajętego; przeciągnięcie karty do innej kolumny zmienia przypisanie",
         type: "feat",

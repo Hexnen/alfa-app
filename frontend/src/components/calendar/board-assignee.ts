@@ -21,10 +21,11 @@ export const boardAssigneeIdOf = (key: string): number | null => {
 const fullName = (a: { firstName: string; lastName: string }) => `${a.firstName} ${a.lastName}`.trim();
 
 /**
- * Kolumny układu wg przypisanych: kolejność malejąco wg liczby wydarzeń w
+ * Kolumny układu wg przypisanych: ZAWSZE pierwsza „Bez …” (także pusta — cel
+ * przeciągnięcia „zdejmij osobę”), potem osoby malejąco wg liczby wydarzeń w
  * przekazanym (już przefiltrowanym) zbiorze, remis → alfabetycznie (pl).
- * Osoby z `extra` bez wydarzeń idą za nimi (alfabetycznie), „Bez …” na końcu —
- * tylko gdy są takie wydarzenia. Usunięte wydarzenia się nie liczą.
+ * Osoby z `extra` bez wydarzeń idą na koniec (alfabetycznie) — tablica zwija je
+ * do wąskich pasków. Usunięte wydarzenia się nie liczą.
  */
 export function buildAssigneeColumns(
   events: CalendarEvent[],
@@ -33,11 +34,9 @@ export function buildAssigneeColumns(
   extra: BoardAssignee[] = []
 ): BoardColumn[] {
   const people = new Map<number, { who: BoardAssignee; count: number }>();
-  let unassigned = 0;
   for (const ev of events) {
     if (ev.deletedAt) continue;
     const list = getAssignees(ev);
-    if (list.length === 0) unassigned++;
     for (const a of list) {
       const cur = people.get(a.id);
       if (cur) cur.count++;
@@ -45,7 +44,14 @@ export function buildAssigneeColumns(
     }
   }
   for (const a of extra) if (!people.has(a.id)) people.set(a.id, { who: a, count: 0 });
-  const cols: BoardColumn[] = [...people.values()]
+  const none: BoardColumn = {
+    key: BOARD_NO_ASSIGNEE_KEY,
+    label: noneLabel,
+    headClass: "border border-dashed bg-background text-muted-foreground",
+    accent: "hsl(var(--muted-foreground))",
+    icon: UserX,
+  };
+  const sorted: BoardColumn[] = [...people.values()]
     .sort((x, y) => y.count - x.count || fullName(x.who).localeCompare(fullName(y.who), "pl"))
     .map(({ who }) => ({
       key: boardAssigneeKey(who.id),
@@ -55,14 +61,5 @@ export function buildAssigneeColumns(
       icon: UserRound,
       hint: who.active === false ? "Nieaktywny — nie ma go już na liście wyboru" : undefined,
     }));
-  if (unassigned > 0) {
-    cols.push({
-      key: BOARD_NO_ASSIGNEE_KEY,
-      label: noneLabel,
-      headClass: "border border-dashed bg-background text-muted-foreground",
-      accent: "hsl(var(--muted-foreground))",
-      icon: UserX,
-    });
-  }
-  return cols;
+  return [none, ...sorted];
 }

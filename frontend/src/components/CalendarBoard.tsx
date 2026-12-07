@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState, type DragEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { AlertTriangle, Building2, CalendarX2, Repeat, Star, Users } from "lucide-react";
 import type { CalendarEvent, CalendarEventStatus, CalendarEventType, WeatherBrief } from "@/lib/api";
 import {
@@ -270,6 +270,49 @@ export function CalendarBoard({
 
   const dragging = dragId !== null;
 
+  // Auto-przewijanie w poziomie przy przeciąganiu blisko krawędzi tablicy.
+  // HTML5 DnD nie przewija kontenerów overflow sam (Chrome robi to słabo/wcale),
+  // więc pętla rAF przesuwa `scrollLeft` z prędkością zależną od odległości od krawędzi.
+  const boardRef = useRef<HTMLDivElement | null>(null);
+  const scrollVel = useRef(0);
+  const scrollRaf = useRef<number | null>(null);
+  const stopAutoScroll = useCallback(() => {
+    scrollVel.current = 0;
+    if (scrollRaf.current != null) cancelAnimationFrame(scrollRaf.current);
+    scrollRaf.current = null;
+  }, []);
+  useEffect(() => {
+    if (!dragging) stopAutoScroll();
+    return stopAutoScroll;
+  }, [dragging, stopAutoScroll]);
+  const handleBoardDragOver = (e: DragEvent<HTMLDivElement>) => {
+    const el = boardRef.current;
+    if (!el || dragId === null || el.scrollWidth <= el.clientWidth) return;
+    const r = el.getBoundingClientRect();
+    const edge = Math.min(96, r.width / 4);
+    const left = e.clientX - r.left;
+    const right = r.right - e.clientX;
+    const v =
+      left < edge ? -Math.ceil(((edge - left) / edge) * 18) : right < edge ? Math.ceil(((edge - right) / edge) * 18) : 0;
+    scrollVel.current = v;
+    if (v !== 0 && scrollRaf.current == null) {
+      const step = () => {
+        const b = boardRef.current;
+        if (!b || scrollVel.current === 0) {
+          scrollRaf.current = null;
+          return;
+        }
+        b.scrollLeft += scrollVel.current;
+        scrollRaf.current = requestAnimationFrame(step);
+      };
+      scrollRaf.current = requestAnimationFrame(step);
+    }
+  };
+  const handleBoardDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+    stopAutoScroll();
+  };
+
   return (
     // min-h-0 + flex-1: w trybie pełnej wysokości (rodzic .alfa-calendar[data-fit])
     // tablica wypełnia okno, a przewijają się same kolumny.
@@ -293,14 +336,19 @@ export function CalendarBoard({
         </div>
       )}
       <div
+        ref={boardRef}
         className={cn(
-          // Mobile: poziomy pasek ze snapem. Desktop: siatka zawijająca kolumny
-          // (8 typów → 2 rzędy), żeby tablica nie rozpychała strony w poziomie.
-          "alfa-board flex min-h-0 flex-1 snap-x snap-mandatory gap-3 overflow-x-auto pb-2 md:grid md:snap-none md:overflow-visible md:[grid-template-columns:repeat(auto-fit,minmax(230px,1fr))]",
+          // Jeden rząd kolumn przewijany w poziomie (wszystkie układy). Mobile:
+          // snap do kolumny. Desktop: kolumny rosną do wolnego miejsca (4 statusy
+          // wypełniają szerokość), bazowo 280 px, najwęższe 260 px — nadmiar przewija się na boki.
+          "alfa-board flex min-h-0 flex-1 snap-x snap-mandatory gap-3 overflow-x-auto pb-2 md:snap-none",
           loading && "opacity-70"
         )}
         data-testid="calendar-board"
         aria-busy={loading || undefined}
+        onDragOver={handleBoardDragOver}
+        onDragLeave={handleBoardDragLeave}
+        onDrop={stopAutoScroll}
       >
         {columns.map((col) => {
           const items = grouped.map.get(col.key) ?? [];
@@ -310,6 +358,53 @@ export function CalendarBoard({
           const dragged = dragging ? events.find((x) => x.id === dragId) : undefined;
           const isDropTarget = dragged ? !keysOf(dragged).includes(col.key) : false;
           const myColumn = byAssignee && me != null && col.key === boardAssigneeKey(me.id);
+          const isNone = col.key === BOARD_NO_ASSIGNEE_KEY;
+          // Osoba bez wydarzeń: wąski pasek z nazwiskiem (przy wielu technikach puste
+          // kolumny zaśmiecały tablicę); rozwija się, gdy przeciągana karta jest nad nim.
+          if (byAssignee && !isNone && items.length === 0 && !isOver) {
+            return (
+              <section
+                key={col.key}
+                data-board-column={col.key}
+                data-collapsed="true"
+                aria-label={`${col.label} — ${eventsCount(0)}`}
+                onDragOver={handleDragOver(col)}
+                onDragEnter={handleDragOver(col)}
+                onDragLeave={handleDragLeave(col)}
+                onDrop={handleDrop(col)}
+                className={cn(
+                  "flex w-11 shrink-0 snap-start flex-col items-center gap-2 rounded-lg border bg-muted/30 py-2 transition-colors",
+                  isDropTarget && "border-dashed border-primary/50 bg-primary/5"
+                )}
+                style={{ borderTopColor: col.accent, borderTopWidth: 3 }}
+                {...tipAttrs({
+                  title: `${col.label} — ${eventsCount(0)}`,
+                  accent: col.accent,
+                  text: col.hint,
+                  hint: editable ? "Przeciągnij kartę tutaj, by przepisać ją na tę osobę" : undefined,
+                })}
+              >
+                <span className="rounded-full bg-background px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-muted-foreground">
+                  0
+                </span>
+                {myColumn && (
+                  <Star
+                    className="h-3.5 w-3.5 shrink-0 fill-foreground stroke-background"
+                    strokeWidth={1.5}
+                    role="img"
+                    aria-label="Twoja kolumna"
+                    data-testid="board-my-column"
+                  />
+                )}
+                <span className="min-h-0 truncate rotate-180 text-xs font-semibold text-muted-foreground [writing-mode:vertical-rl]">
+                  {col.label}
+                  {myColumn && " (Ty)"}
+                </span>
+              </section>
+            );
+          }
+          // Pusta „Bez …” — węższa, ale zawsze widoczna jako pierwsza (cel „zdejmij osobę”).
+          const narrow = byAssignee && isNone && items.length === 0 && !isOver;
           return (
             <section
               key={col.key}
@@ -320,7 +415,10 @@ export function CalendarBoard({
               onDragLeave={handleDragLeave(col)}
               onDrop={handleDrop(col)}
               className={cn(
-                "flex w-[82vw] shrink-0 snap-start flex-col rounded-lg border bg-muted/30 transition-colors md:w-auto md:min-h-0 md:min-w-0",
+                "flex shrink-0 snap-start flex-col rounded-lg border bg-muted/30 transition-colors md:min-h-0",
+                narrow
+                  ? "w-40 md:w-44"
+                  : "w-[78vw] max-w-[300px] md:w-auto md:min-w-[260px] md:max-w-[420px] md:flex-[1_1_280px]",
                 isDropTarget && !isOver && "border-dashed border-primary/40",
                 isOver && "border-primary bg-primary/5 ring-2 ring-primary/30"
               )}
@@ -387,7 +485,13 @@ export function CalendarBoard({
                       isOver && "border-primary bg-primary/5 font-medium text-primary"
                     )}
                   >
-                    {isOver ? "Upuść tutaj" : dragging && isDropTarget ? "Przeciągnij tutaj" : "Pusto"}
+                    {isOver
+                      ? "Upuść tutaj"
+                      : dragging && isDropTarget
+                        ? "Przeciągnij tutaj"
+                        : narrow
+                          ? "Wszystko przypisane — upuść tu, by zdjąć osobę"
+                          : "Pusto"}
                   </p>
                 )}
                 {items.map((ev) => (
