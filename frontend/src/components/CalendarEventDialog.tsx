@@ -4,6 +4,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ClipboardEvent as ReactClipboardEvent,
   type DragEvent as ReactDragEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
@@ -155,6 +156,7 @@ import {
 } from "@/lib/calendar-config";
 import { LEAD_STAGE_META } from "@/lib/sales-labels";
 import { readPhotoMeta } from "@/lib/photo-meta";
+import { clipboardFiles } from "@/lib/clipboard";
 import { travelLine, travelSourceLabel, useTravel } from "@/lib/travel";
 import { cn } from "@/lib/utils";
 import { CalendarEventNotes, MailNoteHeader, type CalendarEventNotesHandle } from "@/components/CalendarEventNotes";
@@ -168,6 +170,7 @@ import { ShareEventDialog } from "@/components/calendar/ShareEventDialog";
 import { RangeBadge, TechnicianPickerDialog } from "@/components/calendar/TechnicianPickerDialog";
 import { LeadRequestEventCard } from "@/components/calendar/LeadRequestEventCard";
 import { useTechnicianRange } from "@/lib/use-technician-range";
+import { useAuth } from "@/auth/AuthProvider";
 import {
   TECH_TAB_LABEL,
   initialWhoTab,
@@ -2104,7 +2107,21 @@ export function CalendarEventDialog({
       setHasNoteDraft(false);
     }
   }, [open]);
-  const dropProps = dropEnabled ? { onDragEnter, onDragOver, onDragLeave, onDrop } : {};
+  /**
+   * Ctrl+V z plikiem/zrzutem ekranu gdziekolwiek w oknie (np. fokus w tytule)
+   * → ta sama ścieżka co drop: rozwinięcie dziennika i `notesRef.addFiles`.
+   * Kompozytor notatki obsługuje wklejanie u siebie i zatrzymuje zdarzenie;
+   * sam tekst przechodzi bez zmian (nie ma plików → nie ruszamy zdarzenia).
+   */
+  const onPaste = (e: ReactClipboardEvent) => {
+    if (!dropEnabled || e.defaultPrevented) return;
+    const files = clipboardFiles(e.clipboardData);
+    if (files.length === 0) return;
+    e.preventDefault();
+    setOpenSec((s) => (s.journal ? s : { ...s, journal: true }));
+    setDroppedFiles(files);
+  };
+  const dropProps = dropEnabled ? { onDragEnter, onDragOver, onDragLeave, onDrop, onPaste } : {};
   const dropOverlay = dropEnabled && dragOver && (
     <div
       className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-lg border-2 border-dashed border-primary bg-background/85 backdrop-blur-[1px]"
@@ -2510,9 +2527,27 @@ export function CalendarEventDialog({
     });
   };
 
+  /**
+   * Technik powiązany z zalogowanym kontem (`technicians.user_id`; auth zwraca
+   * `null` dla nieaktywnego). Tylko kalendarz techniczny — w handlowym `wizja`
+   * też istnieje, ale przypisuje się handlowców (docs/KALENDARZ-AUTOPRZYPISANIE.md).
+   */
+  const { user: authUser } = useAuth();
+  const myTechnicianId = cfg.department === "technical" ? (authUser?.technicianId ?? null) : null;
+
   const changeType = (type: CalendarEventType) => {
     setForm((f) => {
       const next = { ...f, type };
+      // Wizja / biuro: klik typu przypisuje „mnie”, o ile nikt nie jest jeszcze
+      // wybrany — ręcznego wyboru nie nadpisujemy. Działa przy tworzeniu i edycji.
+      if (
+        (type === "wizja" || type === "biuro") &&
+        myTechnicianId != null &&
+        f.assigneeIds.length === 0 &&
+        (assignees.length === 0 || assignees.some((a) => a.id === myTechnicianId))
+      ) {
+        next.assigneeIds = [myTechnicianId];
+      }
       if (!billingApplies(type)) {
         next.billing = null;
         next.protocolId = null;

@@ -50,6 +50,7 @@ import {
   shopFromUrl,
 } from "./warehouseShared";
 import { cn } from "@/lib/utils";
+import { takePastedImages } from "@/lib/pasteFiles";
 
 interface WarehouseItemFormProps {
   open: boolean;
@@ -484,6 +485,11 @@ export function WarehouseItemForm({
     e.preventDefault();
     setDragActive(false);
     const file = e.dataTransfer.files?.[0];
+    // Upuszczony obrazek to zdjęcie towaru, nie zapisana strona sklepu.
+    if (file?.type.startsWith("image/")) {
+      if (!photoBusy) void handlePhoto(file);
+      return;
+    }
     if (file) {
       setRefreshShop(null);
       handleImportFile(file);
@@ -521,6 +527,12 @@ export function WarehouseItemForm({
         }}
         onDragLeave={() => setDragActive(false)}
         onDrop={onDrop}
+        // Ctrl+V z obrazkiem (zrzut, „Kopiuj obraz” ze sklepu) = zdjęcie towaru.
+        onPaste={(e) => {
+          if (photoBusy) return;
+          const [image] = takePastedImages(e);
+          if (image) void handlePhoto(image);
+        }}
       >
         {/* Ukryte inputy plików — jeden dla importu, drugi dla „Odśwież z pliku”,
             żeby wybór pliku nie mieszał się między dwoma znaczeniami. */}
@@ -954,7 +966,9 @@ export function WarehouseItemForm({
                   </div>
                 )}
                 <div className="flex flex-col gap-1">
-                  <label className="inline-flex cursor-pointer items-center gap-2 rounded-md border px-3 py-1.5 text-sm hover:bg-accent">
+                  <label className="inline-flex cursor-pointer items-center gap-2 rounded-md border px-3 py-1.5 text-sm hover:bg-accent"
+                    title="Obrazek można też wkleić (Ctrl+V) albo upuścić na okno"
+                  >
                     <Upload className="h-4 w-4" />
                     {photoBusy ? "Przetwarzanie…" : "Wybierz zdjęcie"}
                     <input

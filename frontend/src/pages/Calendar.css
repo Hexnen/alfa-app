@@ -511,6 +511,55 @@
   height: 10px;
   color: hsl(var(--muted-foreground));
 }
+/* „Twoje wydarzenie” (docs/KAFELEK-TWOJE-PROJEKT.md): ★ w PRAWYM GÓRNYM rogu
+   kafelka („+N ★”). Neutralna (--foreground), NIE złota — amber to typy przygotowanie/
+   notatka i poświata „technik u klienta”. Jasny obrys (--background) odcina ją od
+   tła typu; w ciemnym motywie oba kolory odwracają się same.
+   Tydzień/dzień: element nagłówka PRZED tytułem (tytuł ma flex-basis 100%, więc
+   zawsze schodzi do nowego wiersza i nigdy nie wejdzie pod gwiazdkę); margin-left:auto
+   dosuwa ją do prawej krawędzi pierwszego wiersza. Miesiąc/cały dzień: ostatni
+   element wiersza — tytuł (flex 1) ucina się przed ikonkami dokumentów i gwiazdką.
+   Lista: zostaje w spanie tytułu, przed tekstem. */
+.alfa-calendar .cal-mine-mark {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  font-size: 0.62rem;
+  font-weight: 600;
+  line-height: 1;
+  color: hsl(var(--muted-foreground));
+}
+.alfa-calendar .cal-ev > .cal-mine-mark,
+.alfa-calendar .cal-ev-head > .cal-mine-mark {
+  margin-left: auto;
+}
+.alfa-calendar .cal-ev-title > .cal-mine-mark {
+  margin-right: 3px;
+  vertical-align: -1px;
+}
+/* Wąski kafelek tygodnia: sama ★, bez „+N” (licznik jest w dymku i aria-label). */
+@container (max-width: 100px) {
+  .alfa-calendar .fc-timegrid-event .cal-mine-more {
+    display: none;
+  }
+}
+.alfa-calendar .cal-mine-star {
+  flex: 0 0 auto;
+  width: 11px;
+  height: 11px;
+  fill: hsl(var(--foreground));
+  stroke: hsl(var(--background));
+  stroke-width: 1.5;
+}
+.alfa-calendar .fc-daygrid-event .cal-mine-star {
+  width: 10px;
+  height: 10px;
+}
+.alfa-calendar .cal-list-item .cal-mine-star {
+  width: 12px;
+  height: 12px;
+}
 /* Znaczniki rozliczenia / protokołu — sama ikona (kolor z klasy Tailwind) */
 .alfa-calendar .cal-ev-mark {
   flex: 0 0 auto;
@@ -899,6 +948,23 @@
      obwódka zjada cały kolor typu i wszystko robi się czerwone. */
   .alfa-calendar .fc .fc-dayGridMonth-view .fc-daygrid-event.cal-overdue {
     box-shadow: inset 5px 0 0 hsl(var(--cal-overdue));
+  }
+  /* „Twoje”: gwiazdka 9 px byłaby plamką — kropka przy PRAWYM końcu paska
+     (lewy zajmuje zaślepka „po terminie”), przez ::after, nie box-shadow. */
+  .alfa-calendar .fc .fc-dayGridMonth-view .fc-daygrid-event.cal-mine {
+    position: relative;
+  }
+  .alfa-calendar .fc .fc-dayGridMonth-view .fc-daygrid-event.cal-mine::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    width: 5px;
+    height: 5px;
+    border-radius: 9999px;
+    background: hsl(var(--foreground));
+    box-shadow: 0 0 0 1px hsl(var(--background));
+    pointer-events: none;
   }
   .alfa-calendar .fc .fc-dayGridMonth-view .fc-daygrid-event .cal-ev {
     position: absolute;

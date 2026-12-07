@@ -1,5 +1,5 @@
-import { useMemo, useState, type DragEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
-import { AlertTriangle, Building2, CalendarX2, Repeat, Users } from "lucide-react";
+import { useCallback, useMemo, useState, type DragEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { AlertTriangle, Building2, CalendarX2, Repeat, Star, Users } from "lucide-react";
 import type { CalendarEvent, CalendarEventStatus, CalendarEventType, WeatherBrief } from "@/lib/api";
 import {
   EVENT_STATUS_META,
@@ -19,15 +19,21 @@ import { BillingBadge, ProtocolBadge, QuoteBadge, RealizationBadge } from "@/com
 import { WeatherMark } from "@/components/CalendarWeather";
 import { tipAttrs } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
+import { mineLabel } from "@/lib/calendar-config";
+import { BOARD_NO_ASSIGNEE_KEY, boardAssigneeKey, buildAssigneeColumns } from "@/components/calendar/board-assignee";
 
-/** Grupowanie kolumn tablicy: wg statusu (domyślnie) albo wg typu. */
-export type BoardGroupBy = "status" | "type";
+/**
+ * Grupowanie kolumn tablicy: wg statusu (domyślnie), wg typu albo wg przypisanych
+ * („wg technika” / „wg handlowca” — zależnie od `CalendarConfig.assignees`).
+ */
+export type BoardGroupBy = "status" | "type" | "assignee";
 
 /** Osoba przypisana do wydarzenia — technik albo handlowiec (inicjały na karcie). */
-interface BoardAssignee {
+export interface BoardAssignee {
   id: number;
   firstName: string;
   lastName: string;
+  active?: boolean;
 }
 
 interface CalendarBoardProps {
@@ -40,8 +46,13 @@ interface CalendarBoardProps {
   loading?: boolean;
   onOpen: (ev: CalendarEvent) => void;
   onContextMenu: (ev: CalendarEvent, e: ReactMouseEvent) => void;
-  /** Drop karty do innej kolumny: nowy status albo nowy typ (zależnie od `groupBy`). */
-  onMove: (ev: CalendarEvent, target: CalendarEventStatus | CalendarEventType) => Promise<void> | void;
+  /**
+   * Drop karty do innej kolumny: `target` = klucz kolumny docelowej (status, typ
+   * albo `a:<id>` / `a:none` przy `groupBy="assignee"`), `from` = klucz kolumny,
+   * z której kartę wyciągnięto — w układzie wg przypisanych to jedna z kilku
+   * kolumn tego samego wydarzenia (zamiana TEGO przypisanego, reszta zostaje).
+   */
+  onMove: (ev: CalendarEvent, target: string, from: string) => Promise<void> | void;
   /** CTA pustego stanu (np. „Nowe wydarzenie”) — pokazywane tylko, gdy cała tablica jest pusta. */
   onCreate?: () => void;
   /**
@@ -56,10 +67,23 @@ interface CalendarBoardProps {
   showTechBadges?: boolean;
   /** Przypisani do wydarzenia; domyślnie technicy (`ev.technicians`). */
   getAssignees?: (ev: CalendarEvent) => BoardAssignee[];
-  /** Teksty dymka przy inicjałach: „Technicy” / „Handlowcy”. */
-  assigneeLabels?: { one: string; many: string };
+  /** Teksty dymka przy inicjałach: „Technicy” / „Handlowcy”; `none` = nagłówek kolumny „Bez technika”. */
+  assigneeLabels?: { one: string; many: string; none?: string };
+  /**
+   * Układ wg przypisanych: dodatkowe kolumny dla osób bez wydarzeń w zakresie
+   * (cel przeciągnięcia). Kolumny z wydarzeniami powstają z samych wydarzeń.
+   */
+  assigneeOptions?: BoardAssignee[];
+  /** Układ wg przypisanych: czy karta da się przeciągnąć (np. kafelek notatki — nie). */
+  canReassign?: (ev: CalendarEvent) => boolean;
   /** Dodatkowy wiersz na karcie (dział handlowy: tytuł szansy). */
   renderCardMeta?: (ev: CalendarEvent) => ReactNode;
+  /**
+   * Zalogowana osoba w polu przypisanych działu („twoje wydarzenie”): ★ przed
+   * tytułem karty, mój awatar pierwszy, „(Ty)” w dymku, ★ w nagłówku mojej kolumny
+   * układu wg przypisanych (kolejność kolumn bez zmian). Brak = bez oznaczeń.
+   */
+  me?: { field: "technicians" | "salespeople"; id: number } | null;
 }
 
 export interface BoardColumn {
@@ -140,15 +164,36 @@ export function CalendarBoard({
   getAssignees = defaultAssignees,
   assigneeLabels,
   renderCardMeta,
+  assigneeOptions,
+  canReassign,
+  me = null,
 }: CalendarBoardProps) {
   const [dragId, setDragId] = useState<number | null>(null);
+  /** Kolumna, z której wyciągnięto kartę (w układzie wg przypisanych karta bywa w kilku). */
+  const [dragFrom, setDragFrom] = useState<string | null>(null);
   const [overKey, setOverKey] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
+  const byAssignee = groupBy === "assignee";
 
   const columns = useMemo<BoardColumn[]>(
-    () => columnsProp ?? buildBoardColumns(groupBy),
-    [columnsProp, groupBy]
+    () =>
+      byAssignee
+        ? buildAssigneeColumns(events, getAssignees, assigneeLabels?.none, assigneeOptions)
+        : (columnsProp ?? buildBoardColumns(groupBy)),
+    [byAssignee, events, getAssignees, assigneeLabels?.none, assigneeOptions, columnsProp, groupBy]
   );
+
+  /** Klucze kolumn, w których leży wydarzenie (wg przypisanych: po jednej na osobę). */
+  const keysOf = useCallback(
+    (ev: CalendarEvent): string[] => {
+      if (groupBy === "status") return [ev.status];
+      if (groupBy === "type") return [ev.type];
+      const list = getAssignees(ev);
+      return list.length ? list.map((a) => boardAssigneeKey(a.id)) : [BOARD_NO_ASSIGNEE_KEY];
+    },
+    [groupBy, getAssignees]
+  );
+  const cardDraggable = (ev: CalendarEvent) => editable && (!byAssignee || (canReassign?.(ev) ?? true));
 
   const grouped = useMemo(() => {
     const now = new Date();
@@ -160,20 +205,19 @@ export function CalendarBoard({
     let total = 0;
     for (const ev of sorted) {
       total++;
-      const key = groupBy === "status" ? ev.status : ev.type;
-      const arr = map.get(key);
-      if (arr) arr.push(ev);
-      else map.set(key, [ev]);
+      for (const key of keysOf(ev)) {
+        const arr = map.get(key);
+        if (arr) arr.push(ev);
+        else map.set(key, [ev]);
+      }
     }
     const overdue = new Map<string, number>();
     for (const [k, arr] of map) overdue.set(k, arr.filter((e) => isOverdue(e, now)).length);
     return { map, now, total, overdue };
-  }, [events, columns, groupBy]);
+  }, [events, columns, keysOf]);
 
-  const keyOf = (ev: CalendarEvent) => (groupBy === "status" ? ev.status : ev.type);
-
-  const handleDragStart = (ev: CalendarEvent) => (e: DragEvent<HTMLDivElement>) => {
-    if (!editable) {
+  const handleDragStart = (ev: CalendarEvent, fromKey: string) => (e: DragEvent<HTMLDivElement>) => {
+    if (!cardDraggable(ev)) {
       e.preventDefault();
       return;
     }
@@ -181,17 +225,19 @@ export function CalendarBoard({
     e.dataTransfer.setData("text/plain", ev.title);
     e.dataTransfer.effectAllowed = "move";
     setDragId(ev.id);
+    setDragFrom(fromKey);
   };
 
   const handleDragEnd = () => {
     setDragId(null);
+    setDragFrom(null);
     setOverKey(null);
   };
 
   const handleDragOver = (col: BoardColumn) => (e: DragEvent<HTMLDivElement>) => {
     if (!editable || dragId === null) return;
     const dragged = events.find((x) => x.id === dragId);
-    if (!dragged || keyOf(dragged) === col.key) return;
+    if (!dragged || keysOf(dragged).includes(col.key)) return;
     e.preventDefault();
     e.dataTransfer.dropEffect = "move";
     if (overKey !== col.key) setOverKey(col.key);
@@ -208,13 +254,15 @@ export function CalendarBoard({
     setOverKey(null);
     const raw = e.dataTransfer.getData(DRAG_MIME);
     const id = raw ? Number(raw) : dragId;
+    const from = dragFrom;
     setDragId(null);
+    setDragFrom(null);
     if (!editable || !id) return;
     const ev = events.find((x) => x.id === id);
-    if (!ev || keyOf(ev) === col.key) return;
+    if (!ev || keysOf(ev).includes(col.key)) return;
     setBusyId(ev.id);
     try {
-      await onMove(ev, col.key as CalendarEventStatus | CalendarEventType);
+      await onMove(ev, col.key, from ?? keysOf(ev)[0]);
     } finally {
       setBusyId(null);
     }
@@ -260,7 +308,8 @@ export function CalendarBoard({
           const ColIcon = col.icon;
           const isOver = overKey === col.key;
           const dragged = dragging ? events.find((x) => x.id === dragId) : undefined;
-          const isDropTarget = dragged ? keyOf(dragged) !== col.key : false;
+          const isDropTarget = dragged ? !keysOf(dragged).includes(col.key) : false;
+          const myColumn = byAssignee && me != null && col.key === boardAssigneeKey(me.id);
           return (
             <section
               key={col.key}
@@ -284,7 +333,13 @@ export function CalendarBoard({
                   accent: col.accent,
                   text: col.hint,
                   warnings: overdueCount > 0 ? [`W tym ${eventsCount(overdueCount)} po terminie`] : undefined,
-                  hint: editable ? "Przeciągnij kartę tutaj, by zmienić kolumnę" : undefined,
+                  hint: editable
+                    ? byAssignee
+                      ? col.key === BOARD_NO_ASSIGNEE_KEY
+                        ? "Przeciągnij kartę tutaj, by zdjąć z niej tę osobę"
+                        : "Przeciągnij kartę tutaj, by przepisać ją na tę osobę"
+                      : "Przeciągnij kartę tutaj, by zmienić kolumnę"
+                    : undefined,
                 })}
               >
                 <span
@@ -294,7 +349,17 @@ export function CalendarBoard({
                   )}
                 >
                   {ColIcon && <ColIcon className="h-3.5 w-3.5 shrink-0" aria-hidden />}
+                  {myColumn && (
+                    <Star
+                      className="h-3.5 w-3.5 shrink-0 fill-foreground stroke-background"
+                      strokeWidth={1.5}
+                      role="img"
+                      aria-label="Twoja kolumna"
+                      data-testid="board-my-column"
+                    />
+                  )}
                   <span className="truncate">{col.label}</span>
+                  {myColumn && <span className="shrink-0 font-normal text-muted-foreground">(Ty)</span>}
                 </span>
                 <span className="flex shrink-0 items-center gap-1">
                   {overdueCount > 0 && (
@@ -331,14 +396,15 @@ export function CalendarBoard({
                     ev={ev}
                     wx={weather?.[ev.id] ?? null}
                     overdue={isOverdue(ev, grouped.now)}
-                    draggable={editable}
-                    dragging={dragId === ev.id}
+                    draggable={cardDraggable(ev)}
+                    dragging={dragId === ev.id && (!byAssignee || dragFrom === col.key)}
                     busy={busyId === ev.id}
-                    onDragStart={handleDragStart(ev)}
+                    onDragStart={handleDragStart(ev, col.key)}
                     onDragEnd={handleDragEnd}
                     onOpen={() => onOpen(ev)}
                     onContextMenu={(e) => onContextMenu(ev, e)}
                     assignees={getAssignees(ev)}
+                    me={me}
                     assigneeLabels={assigneeLabels}
                     showTechBadges={showTechBadges}
                     meta={renderCardMeta?.(ev)}
@@ -376,6 +442,8 @@ interface BoardCardProps {
   showTechBadges: boolean;
   /** Dodatkowy wiersz pod tytułem (np. tytuł szansy w dziale handlowym). */
   meta?: ReactNode;
+  /** Zalogowana osoba w polu przypisanych działu (★ „twoje”, „(Ty)”). */
+  me: { field: "technicians" | "salespeople"; id: number } | null;
 }
 
 function BoardCard({
@@ -393,10 +461,15 @@ function BoardCard({
   assigneeLabels,
   showTechBadges,
   meta: cardMeta,
+  me,
 }: BoardCardProps) {
   const meta = EVENT_TYPE_META[ev.type];
   const Icon = meta?.icon ?? Building2;
-  const techs = assignees;
+  const myId = me?.id ?? null;
+  // Ja pierwszy (awatar z pierścieniem), reszta w kolejności z wydarzenia.
+  const techs = myId != null ? [...assignees.filter((t) => t.id === myId), ...assignees.filter((t) => t.id !== myId)] : assignees;
+  /** null = nie moje; liczba = ilu jeszcze przypisanych („+N”). */
+  const mine = myId != null && assignees.some((t) => t.id === myId) ? assignees.length - 1 : null;
   const color = typeColor(ev.type);
 
   return (
@@ -415,9 +488,11 @@ function BoardCard({
         }
       }}
       onContextMenu={onContextMenu}
-      aria-label={eventTipAria(ev)}
+      aria-label={(mine != null ? `${mineLabel(mine)} · ` : "") + eventTipAria(ev)}
+      data-mine={mine != null || undefined}
       {...tipAttrs(
         eventTipData(ev, {
+          me,
           hint: draggable
             ? "Przeciągnij, by zmienić kolumnę · prawy przycisk: więcej akcji"
             : "Kliknij, by otworzyć szczegóły",
@@ -451,6 +526,18 @@ function BoardCard({
           </div>
           {cardMeta}
         </div>
+        {/* ★ w prawym górnym rogu, w przepływie (shrink-0) — tytuł (truncate) ucina się przed nią. */}
+        {mine != null && (
+          <span
+            className="mt-px inline-flex shrink-0 items-center gap-0.5 text-[10px] font-semibold leading-none text-muted-foreground"
+            role="img"
+            aria-label={mineLabel(mine)}
+            data-testid="board-card-mine"
+          >
+            {mine > 0 && <span>+{mine}</span>}
+            <Star className="h-3 w-3 shrink-0 fill-foreground stroke-background" strokeWidth={1.5} aria-hidden />
+          </span>
+        )}
       </div>
 
       {(ev.objectName ||
@@ -474,21 +561,28 @@ function BoardCard({
                   techs.length > 1
                     ? (assigneeLabels?.many ?? "Technicy")
                     : (assigneeLabels?.one ?? "Technik"),
-                text: techs.map((t) => `${t.firstName} ${t.lastName}`).join("\n"),
+                text: techs.map((t) => `${t.firstName} ${t.lastName}` + (t.id === myId ? " (Ty)" : "")).join("\n"),
               })}
             >
               <Users className="h-3 w-3 shrink-0" aria-hidden />
-              <span className="flex -space-x-1">
+              {/* Bez nakładania (-space-x): każdy awatar ma własny okrąg (border-border), odstęp 4 px;
+                  mój (zawsze pierwszy) ma pierścień z odsunięciem 1 px (ring-offset-card) — wystaje 2 px,
+                  więc mieści się w odstępie i nie zasłania sąsiada. */}
+              <span className="inline-flex items-center gap-1" data-testid="board-card-avatars">
                 {techs.slice(0, 4).map((t) => (
                   <span
                     key={t.id}
-                    className="inline-flex h-5 w-5 items-center justify-center rounded-full border border-background bg-muted text-[10px] font-semibold text-foreground"
+                    className={cn(
+                      "inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-border bg-muted text-[9px] font-semibold leading-none tracking-tight text-foreground",
+                      t.id === myId && "ring-1 ring-foreground ring-offset-1 ring-offset-card"
+                    )}
+                    data-mine-avatar={t.id === myId || undefined}
                   >
                     {initials(t)}
                   </span>
                 ))}
                 {techs.length > 4 && (
-                  <span className="inline-flex h-5 w-5 items-center justify-center rounded-full border border-background bg-muted text-[10px]">
+                  <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-border bg-muted text-[9px] font-semibold leading-none">
                     +{techs.length - 4}
                   </span>
                 )}

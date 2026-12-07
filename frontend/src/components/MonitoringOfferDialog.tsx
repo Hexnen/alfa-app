@@ -12,6 +12,7 @@ import {
   DialogFooter,
 } from "@/components/ui/dialog";
 import { ImagePlus, Trash2, ExternalLink, Download } from "lucide-react";
+import { takePastedImages } from "@/lib/pasteFiles";
 import {
   getMonitoringProject,
   saveMonitoringOffer,
@@ -51,6 +52,9 @@ async function resizeToDataUrl(file: File): Promise<string> {
   bitmap.close();
   return canvas.toDataURL("image/jpeg", 0.8);
 }
+
+/** Typy zdjęć galerii — wspólne dla wyboru pliku, wklejenia i upuszczenia. */
+const PHOTO_TYPES = ["image/jpeg", "image/png", "image/webp"];
 
 const captionFromFilename = (name: string) => {
   const base = name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").trim();
@@ -130,7 +134,7 @@ export function MonitoringOfferDialog({
     );
   };
 
-  const handleFiles = async (files: FileList | null) => {
+  const handleFiles = async (files: FileList | File[] | null) => {
     if (!files?.length) return;
     setUploading(true);
     try {
@@ -176,7 +180,27 @@ export function MonitoringOfferDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-3xl max-h-[85vh] overflow-y-auto">
+      <DialogContent
+        className="sm:max-w-3xl max-h-[85vh] overflow-y-auto"
+        // Ctrl+V ze zrzutem ekranu / upuszczenie zdjęć na okno = nowe zdjęcia galerii.
+        onPaste={(e) => {
+          if (uploading) return;
+          const images = takePastedImages(e).filter((f) => PHOTO_TYPES.includes(f.type));
+          if (images.length) void handleFiles(images);
+        }}
+        onDragOver={(e) => {
+          if (e.dataTransfer.types.includes("Files")) e.preventDefault();
+        }}
+        onDrop={(e) => {
+          const files = Array.from(e.dataTransfer.files ?? []);
+          if (files.length === 0) return;
+          e.preventDefault();
+          if (uploading) return;
+          const photos = files.filter((f) => PHOTO_TYPES.includes(f.type));
+          if (photos.length < files.length) alert("Galeria przyjmuje tylko zdjęcia JPG, PNG i WebP.");
+          if (photos.length) void handleFiles(photos);
+        }}
+      >
         <DialogHeader>
           <DialogTitle>Oferta — {projectName}</DialogTitle>
         </DialogHeader>
@@ -283,7 +307,7 @@ export function MonitoringOfferDialog({
                 <input
                   ref={fileRef}
                   type="file"
-                  accept="image/jpeg,image/png,image/webp"
+                  accept={PHOTO_TYPES.join(",")}
                   multiple
                   className="hidden"
                   onChange={(e) => handleFiles(e.target.files)}

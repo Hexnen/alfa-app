@@ -6,6 +6,7 @@ import {
   useRef,
   useState,
   type ChangeEvent,
+  type ClipboardEvent as ReactClipboardEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type ReactNode,
   type Ref,
@@ -37,6 +38,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
+import { clipboardFiles } from "@/lib/clipboard";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
@@ -1041,6 +1043,20 @@ export function CalendarEventNotes({
     setPending([]);
   };
 
+  /**
+   * Ctrl+V w kompozytorze: zrzut ekranu / pliki ze schowka idą tą samą drogą
+   * co wybór z dysku (`addFiles` — limity, walidacja, photoMeta przy wysyłce).
+   * Sam tekst wkleja się normalnie — bez plików nie ruszamy zdarzenia.
+   */
+  const onComposerPaste = (e: ReactClipboardEvent<HTMLDivElement>) => {
+    const files = clipboardFiles(e.clipboardData);
+    if (files.length === 0) return;
+    e.preventDefault();
+    // Dialog wydarzenia też słucha wklejania (całe okno) — nie dodawajmy dwa razy.
+    e.stopPropagation();
+    addFiles(files);
+  };
+
   const onFileInput = (e: ChangeEvent<HTMLInputElement>) => {
     const list = e.target.files ? Array.from(e.target.files) : [];
     // Reset, żeby ten sam plik dało się wybrać ponownie po usunięciu z listy.
@@ -1548,7 +1564,11 @@ export function CalendarEventNotes({
       )}
 
       {canEdit && (
-        <div className="rounded-md border bg-background p-2 shadow-sm focus-within:ring-1 focus-within:ring-ring" data-testid="note-add">
+        <div
+          className="rounded-md border bg-background p-2 shadow-sm focus-within:ring-1 focus-within:ring-ring"
+          onPaste={onComposerPaste}
+          data-testid="note-add"
+        >
           <MentionTextarea
             textareaRef={addRef}
             value={draft}
@@ -1560,7 +1580,7 @@ export function CalendarEventNotes({
             placeholder={
               pending.length
                 ? "Opis do załączników (opcjonalnie)…"
-                : "Dodaj notatkę — przebieg, ustalenia… data po „@” (np. @piątek) tworzy kafelek w kalendarzu"
+                : "Dodaj notatkę — przebieg, ustalenia… data po „@” (np. @piątek) tworzy kafelek, Ctrl+V wkleja zrzut ekranu"
             }
             ariaLabel="Nowa notatka"
             className="min-h-0 resize-y border-0 px-1 py-1 shadow-none focus-visible:ring-0"
@@ -1672,7 +1692,7 @@ export function CalendarEventNotes({
                 disabled={adding || pending.length >= CALENDAR_ATTACHMENT_MAX_FILES}
                 onClick={() => fileInputRef.current?.click()}
                 aria-label="Dodaj załącznik"
-                title={`Dodaj załącznik · pliki można też upuścić na okno (maks. ${CALENDAR_ATTACHMENT_MAX_FILES} plików po 5 MB)`}
+                title={`Dodaj załącznik · pliki można też upuścić na okno albo wkleić zrzut ekranu (Ctrl+V) w polu notatki (maks. ${CALENDAR_ATTACHMENT_MAX_FILES} plików po 5 MB)`}
                 data-testid="note-attach"
               >
                 <Paperclip className="h-4 w-4" />

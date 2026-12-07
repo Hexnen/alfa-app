@@ -32,6 +32,7 @@ import {
 } from "@/components/ui/dialog";
 import { AttachmentList } from "@/components/AttachmentList";
 import { AttachmentUploader, usePendingAttachments } from "@/components/AttachmentUploader";
+import { takePastedImages } from "@/lib/pasteFiles";
 import {
   interventionsApi,
   type InterventionAttachment,
@@ -199,6 +200,12 @@ export function InterventionTermDialog({ open, onClose, term, fixedObject, onSav
       <DialogContent
         className="flex max-h-[92vh] w-[min(96vw,46rem)] max-w-none flex-col gap-3 overflow-y-auto focus:outline-none"
         data-testid="interwencje-warunki-dialog"
+        // Ctrl+V ze zrzutem ekranu w dowolnym miejscu okna = plik w kolejce załączników.
+        onPaste={(e) => {
+          if (busy) return;
+          const images = takePastedImages(e);
+          if (images.length) queue.addFiles(images, attachments.length);
+        }}
       >
         <DialogHeader>
           <DialogTitle className="pr-8">{isNew ? "Nowe warunki na obiekcie" : "Edycja warunków"}</DialogTitle>

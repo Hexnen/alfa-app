@@ -39,6 +39,8 @@ export interface AssigneeLabels {
   pick: string;
   /** Stan pusty: „Bez technika". */
   none: string;
+  /** Układ tablicy wg przypisanych (przełącznik): „wg technika". */
+  boardGroup: string;
   /** Walidacja urlopu: „Urlop wymaga wskazania technika." */
   leave: string;
   /** aria-label panelu wyboru w filtrze: „Wybór techników". */
@@ -130,6 +132,7 @@ export const TECHNICAL_CALENDAR: CalendarConfig = {
       many: "Technicy",
       pick: "Wybierz techników",
       none: "Bez technika",
+      boardGroup: "wg technika",
       leave: "Urlop wymaga wskazania technika.",
       pickAria: "Wybór techników",
       search: "Szukaj technika…",
@@ -184,6 +187,7 @@ export const SALES_CALENDAR: CalendarConfig = {
       many: "Handlowcy",
       pick: "Wybierz handlowców",
       none: "Bez handlowca",
+      boardGroup: "wg handlowca",
       leave: "Urlop wymaga wskazania handlowca.",
       pickAria: "Wybór handlowców",
       search: "Szukaj handlowca…",
@@ -215,6 +219,37 @@ export const assigneesOf = (
   ev: Pick<CalendarEvent, "technicians" | "salespeople">,
   cfg: CalendarConfig
 ): AssigneeRef[] => ev[cfg.assignees.field] ?? [];
+
+// --- „Twoje wydarzenie” (gwiazdka na kafelku, docs/KAFELEK-TWOJE-PROJEKT.md) ---
+
+/**
+ * Id zalogowanej osoby w polu przypisanych działu: techniczny → `technicianId`,
+ * handlowy → `salespersonId`. `null` = konto niepowiązane — nic nie oznaczamy.
+ * Autorstwo („Utworzył”) celowo się NIE liczy.
+ */
+export const myAssigneeId = (
+  user: { technicianId?: number | null; salespersonId?: number | null } | null | undefined,
+  cfg: CalendarConfig
+): number | null =>
+  (cfg.assignees.field === "salespeople" ? user?.salespersonId : user?.technicianId) ?? null;
+
+/**
+ * Czy wydarzenie jest „moje” i z iloma innymi osobami je dzielę:
+ * `null` = nie moje (albo brak powiązanego konta), liczba = pozostali przypisani.
+ */
+export const mineOthers = (
+  ev: Pick<CalendarEvent, "technicians" | "salespeople">,
+  cfg: CalendarConfig,
+  myId: number | null
+): number | null => {
+  if (myId == null) return null;
+  const list = assigneesOf(ev, cfg);
+  return list.some((a) => a.id === myId) ? list.length - 1 : null;
+};
+
+/** Napis dla czytnika ekranu / dymka gwiazdki. */
+export const mineLabel = (others: number): string =>
+  others > 0 ? `Twoje wydarzenie (razem z ${others} ${others === 1 ? "osobą" : "osobami"})` : "Twoje wydarzenie";
 
 /** Fragment `CalendarEventInput` z identyfikatorami przypisanych. */
 export const assigneeIdsInput = (

@@ -34,6 +34,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { AttachmentUploader, usePendingAttachments } from "@/components/AttachmentUploader";
+import { takePastedImages } from "@/lib/pasteFiles";
 import { ObjectPicker } from "@/components/interventions/ObjectPicker";
 import { errMsg, todayIso } from "@/components/interventions/helpers";
 import {
@@ -391,6 +392,12 @@ export function ContractDraftDialog({
       <DialogContent
         className="flex max-h-[92vh] w-[min(96vw,52rem)] max-w-none flex-col gap-3 overflow-y-auto focus:outline-none"
         data-testid="umowy-drafty-dialog"
+        // Ctrl+V ze zrzutem ekranu w dowolnym miejscu okna = plik w kolejce załączników.
+        onPaste={(e) => {
+          if (busy || step === "wybor") return;
+          const images = takePastedImages(e);
+          if (images.length) queue.addFiles(images, draft?.attachments.length ?? 0);
+        }}
       >
         <DialogHeader>
           <DialogTitle className="pr-8">

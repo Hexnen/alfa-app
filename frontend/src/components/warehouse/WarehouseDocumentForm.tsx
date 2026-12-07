@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Paperclip, Plus, Trash2, X } from "lucide-react";
+import { takePastedImages } from "@/lib/pasteFiles";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -426,7 +427,21 @@ export function WarehouseDocumentForm({
 
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-2xl max-h-[92vh] overflow-y-auto">
+      <DialogContent
+        className="sm:max-w-2xl max-h-[92vh] overflow-y-auto"
+        // Ctrl+V ze zrzutem/skanem faktury = załącznik PZ (gdy jeszcze go nie ma).
+        onPaste={(e) => {
+          if (!isPz || invoiceFile || existingInvoice) return;
+          const [image] = takePastedImages(e);
+          if (!image) return;
+          // Ta sama lista typów co w polu wyboru pliku (PDF/JPG/PNG).
+          if (!/^image\/(png|jpeg)$/.test(image.type)) {
+            window.alert("Załącznik faktury musi być PDF, JPG albo PNG.");
+            return;
+          }
+          void handleInvoiceFile(image);
+        }}
+      >
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
         </DialogHeader>
@@ -559,7 +574,7 @@ export function WarehouseDocumentForm({
                 ) : (
                   <label className="flex h-10 cursor-pointer items-center gap-2 rounded-md border border-dashed px-3 text-sm text-muted-foreground hover:bg-accent">
                     <Paperclip className="h-4 w-4" />
-                    Dodaj plik (PDF/JPG/PNG, maks. 10 MB)
+                    Dodaj plik (PDF/JPG/PNG, maks. 10 MB) albo wklej zrzut (Ctrl+V)
                     <input
                       type="file"
                       accept=".pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png"

@@ -63,6 +63,38 @@ export interface VersionUpdate {
  */
 export const UPDATES_CURRENT: VersionUpdate[] = [
   {
+    version: "1.29.0",
+    date: "2026-12-07",
+    title: "Kalendarz: tablica wg technika i Twoje wydarzenia",
+    entries: [
+      {
+        text: "Tablicę w kalendarzu można ułożyć według techników, od najbardziej zajętego; przeciągnięcie karty do innej kolumny zmienia przypisanie",
+        type: "feat",
+        module: "techniczny",
+      },
+      {
+        text: "Twoje wydarzenia mają gwiazdkę w rogu kafelka, a filtr „Tylko moje” zostawia w kalendarzu wyłącznie je",
+        type: "feat",
+        module: "techniczny",
+      },
+      {
+        text: "Wizja i biuro od razu przypisują technika, który zakłada wydarzenie, zamiast wybierać siebie z listy",
+        type: "feat",
+        module: "techniczny",
+      },
+      {
+        text: "Zrzut ekranu wkleja się przez Ctrl+V do notatki wydarzenia, grup interwencyjnych, draftów umów, oferty monitoringu i magazynu",
+        type: "feat",
+        module: "ogolne",
+      },
+      {
+        text: "Panel technika: zdjęcie do notatki można wkleić ze schowka",
+        type: "feat",
+        module: "technik",
+      },
+    ],
+  },
+  {
     version: "1.28.0",
     date: "2026-12-04",
     title: "Kalendarz: filtry pod jednym przyciskiem",
@@ -772,6 +804,17 @@ export const UPDATES: VersionUpdate[] = [...UPDATES_CURRENT, ...UPDATES_2026];
  * wpisów — co się zmienia w robocie, bez nazw modułów i ekranów.
  */
 export const UPDATES_TECHNIK: VersionUpdate[] = [
+  {
+    version: "1.12.0",
+    date: "2026-12-07",
+    entries: [
+      {
+        text: "Zdjęcie lub zrzut ekranu wkleja się do notatki przez Ctrl+V, bez zapisywania go najpierw w galerii",
+        type: "feat",
+        module: "technik",
+      },
+    ],
+  },
   {
     version: "1.11.0–1.11.2",
     date: "2026-10-20",

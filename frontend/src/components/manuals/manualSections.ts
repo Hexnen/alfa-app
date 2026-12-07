@@ -184,39 +184,6 @@ export function sectionOptions(sections: EditorSection[]): { key: string; label:
   return out;
 }
 
-// ---------------------------------------------------------------------------
-// Schowek
-// ---------------------------------------------------------------------------
-
-const two = (n: number) => String(n).padStart(2, "0");
-
-/** `wklejony-2026-09-09-154233.png` — nazwa czytelna na liście plików. */
-function pastedName(mime: string, index: number): string {
-  const d = new Date();
-  const stamp = `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}-${two(d.getHours())}${two(
-    d.getMinutes()
-  )}${two(d.getSeconds())}`;
-  const ext = /jpe?g/.test(mime) ? "jpg" : /webp/.test(mime) ? "webp" : /gif/.test(mime) ? "gif" : "png";
-  return `wklejony-${stamp}${index > 0 ? `-${index + 1}` : ""}.${ext}`;
-}
-
-/**
- * Obrazki ze schowka (Ctrl+V) przemianowane na `wklejony-…`. Zrzut ekranu trafia
- * do schowka bez nazwy pliku („image.png”), więc nazwę nadajemy sami — inaczej
- * kilka wklejeń dawałoby kilka plików o tej samej nazwie.
- */
-export function clipboardImages(data: DataTransfer | null): File[] {
-  if (!data) return [];
-  const raw: File[] = [];
-  for (const item of Array.from(data.items ?? [])) {
-    if (item.kind !== "file" || !item.type.startsWith("image/")) continue;
-    const f = item.getAsFile();
-    if (f) raw.push(f);
-  }
-  // Firefox bywa szczodrzejszy w `files` niż w `items` — bierzemy to, co jest.
-  if (raw.length === 0) {
-    for (const f of Array.from(data.files ?? [])) if (f.type.startsWith("image/")) raw.push(f);
-  }
-  return raw.map((f, i) => new File([f], pastedName(f.type, i), { type: f.type || "image/png" }));
-}
+// Schowek — helpery przeniesione do @/lib/clipboard (wspólne dla wielu modułów).
+export { clipboardImages } from "@/lib/clipboard";
 

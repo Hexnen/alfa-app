@@ -70,9 +70,11 @@ import {
   Repeat,
   Rss,
   Sparkles,
+  Star,
   Tags,
   Trash2,
   Undo2,
+  UserRound,
   Users,
   X,
 } from "lucide-react";
@@ -130,6 +132,9 @@ import {
   assigneeIdsInput,
   assigneeQuery,
   assigneesOf,
+  mineLabel,
+  mineOthers,
+  myAssigneeId,
   storageKey,
   type AssigneeRef,
   type CalendarConfig,
@@ -175,6 +180,7 @@ import {
   type CalendarEventPrefill,
 } from "@/components/CalendarEventDialog";
 import { CalendarBoard, buildBoardColumns, isOverdue, type BoardGroupBy } from "@/components/CalendarBoard";
+import { BOARD_NO_ASSIGNEE_KEY, boardAssigneeIdOf } from "@/components/calendar/board-assignee";
 import { isRunning } from "@/lib/calendar-labels";
 import {
   BillingBadge,
@@ -272,7 +278,8 @@ function storeView(cfg: CalendarConfig, v: ViewName) {
 
 function readStoredBoardGroup(cfg: CalendarConfig): BoardGroupBy {
   try {
-    return window.localStorage.getItem(storageKey(cfg, "boardGroup")) === "type" ? "type" : "status";
+    const v = window.localStorage.getItem(storageKey(cfg, "boardGroup"));
+    return v === "type" || v === "assignee" ? v : "status";
   } catch {
     return "status";
   }
@@ -493,7 +500,15 @@ interface WeatherAsk {
 }
 
 /** Mapowanie CalendarEvent → EventInput FullCalendar. */
-function toFcEvent(ev: CalendarEvent, now: Date, wx?: WeatherBrief | null): EventInput {
+function toFcEvent(
+  ev: CalendarEvent,
+  now: Date,
+  wx?: WeatherBrief | null,
+  cfg?: CalendarConfig,
+  myId: number | null = null
+): EventInput {
+  // „Twoje wydarzenie”: null = cudze; liczba = ilu jeszcze przypisanych (do „+N”).
+  const mine = cfg ? mineOthers(ev, cfg, myId) : null;
   return {
     id: String(ev.id),
     title: ev.title,
@@ -508,6 +523,8 @@ function toFcEvent(ev: CalendarEvent, now: Date, wx?: WeatherBrief | null): Even
       // Technik jest u klienta: złota pulsująca poświata, żeby biuro widziało
       // to z drugiego końca ekranu (znika po „Zakończ” albo po odwołaniu).
       isRunning(ev) ? "cal-running" : "",
+      // Kropka „twoje” na 9-px paskach mobilnego miesiąca (Calendar.css).
+      mine != null ? "cal-mine" : "",
     ].filter(Boolean),
     // Usunięte nie do przesuwania; dla pozostałych NIE nadpisujemy — o DnD
     // decyduje globalne `editable` (uprawnienie edit), per-event true by je obeszło.
@@ -515,7 +532,9 @@ function toFcEvent(ev: CalendarEvent, now: Date, wx?: WeatherBrief | null): Even
     ...(ev.deletedAt ? { editable: false } : {}),
     // `wx` w danych zdarzenia (nie w domknięciu): pogoda dolatuje po wydarzeniach,
     // a FullCalendar odświeża treść kafelka dopiero, gdy zmienią się jego dane.
-    extendedProps: { ev, wx: wx ?? null },
+    // `mine` też w danych zdarzenia — FullCalendar recyklinguje DOM, więc gwiazdka
+    // musi zależeć od danych, nie od domknięcia renderera.
+    extendedProps: { ev, wx: wx ?? null, mine },
   };
 }
 
@@ -588,7 +607,7 @@ export type CalendarNotify = (t: Omit<CalendarToast, "id">) => void;
  * Treść wydarzenia w siatce: ikona typu + czas + tytuł (+ ✓ dla wykonanych).
  * Fabryka, nie stała — podpis pod kafelkiem pokazuje przypisanych z pola działu.
  */
-const makeRenderEventContent = (cfg: CalendarConfig) =>
+const makeRenderEventContent = (cfg: CalendarConfig, myId: number | null) =>
   function renderEventContent(arg: EventContentArg) {
   const ev = arg.event.extendedProps.ev as CalendarEvent | undefined;
   const type = ev?.type ?? "biuro";
@@ -599,9 +618,34 @@ const makeRenderEventContent = (cfg: CalendarConfig) =>
   // W wierszu „cały dzień” siatki godzinowej — układ kompaktowy jak w miesiącu.
   const isTimeGrid = arg.view.type.startsWith("timeGrid") && !arg.event.allDay;
   const isList = arg.view.type.startsWith("list");
-  const sub = [ev?.objectName, ev ? assigneesOf(ev, cfg).map(techShort).join(", ") : ""]
+  const mine = (arg.event.extendedProps.mine as number | null | undefined) ?? null;
+  // Podpis przypisanych: ja pierwszy z dopiskiem „(Ty)”.
+  const people = ev ? assigneesOf(ev, cfg) : [];
+  const sub = [
+    ev?.objectName,
+    [...people.filter((t) => t.id === myId), ...people.filter((t) => t.id !== myId)]
+      .map((t) => (t.id === myId ? `${techShort(t)} (Ty)` : techShort(t)))
+      .join(", "),
+  ]
     .filter(Boolean)
     .join(" · ");
+  // ★ w PRAWYM GÓRNYM rogu kafelka („+N ★”, licznik przed gwiazdką). W siatce
+  // osobny element (tydzień/dzień: ostatni w pierwszym wierszu nagłówka, dosunięty
+  // w prawo; miesiąc/cały dzień: ostatni element wiersza, za ikonkami dokumentów).
+  // W liście zostaje przed tytułem, w środku spanu — nie rozbija siatki listy mobilnej.
+  const mineMark = (withCount: boolean) =>
+    mine != null ? (
+      <span className="cal-mine-mark" role="img" aria-label={mineLabel(mine)} data-testid="cal-mine-mark">
+        {withCount && mine > 0 && <span className="cal-mine-more">+{mine}</span>}
+        <Star className="cal-mine-star" aria-hidden />
+      </span>
+    ) : null;
+  const title = (inlineMine = false) => (
+    <span className="cal-ev-title">
+      {inlineMine && mineMark(true)}
+      {arg.event.title}
+    </span>
+  );
 
   // Rozliczenie / protokół: w liście pełne pigułki, w siatce sama ikona z tooltipem
   // (kafelki bywają wąskie — tekst by się nie zmieścił).
@@ -631,7 +675,7 @@ const makeRenderEventContent = (cfg: CalendarConfig) =>
     return (
       <div className="cal-list-item" {...dataAttrs}>
         <Icon className="cal-ev-icon" aria-label={meta?.label} />
-        <span className="cal-ev-title">{arg.event.title}</span>
+        {title(true)}
         {ev?.seriesId && <Repeat className="cal-ev-series" aria-label="Seria" />}
         {sub && <span className="cal-list-sub">{sub}</span>}
         {ev && (
@@ -660,7 +704,8 @@ const makeRenderEventContent = (cfg: CalendarConfig) =>
           {overdue && <AlertTriangle className="cal-ev-overdue" aria-label="Po terminie" />}
           {done && <Check className="cal-ev-check" aria-label="Wykonane" />}
           {marks}
-          <span className="cal-ev-title">{arg.event.title}</span>
+          {mineMark(true)}
+          {title()}
         </div>
         {sub && <div className="cal-ev-sub">{sub}</div>}
       </div>
@@ -670,10 +715,11 @@ const makeRenderEventContent = (cfg: CalendarConfig) =>
     <div className="cal-ev" {...dataAttrs}>
       <Icon className="cal-ev-icon" aria-label={meta?.label} />
       {arg.timeText && <span className="cal-ev-time">{arg.timeText}</span>}
-      <span className="cal-ev-title">{arg.event.title}</span>
+      {title()}
       {overdue && <AlertTriangle className="cal-ev-overdue" aria-label="Po terminie" />}
       {done && <Check className="cal-ev-check" aria-label="Wykonane" />}
       {marks}
+      {mineMark(false)}
     </div>
   );
 };
@@ -832,6 +878,22 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
    * w Aktywnościach, na Leadach i w Kalendarzu (§5.11 planu).
    */
   const { scope, setScope: storeScope, hidden: scopeHidden, unlinked: scopeUnlinked } = useSalesScope();
+  /**
+   * „Twoje wydarzenie” (★ na kafelku): id konta w polu przypisanych działu.
+   * Handlowiec bez wglądu w cały dział widzi wyłącznie swoje — gwiazdka byłaby
+   * na każdym kafelku, więc wtedy (i dla konta niepowiązanego) nic nie oznaczamy.
+   */
+  const myId = isSales && scopeHidden ? null : myAssigneeId(user, cfg);
+  /** Do dymka: „(Ty)” przy mnie na liście przypisanych. */
+  const meTip = useMemo(() => (myId != null ? { field: cfg.assignees.field, id: myId } : null), [cfg, myId]);
+  /** aria-label kafelka: „Twoje wydarzenie · …” na początku, gdy jestem przypisany. */
+  const tileAria = useCallback(
+    (ev: CalendarEvent) => {
+      const m = mineOthers(ev, cfg, myId);
+      return (m != null ? `${mineLabel(m)} · ` : "") + eventTipAria(ev);
+    },
+    [cfg, myId]
+  );
   const setScope = useCallback(
     (next: SalesScope) => {
       storeScope(next);
@@ -1241,7 +1303,7 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
   // Widmo propozycji asystenta (karta / hover slotu): event tła + klasy konfliktów na siatce.
   const [assistantPreview, setAssistantPreview] = useState<AssistantPreview>(null);
   const fcEvents = useMemo(() => {
-    const base = events.map((e) => toFcEvent(e, now, weather[e.id]));
+    const base = events.map((e) => toFcEvent(e, now, weather[e.id], cfg, myId));
     const g = assistantPreview;
     if (!g) return base;
     const conflict = new Set(g.conflictIds ?? []);
@@ -1290,7 +1352,7 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
       extendedProps: { ghost: true },
     });
     return base;
-  }, [events, now, assistantPreview, view, weather]);
+  }, [events, now, assistantPreview, view, weather, cfg, myId]);
   const visibleCount = useMemo(() => events.filter((e) => !e.deletedAt).length, [events]);
   /** Ile wydarzeń chowa 5-dniowy tydzień (start w sobotę/niedzielę). */
   const weekendHidden = useMemo(() => {
@@ -1907,8 +1969,8 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
     // obsługiwane przez delegowany listener z `components/ui/tooltip`.
     if (ev) {
       el.dataset.alfaEv = String(ev.id);
-      applyTip(el, withAuthorRow(eventTipData(ev, { compactDate: true, departure: departureFor(ev) }), ev));
-      el.setAttribute("aria-label", eventTipAria(ev));
+      applyTip(el, withAuthorRow(eventTipData(ev, { compactDate: true, departure: departureFor(ev), me: meTip }), ev));
+      el.setAttribute("aria-label", tileAria(ev));
     }
     // Klasy od razu przy montowaniu — inaczej przewijanie tygodni przy otwartym
     // podglądzie dokładałoby wiersze bez podświetlenia.
@@ -1921,7 +1983,7 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
       delete el.dataset.alfaObject;
       el.classList.remove("cal-same-object", "cal-same-object-pinned");
     }
-  }, [freshEvent, departureFor, syncObjectHighlight]);
+  }, [freshEvent, departureFor, syncObjectHighlight, meTip, tileAria]);
 
   /**
    * FullCalendar recyklinguje kafelki (eventDidMount nie powtarza się po zapisie),
@@ -1933,8 +1995,8 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
     for (const el of Array.from(root.querySelectorAll<HTMLElement>("[data-alfa-ev]"))) {
       const ev = eventsByIdRef.current.get(Number(el.dataset.alfaEv));
       if (!ev) continue;
-      applyTip(el, withAuthorRow(eventTipData(ev, { compactDate: true, departure: departureFor(ev) }), ev));
-      el.setAttribute("aria-label", eventTipAria(ev));
+      applyTip(el, withAuthorRow(eventTipData(ev, { compactDate: true, departure: departureFor(ev), me: meTip }), ev));
+      el.setAttribute("aria-label", tileAria(ev));
       // Obiekt wydarzenia mógł się zmienić przy edycji — atrybut musi za tym nadążyć.
       if (ev.objectId != null) el.dataset.alfaObject = String(ev.objectId);
       else if (el.dataset.alfaObject != null) {
@@ -1942,7 +2004,7 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
         el.classList.remove("cal-same-object", "cal-same-object-pinned");
       }
     }
-  }, [allEvents, departureFor]);
+  }, [allEvents, departureFor, meTip, tileAria]);
 
   // Otwarcie panelu albo zmiana widoku zabiera mysz z wiersza bez `mouseleave`
   // — hover czyścimy sami.
@@ -2033,9 +2095,49 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
     }
   };
 
-  /** Tablica: drop karty do kolumny → zmiana statusu (grupowanie wg statusu) lub typu. */
-  const handleBoardMove = async (ev: CalendarEvent, target: CalendarEventStatus | CalendarEventType) => {
+  /**
+   * Tablica wg przypisanych: drop karty z kolumny `from` do `target` → zamiana TEJ
+   * osoby na docelową (reszta przypisanych zostaje). Z „Bez …” = dopisanie, do
+   * „Bez …” = zdjęcie tej osoby. Ten sam PUT z pełnym payloadem co zmiana statusu.
+   */
+  const reassignOnBoard = async (ev: CalendarEvent, target: string, from: string) => {
+    if (isNoteEvent(ev.type)) return;
+    const current = assigneesOf(ev, cfg).map((a) => a.id);
+    const fromId = boardAssigneeIdOf(from);
+    const toId = boardAssigneeIdOf(target);
+    if (toId != null && current.includes(toId)) return;
+    const next = current.filter((id) => id !== fromId);
+    if (toId != null) next.push(toId);
+    if (target === BOARD_NO_ASSIGNEE_KEY && next.length === current.length) return;
+    if (ev.type === "urlop" && next.length === 0) {
+      notify({ kind: "error", message: cfg.assignees.labels.leave });
+      return;
+    }
+    try {
+      await calendarApi.update(
+        ev.id,
+        { ...toEventInput(ev, cfg), ...assigneeIdsInput(next, cfg) },
+        ev.seriesId ? "this" : undefined
+      );
+      const toName = assignees.find((a) => a.id === toId);
+      announce(
+        toId == null
+          ? `„${ev.title}”: zdjęto przypisanie`
+          : `„${ev.title}”: ${cfg.assignees.labels.one.toLowerCase()} ${toName ? `${toName.firstName} ${toName.lastName}` : ""}`.trim()
+      );
+      await loadEvents();
+    } catch (err) {
+      notifyError(err, `Nie udało się zmienić przypisania (${cfg.assignees.labels.one.toLowerCase()})`);
+    }
+  };
+
+  /** Tablica: drop karty do kolumny → zmiana statusu, typu albo przypisanego (zależnie od grupowania). */
+  const handleBoardMove = async (ev: CalendarEvent, target: string, from: string) => {
     if (!editable || ev.deletedAt) return;
+    if (boardGroup === "assignee") {
+      await reassignOnBoard(ev, target, from);
+      return;
+    }
     if (boardGroup === "status") {
       await setStatus(ev, target as CalendarEventStatus);
       return;
@@ -2751,7 +2853,7 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
   const overdueTotal = useMemo(() => events.filter((e) => isOverdue(e, now)).length, [events, now]);
 
   /** Treść kafelka w siatce — zależy od działu (podpis z przypisanymi). */
-  const renderEventContent = useMemo(() => makeRenderEventContent(cfg), [cfg]);
+  const renderEventContent = useMemo(() => makeRenderEventContent(cfg, myId), [cfg, myId]);
 
   /**
    * Przejście do widoku Dnia z konkretną datą — na telefonie to jedyne miejsce,
@@ -2814,6 +2916,20 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
     () => buildBoardColumns(boardGroup, cfg.typeOrder, cfg.statusOrder),
     [boardGroup, cfg]
   );
+  /** Przypisani na karcie i kolumny układu „wg technika/handlowca”. */
+  const boardAssigneesOf = useCallback((ev: CalendarEvent) => assigneesOf(ev, cfg), [cfg]);
+  /**
+   * Puste kolumny (cel przeciągnięcia) dla osób bez wydarzeń w zakresie: przy
+   * aktywnym filtrze przypisanych tylko wybrani, inaczej wszyscy aktywni.
+   */
+  const boardAssigneeOptions = useMemo(
+    () =>
+      assigneeFilter.size > 0
+        ? assignees.filter((a) => assigneeFilter.has(a.id))
+        : assignees.filter((a) => a.active !== false),
+    [assignees, assigneeFilter]
+  );
+  const canReassignOnBoard = useCallback((ev: CalendarEvent) => !isNoteEvent(ev.type), []);
   /** Wiersz „szansa” na karcie Tablicy (dział handlowy). */
   const renderLeadMeta = useCallback(
     (ev: CalendarEvent) =>
@@ -2924,6 +3040,8 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
         onChange={setAssigneeFilter}
         inline
         touch={mobile}
+        myId={myId}
+        onlyMine={!isSales}
       />
       <CreatedByFilter
         options={createdByOptions}
@@ -2953,7 +3071,8 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
       value: listLabel(
         Array.from(assigneeFilter).map((id) => {
           const a = assignees.find((x) => x.id === id);
-          return a ? `${a.firstName} ${a.lastName}`.trim() : `#${id}`;
+          const name = a ? `${a.firstName} ${a.lastName}`.trim() : `#${id}`;
+          return id === myId ? `${name} (Ty)` : name;
         })
       ),
       onRemove: () => (isSales ? setScope("all") : setAssigneeFilter(new Set())),
@@ -3532,6 +3651,12 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
                       options={[
                         { key: "status", label: "wg statusu", icon: ListChecks, hint: "Grupuj kolumny wg statusu wydarzenia" },
                         { key: "type", label: "wg typu", icon: Tags, hint: "Grupuj kolumny wg typu wydarzenia" },
+                        {
+                          key: "assignee",
+                          label: cfg.assignees.labels.boardGroup,
+                          icon: UserRound,
+                          hint: `Kolumna = ${cfg.assignees.labels.one.toLowerCase()} (najbardziej obłożeni pierwsi)`,
+                        },
                       ]}
                     />
                   )}
@@ -3579,6 +3704,12 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
                     options={[
                       { key: "status", label: "wg statusu", icon: ListChecks, hint: "Grupuj kolumny wg statusu wydarzenia" },
                       { key: "type", label: "wg typu", icon: Tags, hint: "Grupuj kolumny wg typu wydarzenia" },
+                      {
+                        key: "assignee",
+                        label: cfg.assignees.labels.boardGroup,
+                        icon: UserRound,
+                        hint: `Kolumna = ${cfg.assignees.labels.one.toLowerCase()} (najbardziej obłożeni pierwsi)`,
+                      },
                     ]}
                   />
                 </div>
@@ -3596,8 +3727,11 @@ export function CalendarPage({ config: cfg }: CalendarPageProps) {
                 onCreate={editable ? () => openCreate() : undefined}
                 columns={boardColumns}
                 showTechBadges={cfg.features.billing || cfg.features.protocol}
-                getAssignees={(ev) => assigneesOf(ev, cfg)}
+                getAssignees={boardAssigneesOf}
+                me={meTip}
                 assigneeLabels={cfg.assignees.labels}
+                assigneeOptions={boardAssigneeOptions}
+                canReassign={canReassignOnBoard}
                 renderCardMeta={cfg.features.leadPicker ? renderLeadMeta : undefined}
               />
             </div>
@@ -4835,6 +4969,8 @@ function AssigneeFilter({
   onChange,
   inline,
   touch,
+  myId = null,
+  onlyMine = false,
 }: {
   assignees: AssigneeRef[];
   labels: CalendarConfig["assignees"]["labels"];
@@ -4844,6 +4980,10 @@ function AssigneeFilter({
   inline?: boolean;
   /** Arkusz mobilny — wyższe wiersze i dłuższa lista pod palec. */
   touch?: boolean;
+  /** Osoba zalogowanego konta: „(Ty)” i pierwsza na liście. */
+  myId?: number | null;
+  /** Przełącznik „Tylko moje” nad listą (dział techniczny; handlowy ma „Moje / Wszyscy”). */
+  onlyMine?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [q, setQ] = useState("");
@@ -4879,9 +5019,12 @@ function AssigneeFilter({
         ? `${labels.many}: ${selected.map((t) => t.lastName || t.firstName).join(", ")}`
         : `${labels.many} (${selected.length})`;
   const needle = q.trim().toLowerCase();
-  const list = needle
+  const filtered = needle
     ? assignees.filter((t) => `${t.firstName} ${t.lastName}`.toLowerCase().includes(needle))
     : assignees;
+  const list = myId != null ? [...filtered.filter((t) => t.id === myId), ...filtered.filter((t) => t.id !== myId)] : filtered;
+  const meListed = myId != null && assignees.some((t) => t.id === myId);
+  const mineOn = meListed && myId != null && value.size === 1 && value.has(myId);
   const toggle = (id: number) => {
     const n = new Set(value);
     if (n.has(id)) n.delete(id);
@@ -4911,6 +5054,27 @@ function AssigneeFilter({
             aria-label={labels.search.replace(/…$/, "")}
             className="h-8 w-full rounded-md border border-input bg-background px-2 text-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           />
+        </div>
+      )}
+      {onlyMine && meListed && (
+        <div className="border-b p-1.5">
+          <button
+            type="button"
+            aria-pressed={mineOn}
+            data-testid="filter-only-mine"
+            onClick={() => onChange(mineOn || myId == null ? new Set() : new Set([myId]))}
+            className={cn(
+              "inline-flex w-full items-center gap-1.5 rounded-md border px-2 py-1 text-xs font-medium transition-colors",
+              touch && "py-2",
+              mineOn
+                ? "border-foreground bg-foreground text-background"
+                : "border-input bg-background text-foreground hover:bg-accent"
+            )}
+            {...tip("Pokaż tylko wydarzenia, do których jesteś przypisany")}
+          >
+            <Star className="h-3.5 w-3.5 shrink-0 fill-current" aria-hidden />
+            Tylko moje
+          </button>
         </div>
       )}
       <ul className={cn("overflow-y-auto p-1", inline && !touch ? "max-h-44" : "max-h-64")}>
@@ -4947,6 +5111,7 @@ function AssigneeFilter({
                 </span>
                 <span className="min-w-0 flex-1 truncate">
                   {t.firstName} {t.lastName}
+                  {t.id === myId && <span className="text-muted-foreground"> (Ty)</span>}
                 </span>
                 {leave && (
                   <span

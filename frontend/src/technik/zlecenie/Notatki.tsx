@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent } from "react";
 import { Link } from "react-router-dom";
 import {
   Camera,
@@ -30,6 +30,7 @@ import {
   type PhotoCapturedVia,
   type PhotoMetaInput,
 } from "@/lib/photo-meta";
+import { clipboardFiles } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import { ClearableTextarea } from "../ui/clearable-input";
 import { ConfirmDialog } from "../ui/confirm";
@@ -157,7 +158,7 @@ export function Notatki({
    * (Android pokazuje je w tym samym selektorze) wypadają od razu, zamiast
    * wracać błędem serwera po minucie wysyłki.
    */
-  const pickPhotos = (list: FileList | null, capturedVia: PhotoCapturedVia) => {
+  const pickPhotos = (list: FileList | readonly File[] | null, capturedVia: PhotoCapturedVia) => {
     if (!list || list.length === 0) return;
     const all = Array.from(list);
     const images = all.filter(isImageLike);
@@ -216,6 +217,18 @@ export function Notatki({
         );
       }),
     );
+  };
+
+  /**
+   * Ctrl+V (tablet z klawiaturą, technik przy laptopie): zrzut ekranu albo
+   * zdjęcie ze schowka wchodzi tą samą drogą co galeria — limity, odsiew
+   * nie-zdjęć z komunikatem, EXIF z oryginału. Sam tekst wkleja się normalnie.
+   */
+  const onComposerPaste = (e: ClipboardEvent<HTMLDivElement>) => {
+    const files = clipboardFiles(e.clipboardData);
+    if (files.length === 0) return;
+    e.preventDefault();
+    pickPhotos(files, "upload");
   };
 
   const removePicked = (key: string) => {
@@ -391,13 +404,14 @@ export function Notatki({
 
           {/* --- DODAWANIE — zawsze na dole rozwiniętej sekcji ------------- */}
           {canEdit && (
-            <div className="space-y-2 border-t pt-3">
+            <div className="space-y-2 border-t pt-3" onPaste={onComposerPaste}>
               {hint && <p className="text-xs leading-snug text-muted-foreground">{hint}</p>}
               <ClearableTextarea
                 value={noteText}
                 onChange={setNoteText}
                 clearLabel="Wyczyść notatkę"
                 placeholder={picked.length ? "Podpis do zdjęć (opcjonalnie)…" : "Dopisz notatkę…"}
+                title="Zdjęcie lub zrzut ekranu można też wkleić ze schowka (Ctrl+V)"
                 rows={2}
                 className="min-h-[72px] text-base"
                 enterKeyHint="enter"

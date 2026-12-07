@@ -1406,12 +1406,12 @@ export function eventTooltipText(
     billing?: CalendarBilling | null;
     protocol?: CalendarEvent["protocol"];
     realization?: CalendarEventRealization | null;
-    technicians?: { firstName: string; lastName: string }[];
+    technicians?: { id?: number; firstName: string; lastName: string }[];
     /**
      * Przypisani handlowcy (dział handlowy). Wydarzenia techniczne tego pola
      * nie mają, więc ich dymek wygląda dokładnie tak, jak przed dodaniem.
      */
-    salespeople?: { firstName: string; lastName: string }[];
+    salespeople?: { id?: number; firstName: string; lastName: string }[];
     series?: { freq: CalendarSeriesFreq; interval: number } | null;
     seriesId?: number | null;
     seriesIndex?: number;
@@ -1534,6 +1534,11 @@ export function eventTipData(
     compactDate?: boolean;
     /** Gotowa linia dojazdu („wyjazd 05:21 · dojazd 1 godz.”) — liczy ją `departureLine` z lib/travel. */
     departure?: string | null;
+    /**
+     * Zalogowana osoba w polu przypisanych działu — przy niej dopisek „(Ty)”
+     * (i trafia na początek listy). Brak = bez oznaczenia.
+     */
+    me?: { field: "technicians" | "salespeople"; id: number } | null;
   } = {}
 ): RichTip {
   const now = opts.now ?? Date.now();
@@ -1552,18 +1557,29 @@ export function eventTipData(
     }
   }
   if (opts.departure) rows.push({ icon: "route", text: opts.departure });
+  /** Lista przypisanych z „(Ty)” przy zalogowanej osobie (ona pierwsza). */
+  const people = (
+    list: { id?: number; firstName: string; lastName: string }[],
+    field: "technicians" | "salespeople"
+  ) => {
+    const meId = opts.me?.field === field ? opts.me.id : null;
+    const isMe = (p: { id?: number }) => meId != null && p.id === meId;
+    return [...list.filter(isMe), ...list.filter((p) => !isMe(p))]
+      .map((p) => `${p.firstName} ${p.lastName}`.trim() + (isMe(p) ? " (Ty)" : ""))
+      .join(", ");
+  };
   if (ev.technicians?.length) {
     rows.push({
       icon: "users",
       label: ev.technicians.length > 1 ? "Technicy" : "Technik",
-      text: ev.technicians.map((t) => `${t.firstName} ${t.lastName}`.trim()).join(", "),
+      text: people(ev.technicians, "technicians"),
     });
   }
   if (ev.salespeople?.length) {
     rows.push({
       icon: "users",
       label: ev.salespeople.length > 1 ? "Handlowcy" : "Handlowiec",
-      text: ev.salespeople.map((s) => `${s.firstName} ${s.lastName}`.trim()).join(", "),
+      text: people(ev.salespeople, "salespeople"),
     });
   }
   if (ev.location) rows.push({ icon: "pin", label: "Lokalizacja", text: ev.location });
