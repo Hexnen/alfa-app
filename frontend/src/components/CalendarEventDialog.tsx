@@ -151,6 +151,7 @@ import {
   assigneeConflictQuery,
   assigneeIdsInput,
   assigneesOf,
+  myAssigneeId,
   type AssigneeRef,
   type CalendarConfig,
 } from "@/lib/calendar-config";
@@ -1462,6 +1463,20 @@ function NotePicker({
 }
 
 /**
+ * Notatka szansy ma własny dziennik (zdjęcia/pliki z kompozytora „Co ustaliłeś?”
+ * i dokładane później) — lustro `isLeadNoteEvent()` z src/lib/calendar-mutations.ts.
+ * Kafelek notatki (z `noteId`) nadal bez notatek (backend 400).
+ */
+function isLeadNoteEvent(ev: Pick<CalendarEvent, "type" | "noteId" | "department" | "leadId">): boolean {
+  return isNoteEvent(ev.type) && ev.noteId == null && ev.department === "handlowy" && ev.leadId != null;
+}
+
+/** Czy wydarzenie ma własną sekcję „Notatki” (dziennik): wszystko poza kafelkiem notatki. */
+function hasOwnJournal(ev: Pick<CalendarEvent, "type" | "noteId" | "department" | "leadId">): boolean {
+  return !isNoteEvent(ev.type) || isLeadNoteEvent(ev);
+}
+
+/**
  * Notatka szansy (K5 testu karty szansy, 2026-11-28): wydarzenie typu `notatka` bez
  * `noteId`, zapisane z kompozytora karty szansy. Niczego nie wskazuje — treść to
  * tytuł (pierwsza linia) i opis.
@@ -2055,9 +2070,10 @@ export function CalendarEventDialog({
   // --- Drag & drop plików na całe okno → załączniki w kompozytorze notatki ---
   const notesRef = useRef<CalendarEventNotesHandle>(null);
   /** Te same warunki, na jakich kompozytor notatek dostaje `canEdit`. */
-  // Kafelek notatki nie ma własnych notatek, więc nie ma też gdzie upuścić plików.
+  // Kafelek notatki nie ma własnych notatek, więc nie ma też gdzie upuścić plików
+  // (notatka szansy ma — hasOwnJournal).
   const dropEnabled =
-    !!event && !event.deletedAt && !isNoteEvent(event.type) && (isEdit || (readOnly && !!onEdit));
+    !!event && !event.deletedAt && hasOwnJournal(event) && (isEdit || (readOnly && !!onEdit));
   const dragDepth = useRef(0);
   const [dragOver, setDragOver] = useState(false);
   /** Pliki z dropu czekają, aż sekcja notatek się rozwinie i komponent zamontuje. */
@@ -2528,25 +2544,27 @@ export function CalendarEventDialog({
   };
 
   /**
-   * Technik powiązany z zalogowanym kontem (`technicians.user_id`; auth zwraca
-   * `null` dla nieaktywnego). Tylko kalendarz techniczny — w handlowym `wizja`
-   * też istnieje, ale przypisuje się handlowców (docs/KALENDARZ-AUTOPRZYPISANIE.md).
+   * Osoba zalogowanego konta w polu przypisanych działu: techniczny →
+   * `technicianId` (auth zwraca `null` dla nieaktywnego technika), handlowy →
+   * `salespersonId`. `null` = konto niepowiązane — autoprzypisanie nic nie robi
+   * (docs/KALENDARZ-AUTOPRZYPISANIE.md).
    */
   const { user: authUser } = useAuth();
-  const myTechnicianId = cfg.department === "technical" ? (authUser?.technicianId ?? null) : null;
+  const myAssignee = myAssigneeId(authUser, cfg);
 
   const changeType = (type: CalendarEventType) => {
     setForm((f) => {
       const next = { ...f, type };
-      // Wizja / biuro: klik typu przypisuje „mnie”, o ile nikt nie jest jeszcze
-      // wybrany — ręcznego wyboru nie nadpisujemy. Działa przy tworzeniu i edycji.
+      // Typy z `cfg.selfAssignTypes` (wizja/biuro w technicznym, wizja w handlowym):
+      // klik typu przypisuje „mnie”, o ile nikt nie jest jeszcze wybrany — ręcznego
+      // wyboru nie nadpisujemy. Działa przy tworzeniu i edycji.
       if (
-        (type === "wizja" || type === "biuro") &&
-        myTechnicianId != null &&
+        cfg.selfAssignTypes.includes(type) &&
+        myAssignee != null &&
         f.assigneeIds.length === 0 &&
-        (assignees.length === 0 || assignees.some((a) => a.id === myTechnicianId))
+        (assignees.length === 0 || assignees.some((a) => a.id === myAssignee))
       ) {
-        next.assigneeIds = [myTechnicianId];
+        next.assigneeIds = [myAssignee];
       }
       if (!billingApplies(type)) {
         next.billing = null;
@@ -3578,8 +3596,9 @@ export function CalendarEventDialog({
           </>
         )}
       </dl>
-      {/* Kafelek notatki nie ma własnego dziennika — treść pokazuje karta notatki źródłowej. */}
-      {!isNoteEvent(event.type) && (
+      {/* Kafelek notatki nie ma własnego dziennika — treść pokazuje karta notatki źródłowej.
+          Notatka szansy ma: tu widać jej zdjęcia/pliki i da się dołożyć kolejne. */}
+      {hasOwnJournal(event) && (
         <Section id="sec-journal" icon={StickyNote} title={`Notatki (${notesCount})`}>
           <CalendarEventNotes
             ref={notesRef}
@@ -4785,7 +4804,7 @@ export function CalendarEventDialog({
       )}
 
       {/* Notatki (dziennik) — edycja: zapis natychmiastowy; tworzenie: pierwsza notatka po utworzeniu */}
-      {isNote ? null : isEdit && event ? (
+      {isNote && !(event && isEdit && isLeadNoteEvent(event)) ? null : isEdit && event ? (
         <Section
           id="sec-journal"
           icon={StickyNote}

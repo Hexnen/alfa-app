@@ -18,7 +18,7 @@
  * To samo okno służy do EDYCJI wgranego PDF-a (z podmianą pliku) — dialog
  * szablonowy nie miałby tu czego pokazać, bo pól umowy nie ma.
  */
-import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
 import { AlertTriangle, Building2, FileText, Loader2, Save, Upload, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -51,6 +51,7 @@ import {
 } from "@/lib/api";
 import { cn, formatDate } from "@/lib/utils";
 import { draftObjectsFetcher, draftPickObject } from "./draftsShared";
+import { isPdfFile, takePastedPdf } from "./pastePdf";
 
 const STATUS_ORDER: ContractDraftStatus[] = ["draft", "sent", "signed", "rejected", "archived"];
 
@@ -59,8 +60,7 @@ const MAX_BYTES = 5 * 1024 * 1024;
 
 /** Powód odrzucenia pliku albo null. Serwer sprawdza to ponownie, łącznie z bajtami `%PDF-`. */
 function pdfProblem(file: File): string | null {
-  const isPdf = /\.pdf$/i.test(file.name) || file.type === "application/pdf";
-  if (!isPdf) return `Plik ${file.name} nie jest PDF-em — umowę wgraj jako PDF.`;
+  if (!isPdfFile(file)) return `Plik ${file.name} nie jest PDF-em — umowę wgraj jako PDF.`;
   if (file.size === 0) return `Plik ${file.name} jest pusty.`;
   if (file.size > MAX_BYTES) return `Plik ${file.name} przekracza 5 MB.`;
   return null;
@@ -122,6 +122,18 @@ export function ExternalContractDraftDialog({
     setDragging(false);
     if (busy) return;
     take(e.dataTransfer.files?.[0]);
+  };
+
+  /** Ctrl+V w całym oknie: PDF skopiowany w Eksploratorze; tekst wkleja się normalnie. */
+  const onPaste = (e: ClipboardEvent<HTMLDivElement>) => {
+    if (busy) return;
+    const pasted = takePastedPdf(e);
+    if (!pasted) return;
+    if ("error" in pasted) {
+      setError(pasted.error);
+      return;
+    }
+    take(pasted.file);
   };
 
   // Zmiana obiektu przy NOWEJ umowie czyści ręczny numer: numer należy do serii
@@ -192,6 +204,7 @@ export function ExternalContractDraftDialog({
       <DialogContent
         className="flex max-h-[92vh] w-[min(96vw,40rem)] max-w-none flex-col gap-3 overflow-y-auto focus:outline-none"
         data-testid="umowy-drafty-pdf-dialog"
+        onPaste={onPaste}
       >
         <DialogHeader>
           <DialogTitle className="pr-8">
@@ -250,7 +263,7 @@ export function ExternalContractDraftDialog({
             data-testid="umowy-drafty-pdf-drop"
           >
             <Upload className="h-5 w-5 text-muted-foreground/70" aria-hidden />
-            <p>Przeciągnij PDF-a tutaj albo wybierz plik z dysku. Maksymalnie 5 MB.</p>
+            <p>Przeciągnij PDF-a tutaj, wklej skopiowany plik (Ctrl+V) albo wybierz go z dysku. Maksymalnie 5 MB.</p>
             <input
               ref={inputRef}
               type="file"

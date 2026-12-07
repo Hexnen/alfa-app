@@ -37,6 +37,8 @@ import {
   vtoolsOffersEnabled,
   type ExternalOfferRow,
 } from "../lib/lead-external-offers.js";
+import { externalOfferStoredFiles } from "../lib/lead-attachments.js";
+import { removeStoredFiles } from "../lib/calendar-attachments.js";
 import { chosenLeadOfferInfo, chosenOfferSignature, syncLeadEstimateFromOffers } from "./offers.js";
 
 const app = new Hono();
@@ -85,7 +87,7 @@ async function jsonBody(c: Context): Promise<Record<string, unknown>> {
  * Szansa zamknięta (wygrana / przegrana) — oferty V-Tools tylko do odczytu, jak tworzenie oferty CRM
  * z karty (decyzja 6 kontraktu: przegrana „bez tworzenia oferty/projektu”; po wygranej warunki żyją na zleceniu).
  */
-function assertLeadOpen(lead: typeof schema.leads.$inferSelect): void {
+export function assertLeadOpen(lead: typeof schema.leads.$inferSelect): void {
   if (lead.stage === "wygrany" || lead.orderId != null || lead.wonChanges != null) {
     throw new GateError(409, "Szansa jest wygrana — oferty z V-Tools są już tylko do odczytu", { code: "LEAD_CLOSED" });
   }
@@ -237,9 +239,10 @@ function syncEstimate(tx: DbOrTx, leadId: number, sigBefore: string, user: User 
 }
 
 function payload(leadId: number, item?: ExternalOfferRow | null) {
+  const items = externalOffersJson(db, leadId);
   return {
-    item: item ? externalOfferJson(item) : null,
-    items: externalOffersJson(db, leadId),
+    item: item ? items.find((i) => i.id === item.id) ?? externalOfferJson(item) : null,
+    items,
     enabled: vtoolsOffersEnabled(),
     chosenOffer: chosenLeadOfferInfo(db, leadId),
   };
@@ -457,6 +460,8 @@ app.delete("/:id{[0-9]+}/external-offers/:offerId{[0-9]+}", (c) => {
     const target = externalOfferById(db, lead.id, offerId);
     if (!target) throw new ApiError(404, "Oferta V-Tools nie istnieje");
     assertLeadOpen(lead);
+    // Pliki oferty (migracja 0130): kaskada FK czyści wiersze, dysk sprzątamy po commicie.
+    const files = externalOfferStoredFiles(db, target.id);
     db.transaction((tx) => {
       const sigBefore = chosenOfferSignature(tx, lead.id);
       tx.delete(schema.leadExternalOffers).where(eq(schema.leadExternalOffers.id, target.id)).run();
@@ -473,6 +478,7 @@ app.delete("/:id{[0-9]+}/external-offers/:offerId{[0-9]+}", (c) => {
       touchLead(tx, lead.id);
       syncEstimate(tx, lead.id, sigBefore, user);
     });
+    removeStoredFiles(files);
     return c.json({ success: true, data: payload(lead.id) });
   } catch (error) {
     return fail(c, error, "usuwania oferty V-Tools");

@@ -395,6 +395,7 @@ export function ActivityStreamRow({
   onDone,
   onPostpone,
   compact = false,
+  extra,
 }: {
   ev: CalendarEvent;
   group: ActivityGroup;
@@ -408,6 +409,8 @@ export function ActivityStreamRow({
    * Domyślnie false — pełny wiersz bez zmian.
    */
   compact?: boolean;
+  /** Dodatkowa treść pod opisem (pełny wiersz) — np. miniatury załączników w Historii szansy. */
+  extra?: ReactNode;
 }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -541,6 +544,7 @@ export function ActivityStreamRow({
           </span>
         </div>
         {ev.description && <p className="line-clamp-3 whitespace-pre-line text-sm text-muted-foreground">{ev.description}</p>}
+        {extra}
         {(people.length > 0 || ev.contactName || ev.location) && (
           <p className="flex flex-wrap items-center gap-x-1.5 text-xs text-muted-foreground">
             {people.length > 0 && <span>{people.join(", ")}</span>}

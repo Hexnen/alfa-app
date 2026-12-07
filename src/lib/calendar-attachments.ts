@@ -7,13 +7,17 @@
  * Konsumenci:
  *  - notatki wydarzeń kalendarza (tabela calendar_note_attachments, scope = `<eventId>`),
  *    trasy w src/routes/calendar.ts, wpis do bazy w addNote (src/lib/calendar-mutations.ts);
- *  - manuale (tabela manual_attachments, scope = `manuals/<manualId>`), src/routes/manuals.ts.
+ *  - manuale (tabela manual_attachments, scope = `manuals/<manualId>`), src/routes/manuals.ts;
+ *  - notatki kartoteki obiektu (tabela object_note_attachments, scope = `objects/<objectId>/notes`),
+ *    src/routes/objects.ts + src/lib/object-notes.ts (tam też kopia plików przy copyToObject);
+ *  - pliki karty szansy: oferty V-Tools i „Ustalenia” (tabela lead_attachments, scope = `leads/<leadId>`),
+ *    src/routes/lead-attachments.ts + src/lib/lead-attachments.ts.
  *
  * Układ na dysku: `<DATA_DIR>/attachments/<scope>/<uuid>.<ext>` — katalog per encja,
  * żeby twarde usunięcie encji mogło skasować wszystko jednym `rm -r`.
  */
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import sharp, { type OutputInfo } from "sharp";
 import { inArray } from "drizzle-orm";
@@ -352,6 +356,24 @@ export async function storeUploads(scope: string | number, files: IncomingFile[]
     throw error;
   }
   return stored;
+}
+
+/**
+ * Kopiuje JUŻ ZAPISANY plik załącznika do innego scope'u (nowa nazwa uuid, to samo
+ * rozszerzenie). Zwraca nową `storedPath` albo null, gdy źródła nie ma na dysku.
+ * Używa tego kopiowanie notatki kalendarza do kartoteki obiektu — kopia ma być
+ * niezależna (skasowanie załącznika w kalendarzu nie może zabrać pliku z obiektu).
+ */
+export function copyStoredFile(storedPath: string, scope: string): string | null {
+  const src = attachmentFilePath(storedPath);
+  if (!src) return null;
+  const dir = resolveStoredPath(scope);
+  if (!dir || dir === ATTACHMENTS_DIR) throw new ApiError(400, "Nieprawidłowy katalog załączników");
+  mkdirSync(dir, { recursive: true });
+  const ext = extOf(storedPath) || "bin";
+  const target = `${scope}/${randomUUID()}.${ext}`;
+  copyFileSync(src, join(ATTACHMENTS_DIR, target));
+  return target;
 }
 
 /** Kasuje pliki z dysku (best effort — brak pliku nie jest błędem). */

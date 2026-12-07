@@ -15,16 +15,32 @@
  * Backend: `/leads/:id/external-offers` (src/routes/lead-external-offers.ts).
  */
 import { useState, type FormEvent, type ReactNode } from "react";
-import { Check, Loader2, MoreHorizontal, Pencil, Trash2, Trophy, XCircle, RotateCcw } from "lucide-react";
+import { Check, Loader2, MoreHorizontal, Paperclip, Pencil, Trash2, Trophy, XCircle, RotateCcw } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { tip } from "@/components/ui/tooltip";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { AttachmentList } from "@/components/AttachmentList";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { AttachmentUploader, usePendingAttachments } from "@/components/AttachmentUploader";
+import { LeadAttachmentsSection } from "./LeadAttachments";
+import { dropFilesTo, isFileDrag, pasteFilesTo, photoMetaOf } from "./leadFiles";
 import {
   apiErrorText,
+  leadAttachmentsApi,
   leadExternalOffersApi,
+  type LeadAttachment,
   type LeadExternalOffer,
   type LeadExternalOfferInput,
   type LeadExternalOfferStatus,
@@ -175,12 +191,15 @@ export function ExternalOfferRow({
   onChoose,
   onReject,
   onWin,
+  onFilesChanged,
 }: {
   offer: LeadExternalOffer;
   featured: boolean;
   editable: boolean;
   busy: boolean;
   onEdit: () => void;
+  /** Po upuszczeniu pliku na kartę / usunięciu pliku — odświeżenie szansy. */
+  onFilesChanged: () => void | Promise<void>;
   onDelete: () => void;
   onChoose: () => void;
   onReject: () => void;
@@ -198,6 +217,23 @@ export function ExternalOfferRow({
   // „Wybierz” na już wyróżnionej (wysłanej) ofercie myli — wyróżnienie mówi, że z niej są kwoty.
   const canChoose = offer.status !== "accepted" && !(featured && offer.status === "sent");
   const showFooter = editable && (canChoose || onWin);
+  const files = offer.attachments ?? [];
+  // PDF oferty / zrzuty (migracja 0130): lista na karcie (usuwanie, dorzucenie upuszczeniem na listę);
+  // dodawanie przyciskiem, upuszczeniem i Ctrl+V — w oknie oferty („Pliki oferty…”), bo karta nie łapie fokusu.
+  const filesBlock =
+    files.length > 0 ? (
+      <LeadAttachmentsSection
+        leadId={offer.leadId}
+        offerId={offer.id}
+        attachments={files}
+        editable={editable}
+        onChanged={onFilesChanged}
+        showUploader={false}
+        scopeSuffix="na ofertę"
+        testid={`lead-external-offer-files-${offer.id}`}
+        className="mt-1.5"
+      />
+    ) : null;
   return (
     <LeadOfferCard
       featured={featured}
@@ -236,6 +272,7 @@ export function ExternalOfferRow({
                 <button type="button" className="fixed inset-0 z-40 cursor-default" aria-hidden tabIndex={-1} onClick={() => setMenu(false)} />
                 <div role="menu" className="absolute right-0 top-full z-50 mt-1 w-52 overflow-hidden rounded-md border bg-popover py-1 text-sm shadow-md">
                   <MenuItem icon={Pencil} label="Popraw dane" onClick={() => (setMenu(false), onEdit())} testId={`lead-external-offer-edit-${offer.id}`} />
+                  <MenuItem icon={Paperclip} label="Pliki oferty (PDF, zrzuty)" onClick={() => (setMenu(false), onEdit())} testId={`lead-external-offer-files-open-${offer.id}`} />
                   {offer.status === "sent" && (
                     <MenuItem icon={XCircle} label="Klient odrzucił" onClick={() => (setMenu(false), onReject())} testId={`lead-external-offer-reject-${offer.id}`} />
                   )}
@@ -250,7 +287,9 @@ export function ExternalOfferRow({
         ) : null
       }
       footer={
-        showFooter ? (
+        <>
+        {filesBlock}
+        {showFooter ? (
           <div className="mt-1 flex flex-wrap gap-x-4">
             {canChoose && (
               <button
@@ -275,7 +314,8 @@ export function ExternalOfferRow({
               </button>
             )}
           </div>
-        ) : null
+        ) : null}
+        </>
       }
     />
   );
@@ -347,6 +387,31 @@ export function LeadExternalOfferDialog({
   const [busy, setBusy] = useState(false);
   const [serverError, setServerError] = useState<string | null>(null);
   const set = (k: keyof FormState) => (v: string) => setF((s) => ({ ...s, [k]: v }));
+  // Pliki oferty (migracja 0130): zapisane — lista z usuwaniem od razu; nowe — kolejka wysyłana po zapisie
+  // oferty (nowa oferta nie ma jeszcze id). Ctrl+V i upuszczenie działają na całym oknie.
+  const [existing, setExisting] = useState<LeadAttachment[]>(() => offer?.attachments ?? []);
+  const queue = usePendingAttachments({ scopeSuffix: "na ofertę" });
+  // Oferta zapisana, a pliki nie doszły — kolejny „Zapisz” poprawia TĘ ofertę zamiast tworzyć drugą.
+  const [savedId, setSavedId] = useState<number | null>(null);
+  // Usunięty plik zmienia kartę — zamknięcie okna ma wtedy odświeżyć szansę.
+  const [dirty, setDirty] = useState(false);
+  const close = () => (dirty ? onSaved() : onClose());
+  const addFiles = (files: File[]) => {
+    if (!busy) queue.addFiles(files, existing.length);
+  };
+  // Zapisany plik — z potwierdzeniem jak na karcie oferty i w „Ustaleniach” (kolejka: krzyżyk bez pytania).
+  const [toDelete, setToDelete] = useState<LeadAttachment | null>(null);
+  const removeExisting = async (a: { id: number }) => {
+    setToDelete(null);
+    setServerError(null);
+    try {
+      const res = await leadAttachmentsApi.remove(leadId, a.id);
+      setExisting(res.data ?? existing.filter((x) => x.id !== a.id));
+      setDirty(true);
+    } catch (e) {
+      setServerError(apiErrorText(e, "Nie udało się usunąć pliku."));
+    }
+  };
 
   function validate(): LeadExternalOfferInput | null {
     const e: Partial<Record<keyof FormState, string>> = {};
@@ -387,20 +452,44 @@ export function LeadExternalOfferDialog({
     if (!input) return;
     setBusy(true);
     setServerError(null);
+    const targetId = offer?.id ?? savedId;
+    let offerId: number | null = targetId;
     try {
-      if (offer) await leadExternalOffersApi.update(leadId, offer.id, input);
-      else await leadExternalOffersApi.create(leadId, input);
-      onSaved();
+      if (targetId != null) await leadExternalOffersApi.update(leadId, targetId, input);
+      else offerId = (await leadExternalOffersApi.create(leadId, input)).data?.item?.id ?? null;
     } catch (e) {
       setServerError(apiErrorText(e, "Nie udało się zapisać oferty."));
-    } finally {
       setBusy(false);
+      return;
     }
+    const files = queue.pending.map((p) => p.file);
+    if (files.length && offerId != null) {
+      try {
+        const res = await leadAttachmentsApi.upload(leadId, files, { offerId, photoMeta: await photoMetaOf(files) });
+        queue.clearPending();
+        if (res.data) setExisting(res.data);
+      } catch (e) {
+        // Oferta już jest — zostajemy w oknie z kolejką, kolejny „Zapisz” dośle same pliki do tej oferty.
+        setSavedId(offerId);
+        setDirty(true);
+        setServerError(`Oferta zapisana, ale pliki nie: ${apiErrorText(e, "błąd wysyłki")}`);
+        setBusy(false);
+        return;
+      }
+    }
+    setBusy(false);
+    onSaved();
   }
 
   return (
-    <Dialog open onOpenChange={(open) => !open && !busy && onClose()}>
-      <DialogContent className="max-h-[92dvh] overflow-y-auto sm:max-w-lg" data-testid="lead-external-offer-dialog">
+    <Dialog open onOpenChange={(open) => !open && !busy && close()}>
+      <DialogContent
+        className="max-h-[92dvh] overflow-y-auto sm:max-w-lg"
+        data-testid="lead-external-offer-dialog"
+        onPaste={pasteFilesTo(addFiles)}
+        onDragOver={(e) => isFileDrag(e) && e.preventDefault()}
+        onDrop={dropFilesTo(addFiles)}
+      >
         <DialogHeader>
           <DialogTitle>{offer ? `Oferta V-Tools nr ${offer.number}` : "Oferta z V-Tools"}</DialogTitle>
           <DialogDescription>
@@ -480,6 +569,24 @@ export function LeadExternalOfferDialog({
               data-testid="lead-external-offer-description"
             />
           </FormField>
+          <div className="space-y-2 sm:col-span-2" data-testid="lead-external-offer-files">
+            <AttachmentList
+              attachments={existing}
+              onDelete={(a) => setToDelete(existing.find((x) => x.id === a.id) ?? null)}
+              deleteDisabled={busy}
+              testid="lead-external-offer-files-list"
+            />
+            <AttachmentUploader
+              queue={queue}
+              existingCount={existing.length}
+              disabled={busy}
+              label="PDF oferty i zrzuty"
+              testid="lead-external-offer-files"
+            />
+            <p className="text-[11px] text-muted-foreground">
+              PDF z V-Tools możesz skopiować w Eksploratorze i wkleić tutaj (Ctrl+V) — tak samo zrzut ekranu.
+            </p>
+          </div>
           {serverError && (
             <p className="text-sm text-destructive sm:col-span-2" role="alert" data-testid="lead-external-offer-save-error">
               {serverError}
@@ -487,7 +594,7 @@ export function LeadExternalOfferDialog({
           )}
           {/* K9: na telefonie stopka przyklejona do dołu okna — „Dodaj ofertę” bez przewijania. */}
           <DialogFooter className="sticky bottom-0 -mx-6 -mb-6 gap-2 border-t bg-background px-6 py-3 sm:static sm:col-span-2 sm:m-0 sm:border-0 sm:p-0">
-            <Button type="button" variant="outline" className="h-11 md:h-9" onClick={onClose} disabled={busy}>
+            <Button type="button" variant="outline" className="h-11 md:h-9" onClick={close} disabled={busy}>
               Anuluj
             </Button>
             <Button type="submit" className="h-11 md:h-9" disabled={busy} data-testid="lead-external-offer-save">
@@ -496,6 +603,24 @@ export function LeadExternalOfferDialog({
             </Button>
           </DialogFooter>
         </form>
+        <AlertDialog open={toDelete != null} onOpenChange={(open) => !open && setToDelete(null)}>
+          <AlertDialogContent data-testid="lead-external-offer-files-delete-dialog">
+            <AlertDialogHeader>
+              <AlertDialogTitle>Usunąć plik {toDelete?.fileName}?</AlertDialogTitle>
+              <AlertDialogDescription>Plik zniknie z szansy. Tego nie da się cofnąć.</AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>Anuluj</AlertDialogCancel>
+              <AlertDialogAction
+                className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+                onClick={() => toDelete && void removeExisting(toDelete)}
+                data-testid="lead-external-offer-files-delete-confirm"
+              >
+                Usuń
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       </DialogContent>
     </Dialog>
   );

@@ -41,7 +41,28 @@
       rel="stylesheet"
       href="https://fonts.googleapis.com/css2?family=Roboto:wght@400;500;700&family=Roboto+Slab:wght@500;600;700&display=swap"
     />
-    <title>Alfa Group - System Wdrozen</title>
+    <!-- PODGLĄD LINKU w komunikatorach (WhatsApp, Teams, Messenger, SMS, Outlook) —
+         docs/PODGLAD-LINKOW.md. Blok między znacznikami link-meta backend PODMIENIA przy
+         serwowaniu index.html (src/lib/link-meta.ts): wstawia bezwzględne adresy
+         z „Adresu aplikacji” i opis danego linku (/u/:token, /formularz/zlecenie, /oferta/…).
+         Wartości tutaj to tylko zapas dla devu (Vite serwuje ten plik bez backendu). -->
+    <!--link-meta:start-->
+    <title>Alfa Group · System Wdrożeń</title>
+    <meta name="description" content="System obsługi zleceń, serwisu i montaży Alfa Group." />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Alfa Group" />
+    <meta property="og:locale" content="pl_PL" />
+    <meta property="og:title" content="Alfa Group · System Wdrożeń" />
+    <meta property="og:description" content="System obsługi zleceń, serwisu i montaży Alfa Group." />
+    <meta property="og:image" content="/og-image.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Logo Alfa Group" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Alfa Group · System Wdrożeń" />
+    <meta name="twitter:description" content="System obsługi zleceń, serwisu i montaży Alfa Group." />
+    <meta name="twitter:image" content="/og-image.png" />
+    <!--link-meta:end-->
   </head>
   <body>
     <div id="root"></div>

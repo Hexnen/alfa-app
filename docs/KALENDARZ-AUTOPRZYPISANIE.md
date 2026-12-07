@@ -24,6 +24,23 @@ z zalogowanym kontem — o ile:
   technika samo z siebie — dopiero klik w kafelek (także ponowny klik w już aktywny typ).
 - **Bez zmian w backendzie:** `technicianId` (z `technicians.user_id`) już jest w `AuthUser`
   (`src/routes/auth.ts`, `findTechnicianByUserId`), więc lista techników nie potrzebuje `userId`.
-- **Kalendarz handlowy:** typ `wizja` jest wspólny dla obu działów, ale handlowy przypisuje
-  handlowców (`salespersonIds`); autoprzypisanie jest tam wyłączone. Analogiczne zachowanie
-  dałoby się dodać przez `user.salespersonId` — niezrobione, czeka na decyzję.
+- **Kalendarz handlowy:** od 2026-12-07 zrobione — patrz sekcja niżej.
+
+## Uogólnienie na kalendarz handlowy (2026-12-07)
+
+- `CalendarConfig.selfAssignTypes` (`lib/calendar-config.ts`): techniczny `["wizja", "biuro"]`,
+  handlowy `["wizja"]`. `changeType` sprawdza `cfg.selfAssignTypes.includes(type)` zamiast stałej listy.
+- „Ja” liczone przez istniejący `myAssigneeId(user, cfg)` (techniczny → `technicianId`, handlowy →
+  `salespersonId`), więc pole przypisanych działu (`technicianIds`/`salespersonIds`) idzie przez
+  `assigneeIds` formularza jak dotąd. Warunki bez zmian: pusta lista przypisanych, osoba na liście
+  aktywnych dialogu (handlowcy z `getSalespeopleCatalog(true)`).
+- Konto bez `salespersonId` (w tym „unlinked”) → nic. Celowo NIE blokujemy przy `scopeHidden`
+  z `useSalesScope`: dla zwykłego handlowca `hidden` jest zawsze `true` (`!seesAll`), więc warunek
+  wyłączyłby funkcję właśnie tym, dla których jest; „hidden bez portfela” = brak `salespersonId`.
+- **Inne typy handlowego:** `biuro` tam nie istnieje. `spotkanie`/`telefon`/`email`/`zadanie`/
+  `prezentacja`/`termin` bez autoprzypisania — często planowane dla kolegi albo pod szansę, której
+  handlowiec podpina się z karty leada (prefill `lead.salespersonId`). Dopisanie typu = jedna pozycja
+  w `selfAssignTypes`.
+- Test (Playwright, baza dev, tymczasowi handlowcy usunięci): handlowy — Spotkanie → nikt; Wizja →
+  zalogowany handlowiec; ręcznie inny + Wizja → bez zmian; konto bez handlowca → nikt. Techniczny —
+  Serwis → nikt, Biuro → technik konta (bez regresji).

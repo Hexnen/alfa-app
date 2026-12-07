@@ -58,6 +58,7 @@ import {
   deleteEvent,
   deleteNote,
   getEventRow,
+  isLeadNoteEvent,
   isValidCalendarDate,
   moveEvent,
   parseInput,
@@ -586,7 +587,9 @@ app.post("/events/:id/notes", async (c) => {
     const ev = eventForAccess(id, user, "edit");
     if (ev.deletedAt) throw new ApiError(409, "Wydarzenie jest usunięte — najpierw je przywróć");
     // Kafelek notatki tylko wskazuje cudzą notatkę — własnego dziennika nie ma (też w addNote).
-    if (ev.type === "notatka") throw new ApiError(400, "Wydarzenie typu notatka nie może mieć własnych notatek");
+    // Wyjątek: notatka szansy (isLeadNoteEvent) — zdjęcia z kompozytora karty szansy.
+    if (ev.type === "notatka" && !isLeadNoteEvent(ev))
+      throw new ApiError(400, "Wydarzenie typu notatka nie może mieć własnych notatek");
     // Mail liczy się jak załącznik — sam nagłówek (temat + nadawca) niesie treść.
     if (!text.trim() && files.length === 0 && !mail) throw new ApiError(400, "Treść notatki jest wymagana");
     // Warunki kopii sprawdzamy PRZED zapisem plików — 400/403 nie ma prawa

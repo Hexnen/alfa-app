@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback, useMemo } from "react";
+import { useEffect, useState, useCallback, useMemo, type ClipboardEvent, type DragEvent } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -55,6 +55,7 @@ import {
   type ObjectCatalogItem,
 } from "@/lib/api";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { isPdfFile, takePastedPdf } from "@/components/contracts/pastePdf";
 import { cn, contractStatusLabels, formatCurrency, formatDate } from "@/lib/utils";
 import { usePerms } from "@/auth/permissions";
 import { ReadOnlyBanner } from "@/components/ReadOnlyBanner";
@@ -95,6 +96,9 @@ const DEFAULT_DIR: Record<ContractSortKey, "asc" | "desc"> = {
 
 /** Umów bywa tyle, co obiektów — lista chodzi po stronach, jak w Obiektach i Kontrahentach. */
 const PAGE_SIZE = 50;
+
+/** Limit dokumentu umowy — ten sam, co po stronie serwera (ATTACHMENT_MAX_BYTES). */
+const CONTRACT_DOC_MAX_BYTES = 5 * 1024 * 1024;
 
 /**
  * Panel „Rejestr umów” — zawarte umowy z numerem, okresem i wartością.
@@ -150,6 +154,7 @@ function ContractsRegisterPanel() {
    * usiąść (ten sam układ, co załączniki w pozostałych modułach).
    */
   const [docFile, setDocFile] = useState<File | null>(null);
+  const [docDragging, setDocDragging] = useState(false);
   /** Edycja: „usuń dokument”, wykonywane dopiero przy zapisie formularza. */
   const [docRemove, setDocRemove] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
@@ -483,8 +488,52 @@ function ContractsRegisterPanel() {
     setFormOpen(true);
   };
 
+  /**
+   * Jedna ścieżka dla wyboru z dysku, upuszczenia i Ctrl+V: tylko PDF, limit
+   * jak na serwerze (5 MB). Serwer i tak sprawdza ponownie, łącznie z `%PDF-`.
+   */
+  const takeDoc = (file: File | null) => {
+    if (!file) {
+      setDocFile(null);
+      return;
+    }
+    const problem = !isPdfFile(file)
+      ? "Dokument umowy wgraj jako plik PDF."
+      : file.size === 0
+        ? `Plik ${file.name} jest pusty.`
+        : file.size > CONTRACT_DOC_MAX_BYTES
+          ? `Plik ${file.name} przekracza 5 MB.`
+          : null;
+    if (problem) {
+      setFormError(problem);
+      setDocFile(null);
+      return;
+    }
+    setFormError(null);
+    setDocFile(file);
+    setDocRemove(false);
+  };
+
+  const onDocDrop = (e: DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    setDocDragging(false);
+    if (saving) return;
+    const file = e.dataTransfer.files?.[0];
+    if (file) takeDoc(file);
+  };
+
+  /** Ctrl+V w oknie: PDF skopiowany w Eksploratorze; tekst wkleja się normalnie. */
+  const onDocPaste = (e: ClipboardEvent<HTMLDivElement>) => {
+    if (saving) return;
+    const pasted = takePastedPdf(e);
+    if (!pasted) return;
+    if ("error" in pasted) setFormError(pasted.error);
+    else takeDoc(pasted.file);
+  };
+
   const closeForm = () => {
     setFormOpen(false);
+    setDocDragging(false);
     setEditingContract(null);
     setDocFile(null);
     setDocRemove(false);
@@ -889,7 +938,7 @@ function ContractsRegisterPanel() {
 
       {/* Contract form dialog */}
       <Dialog open={formOpen} onOpenChange={closeForm}>
-        <DialogContent className="max-w-lg">
+        <DialogContent className="max-w-lg" onPaste={onDocPaste} data-testid="umowy-rejestr-form">
           <DialogHeader>
             <DialogTitle>
               {editingContract ? "Edytuj umowe" : "Nowa umowa"}
@@ -1010,7 +1059,20 @@ function ContractsRegisterPanel() {
                 a podpisany skan umowy z generatora i tak jest innym plikiem
                 niż wersja wysłana do podpisu, więc ma własne miejsce.
               */}
-              <div className="space-y-2 rounded-md border p-3">
+              <div
+                className={cn(
+                  "space-y-2 rounded-md border p-3 transition-colors",
+                  docDragging && "border-dashed border-primary bg-primary/5"
+                )}
+                onDragOver={(e) => {
+                  if (!Array.from(e.dataTransfer?.types ?? []).includes("Files")) return;
+                  e.preventDefault();
+                  setDocDragging(true);
+                }}
+                onDragLeave={() => setDocDragging(false)}
+                onDrop={onDocDrop}
+                data-testid="umowy-rejestr-dokument-drop"
+              >
                 <Label className="text-sm">Dokument (PDF)</Label>
                 {editingContract?.documentName && !docRemove && !docFile ? (
                   <div className="flex items-center gap-2 text-sm" data-testid="umowy-rejestr-dokument">
@@ -1068,19 +1130,14 @@ function ContractsRegisterPanel() {
                   className="cursor-pointer"
                   data-testid="umowy-rejestr-dokument-plik"
                   onChange={(e) => {
-                    const file = e.target.files?.[0] ?? null;
-                    if (file && !/\.pdf$/i.test(file.name) && file.type !== "application/pdf") {
-                      setFormError("Dokument umowy wgraj jako plik PDF.");
-                      setDocFile(null);
-                      return;
-                    }
-                    setFormError(null);
-                    setDocFile(file);
-                    if (file) setDocRemove(false);
+                    takeDoc(e.target.files?.[0] ?? null);
+                    // Wyczyszczenie pozwala wybrać TEN SAM plik drugi raz (po pomyłce).
+                    e.target.value = "";
                   }}
                 />
                 <p className="text-[11px] leading-tight text-muted-foreground">
                   Skan podpisanej umowy albo dokument przysłany przez klienta — maksymalnie 5 MB.
+                  Plik możesz też przeciągnąć tutaj albo wkleić (Ctrl+V) po skopiowaniu w Eksploratorze.
                   Wgranie nowego pliku podmienia poprzedni.
                 </p>
               </div>

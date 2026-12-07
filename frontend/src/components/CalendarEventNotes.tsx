@@ -1401,7 +1401,8 @@ export function CalendarEventNotes({
             const hasText = !!n.text?.trim();
             // Mail bez treści też ma co skopiować do kartoteki — nagłówek (temat,
             // nadawca, data) backend spłaszcza do tekstu przy kopiowaniu.
-            const hasCopyContent = hasText || (n.kind === "email" && !!n.mail);
+            // Od 0129 kopia do obiektu zabiera też zdjęcia/pliki — notatka z samymi plikami też się kwalifikuje.
+            const hasCopyContent = hasText || (n.attachments?.length ?? 0) > 0 || (n.kind === "email" && !!n.mail);
             // Załączniki maila pokazuje nagłówek — z galerii znikają tylko te DOPASOWANE
             // (gdyby dopasowanie nie wyszło, plik ma się gdzieś pokazać).
             const mailChips = n.kind === "email" && n.mail ? mailAttachmentChips(n.mail, n.attachments ?? []) : [];

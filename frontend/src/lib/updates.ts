@@ -63,10 +63,40 @@ export interface VersionUpdate {
  */
 export const UPDATES_CURRENT: VersionUpdate[] = [
   {
-    version: "1.29.0–1.29.1",
+    version: "1.29.0–1.30.0",
     date: "2026-12-07",
     title: "Kalendarz: tablica wg technika i Twoje wydarzenia",
     entries: [
+      {
+        text: "Do notatek obiektu można dołączać zdjęcia i pliki, także wklejając zrzut przez Ctrl+V; notatka skopiowana z kalendarza zabiera załączniki ze sobą",
+        type: "feat",
+        module: "kadry",
+      },
+      {
+        text: "Na karcie szansy pliki trafiają do „Ustaleń”, do ofert z V-Tools i do notatek. PDF oferty wkleja się wprost ze schowka, zamiast odkładać go gdzieś na dysku",
+        type: "feat",
+        module: "handlowy",
+      },
+      {
+        text: "Wizja w kalendarzu handlowym od razu przypisuje zakładającego ją handlowca",
+        type: "feat",
+        module: "handlowy",
+      },
+      {
+        text: "PDF umowy wkleja się przez Ctrl+V albo przeciąga na formularz",
+        type: "feat",
+        module: "kadry",
+      },
+      {
+        text: "Link do aplikacji i do wydarzenia wklejony w komunikator pokazuje logo, opis i rodzaj, termin oraz miejscowość zlecenia, bez danych klienta",
+        type: "feat",
+        module: "ogolne",
+      },
+      {
+        text: "Panel technika: link do zlecenia ma w karcie przeglądarki rodzaj i termin prac",
+        type: "feat",
+        module: "technik",
+      },
       {
         text: "Tablica wg technika i wg typu to jeden rząd kolumn przewijany w bok, z nieprzypisanymi na początku, zamiast ściany zawiniętych kart",
         type: "tweak",
@@ -810,9 +840,14 @@ export const UPDATES: VersionUpdate[] = [...UPDATES_CURRENT, ...UPDATES_2026];
  */
 export const UPDATES_TECHNIK: VersionUpdate[] = [
   {
-    version: "1.12.0",
+    version: "1.12.0–1.13.0",
     date: "2026-12-07",
     entries: [
+      {
+        text: "Link do zlecenia otwarty z wiadomości ma w karcie przeglądarki rodzaj i termin prac, a w komunikatorze pokazuje się z logo i krótkim opisem",
+        type: "feat",
+        module: "technik",
+      },
       {
         text: "Zdjęcie lub zrzut ekranu wkleja się do notatki przez Ctrl+V, bez zapisywania go najpierw w galerii",
         type: "feat",

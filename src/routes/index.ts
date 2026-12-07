@@ -48,6 +48,7 @@ import analyticsRoutes from "./analytics.js";
 import leadsRoutes from "./leads.js";
 import leadProjectsRoutes from "./lead-projects.js";
 import leadExternalOffersRoutes from "./lead-external-offers.js";
+import leadAttachmentsRoutes from "./lead-attachments.js";
 import contactsRoutes from "./contacts.js";
 import linksRoutes from "./links.js";
 import technikRoutes from "./technik.js";
@@ -111,6 +112,11 @@ export function bodyLimitFor(path: string, method: string): number {
   // Link „do pracy” (src/routes/calendar-shares.ts): te same zdjęcia z telefonu co w panelu.
   // Ścieżka z tokenem w formacie 43 znaków base64url — inne nie dostają podwyższonego limitu.
   if (/^\/share\/[A-Za-z0-9_-]{43}\/notes$/.test(path) && method === "POST") return BODY_LIMIT_NOTE_ATTACHMENTS;
+  // Notatki kartoteki obiektu ze zdjęciami/plikami (src/routes/objects.ts) — ten sam moduł załączników.
+  if (/^\/objects\/\d+\/notes$/.test(path) && method === "POST") return BODY_LIMIT_NOTE_ATTACHMENTS;
+  if (/^\/objects\/notes\/\d+\/attachments$/.test(path) && method === "POST") return BODY_LIMIT_NOTE_ATTACHMENTS;
+  // Pliki na karcie szansy (oferty V-Tools + „Ustalenia”, src/routes/lead-attachments.ts).
+  if (/^\/leads\/\d+\/attachments$/.test(path) && method === "POST") return BODY_LIMIT_NOTE_ATTACHMENTS;
   // Mail .msg przeciągnięty z Outlooka na siatkę kalendarza.
   if (path === "/calendar/msg/parse" && method === "POST") return BODY_LIMIT_OUTLOOK_MSG;
   // Manuale: multipart przy zakładaniu (POST /manuals) i przy dokładaniu plików.
@@ -416,6 +422,8 @@ api.route("/analytics", analyticsRoutes);
 api.route("/leads", leadProjectsRoutes);
 // Oferta z V-Tools przy szansie (Paczka D karty szansy) — ten sam wpis `/leads` w API_TAB_MAP.
 api.route("/leads", leadExternalOffersRoutes);
+// Pliki na karcie szansy (oferty V-Tools + „Ustalenia”, migracja 0130) — ten sam wpis `/leads` w API_TAB_MAP.
+api.route("/leads", leadAttachmentsRoutes);
 api.route("/leads", leadsRoutes);
 api.route("/contacts", contactsRoutes);
 

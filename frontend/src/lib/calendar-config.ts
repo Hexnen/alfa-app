@@ -101,6 +101,12 @@ export interface CalendarConfig {
   /** Kogo dotyczy urlop w tym dziale. */
   urlopKind: "technician" | "salesperson";
   assignees: CalendarAssigneeConfig;
+  /**
+   * Typy, których kliknięcie w oknie wydarzenia przypisuje zalogowaną osobę
+   * (`myAssigneeId`), gdy nikt nie jest jeszcze wybrany
+   * (docs/KALENDARZ-AUTOPRZYPISANIE.md).
+   */
+  selfAssignTypes: CalendarEventType[];
   features: CalendarFeatures;
 }
 
@@ -121,6 +127,7 @@ export const TECHNICAL_CALENDAR: CalendarConfig = {
   typeOrder: DEPARTMENT_TYPE_ORDER.technical,
   statusOrder: EVENT_STATUS_ORDER,
   urlopKind: "technician",
+  selfAssignTypes: ["wizja", "biuro"],
   assignees: {
     field: "technicians",
     idsField: "technicianIds",
@@ -176,6 +183,9 @@ export const SALES_CALENDAR: CalendarConfig = {
   typeOrder: DEPARTMENT_TYPE_ORDER.handlowy,
   statusOrder: EVENT_STATUS_ORDER,
   urlopKind: "salesperson",
+  // `biuro` w handlowym nie istnieje; spotkanie/telefon/zadanie celowo bez
+  // autoprzypisania — często planowane dla kolegi.
+  selfAssignTypes: ["wizja"],
   assignees: {
     field: "salespeople",
     idsField: "salespersonIds",

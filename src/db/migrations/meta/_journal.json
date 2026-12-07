@@ -904,6 +904,20 @@
       "when": 1789300035000,
       "tag": "0128_orders_setup_amount",
       "breakpoints": true
+    },
+    {
+      "idx": 129,
+      "version": "6",
+      "when": 1789300036000,
+      "tag": "0129_object_note_attachments",
+      "breakpoints": true
+    },
+    {
+      "idx": 130,
+      "version": "6",
+      "when": 1789300037000,
+      "tag": "0130_lead_attachments",
+      "breakpoints": true
     }
   ]
 }

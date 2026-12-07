@@ -63,6 +63,7 @@ export function useLeadExternalOfferRows({
       editable={editable}
       busy={busyId === o.id}
       onEdit={() => setEditing(o)}
+      onFilesChanged={onChanged}
       onDelete={() => setToDelete(o)}
       onChoose={() => void run(o.id, () => leadExternalOffersApi.choose(lead.id, o.id), "Nie udało się wybrać oferty.")}
       onReject={() =>

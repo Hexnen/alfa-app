@@ -21,11 +21,20 @@
  * Nie trzeba do niego czytać zawartości, a rewalidacja `no-cache`-owanych
  * plików kończy się wtedy na 304 z pustym ciałem zamiast na ponownym przesłaniu
  * całego `index.html` przy każdym odświeżeniu panelu.
+ *
+ * INDEX.HTML Z META PODGLĄDU LINKU (docs/PODGLAD-LINKOW.md, src/lib/link-meta.ts). Każde
+ * wydanie `index.html` (`/`, `/index.html`, fallback SPA) przechodzi przez
+ * `transformIndexHtml` — domyślnie `injectLinkMeta`, który wstawia Open Graph z adresem
+ * z konfiguracji i opisem danej ścieżki. Treść zależy więc nie tylko od pliku, ale też od
+ * ustawień, dlatego ETag `index.html` liczymy z WYNIKOWEJ treści (`W/"h-<sha1>"`), a nie
+ * z rozmiaru/mtime pliku. `/u/*` dalej bez ETagu i `no-store`.
  */
+import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { normalize } from "node:path";
 import { serveStatic } from "@hono/node-server/serve-static";
-import type { Hono } from "hono";
+import type { Context, Hono } from "hono";
+import { injectLinkMeta } from "./link-meta.js";
 
 /** Rozszerzenia serwowane z cache na dobę, gdy leżą poza `/assets/`. */
 const LONG_CACHE_EXT =
@@ -89,6 +98,16 @@ export function weakEtagFor(root: string, urlPath: string): string | null {
   }
 }
 
+/** Ścieżki, pod którymi `serveStatic` oddałby surowy `index.html` — obsługujemy je sami. */
+function isIndexPath(path: string): boolean {
+  return path === "/" || path === "/index.html";
+}
+
+/** Słaby ETag z treści (index.html po wstrzyknięciu meta). */
+export function contentEtag(body: string): string {
+  return `W/"h-${createHash("sha1").update(body).digest("hex").slice(0, 20)}"`;
+}
+
 /** Czy klient przysłał ten sam ETag (obsługuje listę i `*`). */
 export function etagMatches(ifNoneMatch: string | undefined, etag: string): boolean {
   if (!ifNoneMatch) return false;
@@ -102,13 +121,43 @@ export function etagMatches(ifNoneMatch: string | undefined, etag: string): bool
  * Wpina statyki i fallback SPA w aplikację. Wołać PO zamontowaniu `/api`
  * i zdrowotnego `/healthz` — łapie wszystko, co zostało.
  */
-export function mountStatic(app: Hono, root: string, readIndexHtml: () => string): void {
+export function mountStatic(
+  app: Hono,
+  root: string,
+  readIndexHtml: () => string,
+  transformIndexHtml: (html: string, path: string) => string = injectLinkMeta
+): void {
+  /** `index.html` z meta tej ścieżki; ETag z treści (poza `/u/*`). */
+  const serveIndex = (c: Context) => {
+    const path = c.req.path;
+    const html = transformIndexHtml(readIndexHtml(), path);
+    // Udostępnione wydarzenie (/u/<token>, src/lib/calendar-shares.ts): token
+    // w adresie nie może wyjść w Refererze, zostać w cache ani trafić do indeksu.
+    if (path.startsWith("/u/")) {
+      c.header("Cache-Control", "no-store");
+      c.header("Referrer-Policy", "no-referrer");
+      c.header("X-Robots-Tag", "noindex, nofollow");
+      return c.html(html);
+    }
+    // `index.html` musi być rewalidowany przy każdym wejściu, inaczej nowa
+    // wersja nie dojdzie do zainstalowanej PWA.
+    const etag = contentEtag(html);
+    if (etagMatches(c.req.header("if-none-match"), etag)) {
+      return c.body(null, 304, { ETag: etag, "Cache-Control": "no-cache" });
+    }
+    c.header("Cache-Control", "no-cache");
+    c.header("ETag", etag);
+    return c.html(html);
+  };
+
   // Cache + ETag. Middleware biegnie PRZED `serveStatic`, więc gdy klient ma
   // aktualny plik, kończymy na 304 i pliku w ogóle nie czytamy z dysku.
   app.use("/*", async (c, next) => {
     if (c.req.method !== "GET" && c.req.method !== "HEAD") return next();
     const path = c.req.path;
     if (path.startsWith("/api/") || path === "/api" || path === "/healthz") return next();
+    // `index.html` ma ETag z treści po wstrzyknięciu meta — liczy go `serveIndex`.
+    if (isIndexPath(path)) return next();
 
     const etag = weakEtagFor(root, path === "/" ? "/index.html" : path);
     const cacheControl = cacheControlFor(path);
@@ -128,6 +177,10 @@ export function mountStatic(app: Hono, root: string, readIndexHtml: () => string
     }
   });
 
+  // `/` i `/index.html` PRZED `serveStatic` — inaczej poszedłby surowy plik bez meta.
+  app.get("/", serveIndex);
+  app.get("/index.html", serveIndex);
+
   // Statyki frontu (js/css/obrazki/designer, ...).
   app.use("/*", serveStatic({ root }));
 
@@ -141,20 +194,6 @@ export function mountStatic(app: Hono, root: string, readIndexHtml: () => string
     if (FILE_LIKE_PATH.test(c.req.path)) {
       return c.json({ success: false, error: "Not Found" }, 404);
     }
-    // Fallback omija middleware wyżej (kończy się przed `next()`), więc
-    // nagłówek ustawiamy tutaj: `index.html` musi być rewalidowany przy każdym
-    // wejściu, inaczej nowa wersja nie dojdzie do zainstalowanej PWA.
-    c.header("Cache-Control", "no-cache");
-    // Udostępnione wydarzenie (/u/<token>, src/lib/calendar-shares.ts): token
-    // w adresie nie może wyjść w Refererze, zostać w cache ani trafić do indeksu.
-    if (c.req.path.startsWith("/u/")) {
-      c.header("Cache-Control", "no-store");
-      c.header("Referrer-Policy", "no-referrer");
-      c.header("X-Robots-Tag", "noindex, nofollow");
-      return c.html(readIndexHtml());
-    }
-    const etag = weakEtagFor(root, "/index.html");
-    if (etag) c.header("ETag", etag);
-    return c.html(readIndexHtml());
+    return serveIndex(c);
   });
 }

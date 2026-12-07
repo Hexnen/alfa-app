@@ -16,6 +16,7 @@ import { and, desc, eq, inArray } from "drizzle-orm";
 import { schema } from "../db/index.js";
 import type { DbOrTx } from "./activity-log.js";
 import { resolveCompanyField } from "./company-config.js";
+import { attachmentsByExternalOffer, type LeadAttachmentJson } from "./lead-attachments.js";
 
 export type ExternalOfferRow = typeof schema.leadExternalOffers.$inferSelect;
 
@@ -92,7 +93,11 @@ export function mergeOfferCandidates<C extends { status: string; validUntil: str
 }
 
 /** Kształt w odpowiedziach API (`externalOffers` w GET /leads/:id i trasach CRUD). */
-export function externalOfferJson(row: ExternalOfferRow, users?: Map<number, string>) {
+export function externalOfferJson(
+  row: ExternalOfferRow,
+  users?: Map<number, string>,
+  attachments?: Map<number, LeadAttachmentJson[]>
+) {
   return {
     id: row.id,
     leadId: row.leadId,
@@ -111,6 +116,8 @@ export function externalOfferJson(row: ExternalOfferRow, users?: Map<number, str
     updatedBy: row.updatedBy,
     updatedByName: row.updatedBy != null ? users?.get(row.updatedBy) ?? null : null,
     updatedAt: row.updatedAt,
+    /** PDF oferty / zrzuty (migracja 0130); pusta tablica, gdy brak albo serializacja bez plików. */
+    attachments: attachments?.get(row.id) ?? [],
   };
 }
 
@@ -130,5 +137,6 @@ export function externalOffersJson(dbx: DbOrTx, leadId: number): ExternalOfferJs
       : []
     ).map((u) => [u.id, u.name || u.email])
   );
-  return rows.map((r) => externalOfferJson(r, users));
+  const atts = attachmentsByExternalOffer(dbx, rows.map((r) => r.id));
+  return rows.map((r) => externalOfferJson(r, users, atts));
 }

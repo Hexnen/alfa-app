@@ -121,6 +121,7 @@ import {
   vtoolsOffersEnabled,
   type ExternalOfferRow,
 } from "../lib/lead-external-offers.js";
+import { leadNotesAttachmentsJson } from "../lib/lead-attachments.js";
 import { amountError, firstError, monthsError, strictNumber, termDateError, MAX_CONTRACT_MONTHS, MAX_SETUP_NET } from "../lib/term-limits.js";
 import { ambiguousAmountError, decimalFromText } from "../lib/money.js";
 
@@ -1195,10 +1196,24 @@ app.get("/:id{[0-9]+}", async (c) => {
     const externalOffers = externalOffersJson(db, id);
     const externalOffersEnabled = vtoolsOffersEnabled();
     const chosenOffer = chosenLeadOfferInfo(db, id);
+    // Pliki sekcji „Ustalenia” (migracja 0130, src/routes/lead-attachments.ts).
+    const notesAttachments = leadNotesAttachmentsJson(db, id);
 
     return c.json({
       success: true,
-      data: { ...lead, object, contacts, offers, orders, activities, history, externalOffers, externalOffersEnabled, chosenOffer },
+      data: {
+        ...lead,
+        object,
+        contacts,
+        offers,
+        orders,
+        activities,
+        history,
+        externalOffers,
+        externalOffersEnabled,
+        chosenOffer,
+        notesAttachments,
+      },
     });
   } catch (error) {
     return handleError(c, error, "karty szansy");

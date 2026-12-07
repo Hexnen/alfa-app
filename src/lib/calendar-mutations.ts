@@ -1525,12 +1525,23 @@ function touchEventForNote(
 }
 
 /** Dodaje notatkę do wydarzenia (event musi istnieć i nie być usunięty). */
+/**
+ * NOTATKA SZANSY (typ „notatka” bez `noteId`, dział handlowy, przypięta do szansy —
+ * patrz parseInput). W odróżnieniu od kafelka notatki NIE wskazuje cudzej notatki,
+ * więc może mieć własny dziennik — przez niego kompozytor karty szansy dokłada
+ * zdjęcia i pliki (docs/ZALACZNIKI-NOTATKI-OBIEKT-HANDLOWY.md). Kafelek nadal nie.
+ */
+export function isLeadNoteEvent(ev: Pick<CalendarEventRow, "type" | "noteId" | "department" | "leadId">): boolean {
+  return ev.type === "notatka" && ev.noteId == null && ev.department === "handlowy" && ev.leadId != null;
+}
+
 export function addNote(tx: DbOrTx, input: AddNoteInput): Note {
   const ev = getEventRow(tx, input.eventId);
   if (!ev) throw new ApiError(404, "Wydarzenie nie istnieje");
   if (ev.deletedAt) throw new ApiError(409, "Wydarzenie jest usunięte — najpierw je przywróć");
   // Kafelek notatki tylko WSKAZUJE cudzą notatkę — własnego dziennika nie ma (brak rekurencji).
-  if (ev.type === "notatka") throw new ApiError(400, "Wydarzenie typu notatka nie może mieć własnych notatek");
+  if (ev.type === "notatka" && !isLeadNoteEvent(ev))
+    throw new ApiError(400, "Wydarzenie typu notatka nie może mieć własnych notatek");
   const attachments = input.attachments ?? [];
   const mail = input.mail ?? null;
   // Mail bez treści jest sensowny (samo „FYI" w temacie + załącznik), więc

@@ -2,7 +2,20 @@ import { Hono, type Context } from "hono";
 import { db, schema } from "../db/index.js";
 import { eq, ne, like, or, and, sql, asc, desc, gte, lte, inArray } from "drizzle-orm";
 import type { SQL } from "drizzle-orm";
-import { removeAttachmentDir } from "../lib/calendar-attachments.js";
+import {
+  ATTACHMENT_MAX_FILES,
+  attachmentFilePath,
+  attachmentRows,
+  contentDisposition,
+  parseNoteForm,
+  removeAttachmentDir,
+  removeStoredFiles,
+  storeUploads,
+  type IncomingFile,
+} from "../lib/calendar-attachments.js";
+import type { ClientPhotoMeta } from "../lib/photo-meta.js";
+import { createReadStream, statSync } from "node:fs";
+import { Readable } from "node:stream";
 import { alias } from "drizzle-orm/sqlite-core";
 import type {
   ObjectInput,
@@ -39,8 +52,15 @@ import {
 } from "../lib/abonament-split.js";
 import {
   addObjectNote,
+  assertObjectExists,
+  attachmentsByObjectNote,
+  canManageObjectNote,
+  countObjectNoteAttachments,
   deleteObjectNote,
+  getObjectNoteAttachmentRow,
+  getObjectNoteRow,
   listObjectNotes,
+  objectNotesScope,
   updateObjectNote,
 } from "../lib/object-notes.js";
 import { ApiError } from "../lib/calendar-labels.js";
@@ -709,17 +729,141 @@ app.get("/:id{[0-9]+}/notes", (c) => {
   }
 });
 
+/**
+ * Ciało POST /:id/notes: JSON `{text}` jak dotąd albo multipart (`text`, wiele
+ * `files`, opcjonalne `photoMeta`) — ten sam parser co notatki kalendarza.
+ */
+async function readObjectNoteBody(
+  c: Context
+): Promise<{ text: string; files: IncomingFile[]; photoMeta: Array<ClientPhotoMeta | null> | null }> {
+  const ct = c.req.header("content-type") ?? "";
+  if (!/multipart\/form-data/i.test(ct)) {
+    const body = (await c.req.json().catch(() => null)) as { text?: unknown } | null;
+    return { text: typeof body?.text === "string" ? body.text : "", files: [], photoMeta: null };
+  }
+  const form = await c.req.formData().catch(() => null);
+  if (!form) throw new ApiError(400, "Nieprawidłowe dane formularza");
+  return parseNoteForm(form);
+}
+
 app.post("/:id{[0-9]+}/notes", async (c) => {
   const id = Number(c.req.param("id"));
   if (!Number.isInteger(id)) return c.json({ success: false, error: "Nieprawidłowe id" }, 400);
   try {
-    const body = (await c.req.json().catch(() => null)) as { text?: unknown } | null;
-    const note = db.transaction((tx) =>
-      addObjectNote(tx, { objectId: id, text: body?.text, ctx: { user: getUser(c) } })
-    );
-    return c.json({ success: true, data: note }, 201);
+    const user = getUser(c);
+    const { text, files, photoMeta } = await readObjectNoteBody(c);
+    // Obiekt i treść sprawdzamy PRZED zapisem plików (żeby nie mielić obrazków na próżno).
+    assertObjectExists(db, id);
+    if (!text.trim() && files.length === 0) throw new ApiError(400, "Treść notatki jest wymagana");
+    const stored = files.length ? await storeUploads(objectNotesScope(id), files) : [];
+    const attachments = attachmentRows(stored, photoMeta);
+    try {
+      const note = db.transaction((tx) =>
+        addObjectNote(tx, { objectId: id, text, ctx: { user }, attachments })
+      );
+      return c.json({ success: true, data: note }, 201);
+    } catch (error) {
+      // Wiersze nie doszły — pliki na dysku byłyby sierotami.
+      removeStoredFiles(attachments);
+      throw error;
+    }
   } catch (error) {
     return noteError(c, error, "dodawania notatki obiektu");
+  }
+});
+
+// Załączniki notatek obiektu: dokładanie plików do istniejącej notatki (autor/admin),
+// podgląd/pobranie (`objects: view`) i usunięcie (autor/admin). `/notes/...` stoi
+// przed `/:id` jak reszta tras notatek.
+app.post("/notes/:noteId{[0-9]+}/attachments", async (c) => {
+  const noteId = Number(c.req.param("noteId"));
+  try {
+    const user = getUser(c);
+    const form = await c.req.formData().catch(() => null);
+    if (!form) throw new ApiError(400, "Nieprawidłowe dane formularza");
+    const { files, photoMeta } = await parseNoteForm(form);
+    const note = getObjectNoteRow(db, noteId);
+    if (!note || note.deletedAt) throw new ApiError(404, "Notatka nie istnieje");
+    if (!canManageObjectNote(note, user))
+      throw new ApiError(403, "Tylko autor notatki lub administrator może dodać załączniki");
+    if (files.length === 0) throw new ApiError(400, "Nie wybrano plików");
+    const already = countObjectNoteAttachments(db, noteId);
+    if (already + files.length > ATTACHMENT_MAX_FILES)
+      throw new ApiError(400, `Maksymalnie ${ATTACHMENT_MAX_FILES} plików na notatkę (jest już ${already})`);
+    const stored = await storeUploads(objectNotesScope(note.objectId), files);
+    const rows = attachmentRows(stored, photoMeta);
+    try {
+      db.transaction((tx) => {
+        tx.insert(schema.objectNoteAttachments)
+          .values(rows.map((r) => ({ ...r, noteId })))
+          .run();
+        tx.update(schema.objectNotes)
+          .set({ updatedAt: sql`(datetime('now'))` })
+          .where(eq(schema.objectNotes.id, noteId))
+          .run();
+      });
+    } catch (error) {
+      removeStoredFiles(rows);
+      throw error;
+    }
+    return c.json({ success: true, data: attachmentsByObjectNote(db, [noteId]).get(noteId) ?? [] });
+  } catch (error) {
+    return noteError(c, error, "dodawania załączników notatki obiektu");
+  }
+});
+
+app.get("/notes/attachments/:attId{[0-9]+}", (c) => {
+  const attId = Number(c.req.param("attId"));
+  try {
+    const att = getObjectNoteAttachmentRow(db, attId);
+    const note = att ? getObjectNoteRow(db, att.noteId) : undefined;
+    // Załącznik skasowanej notatki znika razem z nią (soft delete nie rusza plików).
+    if (!att || !note || note.deletedAt) throw new ApiError(404, "Załącznik nie istnieje");
+    const abs = attachmentFilePath(att.storedPath);
+    if (!abs) throw new ApiError(404, "Plik załącznika nie istnieje na dysku");
+    const download = c.req.query("download") === "1";
+    const size = statSync(abs).size;
+    const stream = Readable.toWeb(createReadStream(abs)) as ReadableStream;
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        "Content-Type": att.mime,
+        "Content-Length": String(size),
+        "Cache-Control": "private, max-age=86400",
+        "X-Content-Type-Options": "nosniff",
+        "Content-Disposition": contentDisposition(download ? "attachment" : "inline", att.fileName),
+      },
+    });
+  } catch (error) {
+    return noteError(c, error, "pobierania załącznika");
+  }
+});
+
+app.delete("/notes/attachments/:attId{[0-9]+}", (c) => {
+  const attId = Number(c.req.param("attId"));
+  try {
+    const user = getUser(c);
+    const att = db.transaction((tx) => {
+      const row = getObjectNoteAttachmentRow(tx, attId);
+      const note = row ? getObjectNoteRow(tx, row.noteId) : undefined;
+      if (!row || !note || note.deletedAt) throw new ApiError(404, "Załącznik nie istnieje");
+      if (!canManageObjectNote(note, user))
+        throw new ApiError(403, "Tylko autor notatki lub administrator może usunąć załącznik");
+      // Notatka bez treści i bez ostatniego pliku byłaby pustym wpisem — wtedy kasuje się całą notatkę.
+      if (!note.text.trim() && countObjectNoteAttachments(tx, note.id) <= 1)
+        throw new ApiError(400, "To ostatni załącznik notatki bez treści — usuń całą notatkę");
+      tx.delete(schema.objectNoteAttachments).where(eq(schema.objectNoteAttachments.id, attId)).run();
+      tx.update(schema.objectNotes)
+        .set({ updatedAt: sql`(datetime('now'))` })
+        .where(eq(schema.objectNotes.id, note.id))
+        .run();
+      return row;
+    });
+    // Plik znika dopiero po commicie — nieudana transakcja nie zostawia wiersza bez pliku.
+    removeStoredFiles([att]);
+    return c.json({ success: true, data: { id: attId, noteId: att.noteId } });
+  } catch (error) {
+    return noteError(c, error, "usuwania załącznika notatki obiektu");
   }
 });
 
@@ -1325,7 +1469,8 @@ app.delete("/:id{[0-9]+}", async (c) => {
   // Katalogi załączników grup interwencyjnych (warunki + podjazdy tego obiektu).
   // Kaskada FK czyści WIERSZE, ale nie pliki na dysku — ścieżki trzeba zebrać
   // PRZED usunięciem, a `rm -r` wykonać PO commicie.
-  const attachmentDirs: string[] = [];
+  // Zdjęcia i pliki notatek kartoteki (src/lib/object-notes.ts → objectNotesScope).
+  const attachmentDirs: string[] = [`objects/${id}`];
 
   const blocked = db.transaction((tx) => {
     const child = tx

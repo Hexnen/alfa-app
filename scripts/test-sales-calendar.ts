@@ -555,7 +555,9 @@ try {
   });
   ok("notatka techniczna bez noteId → 400 (szansa nic nie zmienia)", noteTech.status === 400, noteTech);
   const lnNotes = await S("POST", `/calendar/events/${ln.id}/notes`, { text: `${PREFIX} dopisek` });
-  ok("notatka szansy nie przyjmuje dziennika notatek → 400", lnNotes.status === 400, lnNotes);
+  // Od 2026-12-07 notatka szansy MA własny dziennik — przez niego kompozytor karty szansy
+  // dokłada zdjęcia i pliki (docs/ZALACZNIKI-NOTATKI-OBIEKT-HANDLOWY.md). Kafelek notatki nadal nie.
+  ok("notatka szansy przyjmuje dziennik notatek (zdjęcia z kompozytora) → 201", lnNotes.status === 201, lnNotes);
 
   // =========================================================================
   // 7. Walidacja leadId / contactId

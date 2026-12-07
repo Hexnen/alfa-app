@@ -15,12 +15,18 @@
  *   „Wykonane” przemieszane z wpisami dawnej „Osi czasu” jako szare
  *   jednowierszowe wpisy; „Pokaż starsze (N)”.
  *
+ * ZDJĘCIA I PLIKI w kompozytorze (docs/ZALACZNIKI-NOTATKI-OBIEKT-HANDLOWY.md): „Dodaj pliki”,
+ * przeciągnięcie albo Ctrl+V w polu. Po utworzeniu wydarzenia pliki idą jako NOTATKA
+ * tego wydarzenia (`calendarApi.addNoteWithFiles` — ten sam mechanizm, limity i izolacja
+ * działów co notatki kalendarza; notatka szansy od 2026-12-07 też przyjmuje dziennik).
+ * W Historii miniatury pokazuje `EventNoteAttachments` przy wierszach z notatkami.
+ *
  * Aktywności pobiera sam (`calendarApi.getEvents`, to samo okno co dawna karta),
  * a odświeża je przy każdej nowej wersji `lead` — strona po `onChanged()`
  * przeładowuje szansę, więc obie części (ta i `LeadNowPanel`) dostają świeże
  * dane jednym zapytaniem (wspólny bufor `useLeadEvents`).
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type Ref } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent as ReactClipboardEvent, type DragEvent as ReactDragEvent, type Ref } from "react";
 import { ChevronDown, ChevronRight, History as HistoryIcon, Loader2, Mail, NotebookPen, Phone, Users } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -35,6 +41,10 @@ import { LEAD_STAGE_META, isClosedStage } from "@/lib/sales-labels";
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/auth/AuthProvider";
 import { ActivityStreamRow, splitActivities, type ActivityBuckets, type ActivityGroup } from "./ActivityList";
+import { EventNoteAttachments } from "./EventNoteAttachments";
+import { AttachmentUploader, usePendingAttachments } from "@/components/AttachmentUploader";
+import { clipboardFiles } from "@/lib/clipboard";
+import { readPhotoMeta } from "@/lib/photo-meta";
 
 // ---------------------------------------------------------------------------
 // Wspólne z LeadNowPanel: aktywności szansy i wybór następnego kroku
@@ -240,14 +250,36 @@ export function Composer({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const closed = isClosedStage(lead.stage);
+  const queue = usePendingAttachments({ scopeSuffix: "w jednym wpisie" });
+  const hasFiles = queue.pending.length > 0;
+
+  const onPaste = (e: ReactClipboardEvent<HTMLElement>) => {
+    if (e.defaultPrevented) return;
+    const files = clipboardFiles(e.clipboardData);
+    if (files.length === 0) return; // sam tekst — wkleja się normalnie
+    e.preventDefault();
+    setActive(true);
+    queue.addFiles(files, 0);
+  };
+  const onDrop = (e: ReactDragEvent<HTMLElement>) => {
+    // Strefa uploadera obsłużyła już upuszczenie sama (preventDefault) — bez dublowania.
+    if (e.defaultPrevented || !e.dataTransfer?.files?.length) return;
+    e.preventDefault();
+    setActive(true);
+    queue.addFiles(Array.from(e.dataTransfer.files), 0);
+  };
 
   const save = async () => {
     const t = text.trim();
-    if (!t) return;
+    const files = queue.pending.map((p) => p.file);
+    if (!t && files.length === 0) return;
     setBusy(true);
     setError(null);
     try {
-      const { title, description } = splitNote(t);
+      // Same pliki bez słowa komentarza — tytuł wpisu z nazwy pliku.
+      const { title, description } = t
+        ? splitNote(t)
+        : { title: files.length === 1 ? files[0].name : `Załączniki (${files.length})`, description: null };
       const isNote = kind === "notatka";
       // „Inna data” dotyczy rozmów (telefon / spotkanie / mail); notatka zawsze z chwilą zapisu.
       let start = new Date();
@@ -269,7 +301,7 @@ export function Composer({
       // Notatka szansy: cały dzień (backend i tak wymusza jeden dzień), bez godzinowego kafla.
       const day = toDateTimeStr(start).slice(0, 10);
       const end = new Date(start.getTime() + 15 * 60_000);
-      await calendarApi.create({
+      const created = await calendarApi.create({
         type: COMPOSER_KINDS.find((k) => k.key === kind)?.type ?? "telefon",
         title,
         description,
@@ -282,6 +314,18 @@ export function Composer({
         salespersonIds: lead.salespersonId != null ? [lead.salespersonId] : [],
         leadId: lead.id,
       });
+      // Pliki jako notatka utworzonego wpisu. Błąd nie cofa wpisu — mówimy o nim wprost.
+      let fileError: string | null = null;
+      if (files.length && created.data) {
+        try {
+          const photoMeta = await Promise.all(files.map((f) => (f.type.startsWith("image/") ? readPhotoMeta(f, "upload") : null)));
+          await calendarApi.addNoteWithFiles(created.data.id, "", files, { photoMeta });
+        } catch (e) {
+          fileError = `Wpis zapisany, ale pliki nie zostały dodane: ${e instanceof Error && e.message ? e.message : "błąd"}. Dodaj je w oknie wpisu.`;
+        }
+      }
+      queue.clearPending();
+      if (fileError) setError(fileError);
       setText("");
       setWhen("now");
       setWhenOpen(false);
@@ -297,15 +341,23 @@ export function Composer({
     }
   };
 
-  const expanded = !compact || active || !!text;
+  const expanded = !compact || active || !!text || hasFiles;
   return (
     <div
       ref={boxRef}
       className={cn("space-y-2", compact ? "" : "border-b p-3")}
       data-testid="lead-composer"
+      onDragOver={(e) => {
+        if (Array.from(e.dataTransfer?.types ?? []).includes("Files")) e.preventDefault();
+      }}
+      onDrop={onDrop}
+      onPaste={onPaste}
       data-expanded={expanded ? "1" : undefined}
       onFocus={() => setActive(true)}
       onBlur={(e) => {
+        // Okno wyboru plików zabiera fokus całemu dokumentowi — wtedy nie zwijamy,
+        // bo zwinięcie odmontowałoby ukryty <input type="file"> przed wyborem.
+        if (!document.hasFocus()) return;
         if (!boxRef.current?.contains(e.relatedTarget as Node | null)) setActive(false);
       }}
     >
@@ -327,6 +379,15 @@ export function Composer({
         <p className="text-[11px] text-amber-700 dark:text-amber-400" role="status" data-testid="lead-composer-limit">
           Limit {COMPOSER_MAX} znaków — dłuższy tekst został ucięty. Resztę zapisz w kolejnym wpisie.
         </p>
+      )}
+      {expanded && (
+        <AttachmentUploader
+          queue={queue}
+          existingCount={0}
+          disabled={busy}
+          label="Zdjęcia i pliki"
+          testid="lead-composer-upl"
+        />
       )}
       {expanded && (
       <div className="flex flex-wrap items-center gap-x-2 gap-y-2">
@@ -410,7 +471,7 @@ export function Composer({
               potem zaplanuj następny krok
             </label>
           )}
-          <Button size="sm" className="h-10 md:h-8" disabled={busy || !text.trim()} onClick={() => void save()} data-testid="lead-composer-save">
+          <Button size="sm" className="h-10 md:h-8" disabled={busy || (!text.trim() && !hasFiles)} onClick={() => void save()} data-testid="lead-composer-save">
             {busy && <Loader2 className="mr-1.5 h-3.5 w-3.5 animate-spin" />}
             Zapisz
           </Button>
@@ -756,7 +817,18 @@ export function LeadHistory({
             <ol className="divide-y" data-testid="lead-timeline">
               {shown.map((it) =>
                 it.kind === "event" ? (
-                  <ActivityStreamRow key={`e-${it.ev.id}`} ev={it.ev} group="done" testIdPrefix="lead-done" onOpen={(e) => dlg.openEvent(e)} />
+                  <ActivityStreamRow
+                    key={`e-${it.ev.id}`}
+                    ev={it.ev}
+                    group="done"
+                    testIdPrefix="lead-done"
+                    onOpen={(e) => dlg.openEvent(e)}
+                    extra={
+                      (it.ev.notesCount ?? 0) > 0 ? (
+                        <EventNoteAttachments eventId={it.ev.id} notesCount={it.ev.notesCount ?? 0} />
+                      ) : undefined
+                    }
+                  />
                 ) : (
                   <ChangeRow key={`c-${it.group.key}`} group={it.group} />
                 )

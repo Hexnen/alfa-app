@@ -14,7 +14,7 @@ import { WarnNote } from "../ui/panel";
 import { InfoNotice, ToastProvider, useToast } from "../ui/toast";
 import { ActionTimeDialog } from "../ui/action-time";
 import { jobStateOf } from "../lib/jobs";
-import { clockOf, dayOf, timeOf } from "../lib/dates";
+import { clockOf, dayOf, formatDayMonth, timeOf } from "../lib/dates";
 import { useKeyboardVar } from "../lib/keyboard";
 import { Naglowek } from "../zlecenie/Naglowek";
 import { KafleAkcji } from "../zlecenie/KafleAkcji";
@@ -88,6 +88,18 @@ export function Udostepnione() {
   };
 
   const markGone = useCallback(() => setState("gone"), []);
+
+  // Tytuł karty z kontekstem („Montaż · 12 grudnia, 09:00”) — ten sam zakres co podgląd
+  // linku w komunikatorze (src/lib/link-meta.ts): rodzaj i termin, bez klienta i adresu.
+  // Przywrócenie poprzedniego tytułu przy wyjściu robi useSharePageHead.
+  const job = view?.job;
+  useEffect(() => {
+    if (state !== "ok" || !job) return;
+    const when = [formatDayMonth(dayOf(job.startAt)), job.allDay ? "" : timeOf(job.startAt)]
+      .filter(Boolean)
+      .join(", ");
+    document.title = [job.typeLabel || "Zlecenie", when, "Alfa Group"].filter(Boolean).join(" · ");
+  }, [state, job]);
 
   return (
     <div className="technik-root">

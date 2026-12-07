@@ -616,6 +616,34 @@ export interface ObjectNote {
   createdAt: string;
   updatedAt: string;
   source: ObjectNoteSource | null;
+  /**
+   * Zdjęcia i pliki notatki (migracja 0129) — kształt jak `CalendarNoteAttachment`
+   * + `downloadUrl`. BRAK POLA = starszy backend (traktuj jak pustą listę).
+   */
+  attachments?: ObjectNoteAttachment[];
+}
+
+/** Załącznik notatki obiektu: `/api/objects/notes/attachments/:id` (`?download=1` = pobranie). */
+export interface ObjectNoteAttachment {
+  id: number;
+  fileName: string;
+  mime: string;
+  size: number;
+  kind: "image" | "file";
+  width: number | null;
+  height: number | null;
+  url: string;
+  downloadUrl: string;
+  meta?: AttachmentMeta | null;
+}
+
+/** Multipart notatki z plikami — te same pola co w kalendarzu (`text`, `files`, `photoMeta`). */
+function noteFilesForm(text: string, files: File[], photoMeta?: (PhotoMetaInput | null)[]): FormData {
+  const fd = new FormData();
+  fd.append("text", text);
+  for (const f of files) fd.append("files", f, f.name);
+  if (photoMeta?.some((m) => m != null)) fd.append("photoMeta", JSON.stringify(photoMeta));
+  return fd;
 }
 
 /**
@@ -646,6 +674,26 @@ export const objectsApi = {
   /** Soft delete; autor albo admin. */
   async deleteNote(noteId: number) {
     return request<ApiResponse<null>>(`/objects/notes/${noteId}`, { method: "DELETE" });
+  },
+
+  /** Notatka ze zdjęciami/plikami (multipart). Treść może być pusta, gdy są pliki. */
+  async addNoteWithFiles(objectId: number, text: string, files: File[], opts?: { photoMeta?: (PhotoMetaInput | null)[] }) {
+    return requestMultipart<ApiResponse<ObjectNote>>(`/objects/${objectId}/notes`, noteFilesForm(text, files, opts?.photoMeta));
+  },
+
+  /** Dokłada pliki do istniejącej notatki (autor albo admin); zwraca pełną listę załączników. */
+  async addNoteAttachments(noteId: number, files: File[], opts?: { photoMeta?: (PhotoMetaInput | null)[] }) {
+    return requestMultipart<ApiResponse<ObjectNoteAttachment[]>>(
+      `/objects/notes/${noteId}/attachments`,
+      noteFilesForm("", files, opts?.photoMeta)
+    );
+  },
+
+  /** Usuwa załącznik notatki obiektu (autor albo admin). */
+  async deleteNoteAttachment(attachmentId: number) {
+    return request<ApiResponse<{ id: number; noteId: number }>>(`/objects/notes/attachments/${attachmentId}`, {
+      method: "DELETE",
+    });
   },
 
   /**
@@ -11259,6 +11307,8 @@ export interface LeadDetail extends Lead {
   externalOffers?: LeadExternalOffer[];
   /** Paczka D: czy wolno DODAĆ nową ofertę z V-Tools (wyłącznik w Administracja → Firma). */
   externalOffersEnabled?: boolean;
+  /** Pliki sekcji „Ustalenia” (migracja 0130). BRAK POLA = starszy backend (pusta lista). */
+  notesAttachments?: LeadAttachment[];
   /**
    * Paczka D: wybrana oferta szansy (wspólna reguła dla CRM i V-Tools) — z niej pochodzą kwoty szansy.
    * `label` = numer oferty CRM albo „V-Tools nr …”. `null` = szansa bez oferty (kwoty to szacunek).
@@ -11291,7 +11341,46 @@ export interface LeadExternalOffer {
   updatedBy: number | null;
   updatedByName: string | null;
   updatedAt: string;
+  /** PDF oferty / zrzuty (migracja 0130). BRAK POLA = starszy backend (pusta lista). */
+  attachments?: LeadAttachment[];
 }
+
+/**
+ * Plik na karcie szansy (migracja 0130): `externalOfferId` = oferta z V-Tools, `null` = „Ustalenia”.
+ * Plik: `/api/leads/:leadId/attachments/:id` (`?download=1` = pobranie).
+ */
+export interface LeadAttachment {
+  id: number;
+  leadId: number;
+  externalOfferId: number | null;
+  fileName: string;
+  mime: string;
+  size: number;
+  kind: "image" | "file";
+  width: number | null;
+  height: number | null;
+  url: string;
+  downloadUrl: string;
+  meta?: AttachmentMeta | null;
+  createdBy: number | null;
+  createdAt: string;
+}
+
+/** Pliki na karcie szansy — oferty V-Tools i „Ustalenia” (src/routes/lead-attachments.ts). */
+export const leadAttachmentsApi = {
+  /** Wgrywa pliki do „Ustaleń” (bez `offerId`) albo do oferty V-Tools; zwraca pełną listę tego miejsca. */
+  async upload(leadId: number, files: File[], opts?: { offerId?: number | null; photoMeta?: (PhotoMetaInput | null)[] }) {
+    const fd = new FormData();
+    if (opts?.offerId != null) fd.append("offerId", String(opts.offerId));
+    for (const f of files) fd.append("files", f, f.name);
+    if (opts?.photoMeta?.some((m) => m != null)) fd.append("photoMeta", JSON.stringify(opts.photoMeta));
+    return requestMultipart<ApiResponse<LeadAttachment[]>>(`/leads/${leadId}/attachments`, fd);
+  },
+  /** Usuwa plik; zwraca pozostałe pliki tego miejsca. */
+  async remove(leadId: number, attachmentId: number) {
+    return request<ApiResponse<LeadAttachment[]>>(`/leads/${leadId}/attachments/${attachmentId}`, { method: "DELETE" });
+  },
+};
 
 export interface LeadChosenOffer {
   source: "crm" | "vtools";

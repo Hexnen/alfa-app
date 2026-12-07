@@ -3519,6 +3519,57 @@ export type CalendarNoteAttachment = typeof calendarNoteAttachments.$inferSelect
 export type NewCalendarNoteAttachment = typeof calendarNoteAttachments.$inferInsert;
 
 /**
+ * Załączniki notatek KARTOTEKI OBIEKTU (migracja 0129) — bliźniak
+ * `calendar_note_attachments` (te same kolumny metadanych zdjęć). Pliki przez
+ * wspólny src/lib/calendar-attachments.ts, scope `objects/<objectId>/notes/<noteId>`.
+ * `sourceAttachmentId` = ślad kopii z notatki kalendarza („Zapisz też w obiekcie”);
+ * plik jest wtedy SKOPIOWANY (niezależny), nie współdzielony.
+ */
+export const objectNoteAttachments = sqliteTable(
+  "object_note_attachments",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    noteId: integer("note_id")
+      .notNull()
+      .references(() => objectNotes.id, { onDelete: "cascade" }),
+    fileName: text("file_name").notNull(),
+    mime: text("mime").notNull(),
+    size: integer("size").notNull(),
+    storedPath: text("stored_path").notNull(),
+    kind: text("kind", { enum: CALENDAR_ATTACHMENT_KINDS }).notNull(),
+    width: integer("width"),
+    height: integer("height"),
+    takenAt: text("taken_at"),
+    takenAtOffset: text("taken_at_offset"),
+    takenAtSource: text("taken_at_source"),
+    capturedVia: text("captured_via"),
+    gpsLat: real("gps_lat"),
+    gpsLng: real("gps_lng"),
+    gpsAccuracyM: real("gps_accuracy_m"),
+    gpsAltitudeM: real("gps_altitude_m"),
+    cameraMake: text("camera_make"),
+    cameraModel: text("camera_model"),
+    cameraLens: text("camera_lens"),
+    origWidth: integer("orig_width"),
+    origHeight: integer("orig_height"),
+    origSize: integer("orig_size"),
+    origMime: text("orig_mime"),
+    metaJson: text("meta_json"),
+    sourceAttachmentId: integer("source_attachment_id").references((): AnySQLiteColumn => calendarNoteAttachments.id, {
+      onDelete: "set null",
+    }),
+    createdAt: text("created_at")
+      .default(sql`(datetime('now'))`)
+      .notNull(),
+  },
+  (t) => ({
+    noteIdx: index("object_note_attachments_note_idx").on(t.noteId),
+  })
+);
+
+export type ObjectNoteAttachment = typeof objectNoteAttachments.$inferSelect;
+
+/**
  * Zapisane zestawy filtrów kalendarza (per użytkownik). `filters` to JSON z tymi
  * samymi kluczami, co localStorage `alfa.calendar.filters` (+ opcjonalnie view/weekends).
  */
@@ -4604,3 +4655,57 @@ export const leadExternalOffers = sqliteTable(
 );
 
 export type LeadExternalOffer = typeof leadExternalOffers.$inferSelect;
+
+// ============================================================================
+// ZAŁĄCZNIKI SZANSY (docs/ZALACZNIKI-NOTATKI-OBIEKT-HANDLOWY.md, migracja 0130)
+// Jedna tabela na pliki przypięte do szansy: `external_offer_id` = plik oferty z V-Tools
+// (PDF oferty, zrzut), NULL = plik sekcji „Ustalenia” (pole `leads.notes` zostaje tekstem).
+// Pliki na dysku przez src/lib/calendar-attachments.ts, scope `leads/<leadId>`.
+// ============================================================================
+
+export const leadAttachments = sqliteTable(
+  "lead_attachments",
+  {
+    id: integer("id").primaryKey({ autoIncrement: true }),
+    leadId: integer("lead_id")
+      .notNull()
+      .references((): AnySQLiteColumn => leads.id, { onDelete: "cascade" }),
+    /** NULL = „Ustalenia” szansy; inaczej oferta z V-Tools tej samej szansy. */
+    externalOfferId: integer("external_offer_id").references((): AnySQLiteColumn => leadExternalOffers.id, {
+      onDelete: "cascade",
+    }),
+    fileName: text("file_name").notNull(),
+    mime: text("mime").notNull(),
+    size: integer("size").notNull(),
+    storedPath: text("stored_path").notNull(),
+    kind: text("kind", { enum: CALENDAR_ATTACHMENT_KINDS }).notNull(),
+    width: integer("width"),
+    height: integer("height"),
+    takenAt: text("taken_at"),
+    takenAtOffset: text("taken_at_offset"),
+    takenAtSource: text("taken_at_source"),
+    capturedVia: text("captured_via"),
+    gpsLat: real("gps_lat"),
+    gpsLng: real("gps_lng"),
+    gpsAccuracyM: real("gps_accuracy_m"),
+    gpsAltitudeM: real("gps_altitude_m"),
+    cameraMake: text("camera_make"),
+    cameraModel: text("camera_model"),
+    cameraLens: text("camera_lens"),
+    origWidth: integer("orig_width"),
+    origHeight: integer("orig_height"),
+    origSize: integer("orig_size"),
+    origMime: text("orig_mime"),
+    metaJson: text("meta_json"),
+    createdBy: integer("created_by").references((): AnySQLiteColumn => users.id, { onDelete: "set null" }),
+    createdAt: text("created_at")
+      .default(sql`(datetime('now'))`)
+      .notNull(),
+  },
+  (t) => ({
+    leadIdx: index("lead_attachments_lead_idx").on(t.leadId),
+    offerIdx: index("lead_attachments_offer_idx").on(t.externalOfferId),
+  })
+);
+
+export type LeadAttachment = typeof leadAttachments.$inferSelect;

@@ -13,6 +13,7 @@
  * — „Klient” = `LeadClientCard` (Paczka C: status NIP-u w wykazie VAT, „Uzupełnij z NIP-u”);
  * — `OffersBlock` = jedna lista ofert z CRM i z V-Tools (Paczka D, `LeadExternalOffer.tsx`).
  */
+import { LeadAttachmentsSection } from "./LeadAttachments";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { ChevronDown, ChevronRight, ExternalLink, FilePlus2, Loader2, Mail, MapPin, Pencil, Phone, Plus, Star, Trophy } from "lucide-react";
@@ -594,11 +595,13 @@ function NotesBlock({
     }
   };
   const first = notes.split("\n").find((l) => l.trim())?.replace(/[*_#>-]/g, "").trim();
+  const files = lead.notesAttachments ?? [];
+  const filesInfo = files.length ? `${files.length} ${files.length === 1 ? "plik" : files.length < 5 ? "pliki" : "plików"}` : null;
   return (
     <SideBlock
       id="notes"
       title="Ustalenia"
-      summary={first ? first.slice(0, 60) : "nic nie zapisano"}
+      summary={first ? `${first.slice(0, 60)}${filesInfo ? ` · ${filesInfo}` : ""}` : filesInfo ?? "nic nie zapisano"}
       action={
         editable && draft === null ? (
           <BlockAction onClick={() => setDraft(notes)} data-testid="lead-notes-edit">
@@ -608,6 +611,16 @@ function NotesBlock({
       }
       {...st}
     >
+      {/* Pliki „Ustaleń” (migracja 0130): wybór, upuszczenie i Ctrl+V — także z fokusem w polu tekstu. */}
+      <LeadAttachmentsSection
+        leadId={lead.id}
+        attachments={files}
+        editable={editable}
+        onChanged={onChanged}
+        testid="lead-notes-files"
+        label="Zdjęcia i pliki"
+        scopeSuffix="w ustaleniach"
+      >
       {draft === null ? (
         notes ? (
           <div>
@@ -640,7 +653,7 @@ function NotesBlock({
             value={draft}
             data-testid="lead-notes-input"
             onChange={(e) => setDraft(e.target.value)}
-            placeholder="Ustalenia, potrzeby, konkurencja… (prosty markdown: **pogrubienie**, listy)"
+            placeholder="Ustalenia, potrzeby, konkurencja… (prosty markdown: **pogrubienie**, listy). Zrzut lub plik — Ctrl+V"
           />
           <div className="flex gap-2">
             <Button size="sm" onClick={() => void save()} disabled={busy}>
@@ -653,6 +666,7 @@ function NotesBlock({
           </div>
         </div>
       )}
+      </LeadAttachmentsSection>
     </SideBlock>
   );
 }
