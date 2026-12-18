@@ -71,7 +71,6 @@ import { OfferSectionCard } from "./OfferSectionCard";
 import { OfferPreviewDialog } from "./OfferPreviewDialog";
 import { RepriceDialog } from "./RepriceDialog";
 import { MdField } from "./MdField";
-import { MdPreview } from "./TextEditor";
 import { Section } from "./offersUi";
 import {
   OFFER_CATEGORY_META,
@@ -1480,7 +1479,7 @@ onChange={(e) => {
               id="of-client-notes"
               rows={5}
               ariaLabel="Uwagi dla klienta"
-              placeholder="Widoczne na ofercie. Zaznacz tekst i użyj przycisków powyżej."
+              placeholder="Widoczne na ofercie. Pisz tak, jak ma wyglądać — pogrubienie, listy i nagłówek z paska powyżej."
               value={form.clientNotes}
               disabled={!canEdit}
               onChange={(v) => setForm((p) => ({ ...p, clientNotes: v }))}
@@ -1488,14 +1487,6 @@ onChange={(e) => {
                 form.clientNotes !== (offer.clientNotes ?? "") && save({ clientNotes: form.clientNotes })
               }
             />
-            {form.clientNotes.trim() && (
-              <div className="mt-2 rounded-md border bg-muted/30 p-2">
-                <div className="mb-1 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-                  Podgląd na ofercie
-                </div>
-                <MdPreview body={form.clientNotes} />
-              </div>
-            )}
           </Section>
         </CardContent>
       </Card>

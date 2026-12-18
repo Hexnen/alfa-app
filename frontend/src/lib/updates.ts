@@ -63,7 +63,7 @@ export interface VersionUpdate {
  */
 export const UPDATES_CURRENT: VersionUpdate[] = [
   {
-    version: "1.31.0–1.31.1",
+    version: "1.31.0–1.31.2",
     date: "2026-12-18",
     entries: [
       {
@@ -77,7 +77,7 @@ export const UPDATES_CURRENT: VersionUpdate[] = [
         module: "techniczny",
       },
       {
-        text: "Uwagi dla klienta mają pasek formatowania (pogrubienie, kursywa, nagłówek, listy) i skróty Ctrl+B oraz Ctrl+I, zamiast wpisywania znaczników z palca",
+        text: "Uwagi dla klienta edytuje się od razu w docelowym wyglądzie: pasek formatowania i skróty Ctrl+B oraz Ctrl+I działają na tekście, który wygląda tak jak na ofercie, bez wpisywania znaczników i bez osobnego podglądu",
         type: "tweak",
         module: "techniczny",
       },

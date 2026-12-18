@@ -1,18 +1,25 @@
 /**
- * Pole tekstowe z paskiem formatowania (pogrubienie, kursywa, listy, nagłówek).
+ * Edytor uwag „na żywo": pole edytowalne, w którym tekst od razu wygląda tak, jak
+ * zostanie wydrukowany (pogrubienie, kursywa, nagłówek, listy) — bez znaczników
+ * i bez osobnego podglądu.
  *
- * Zapisuje ten sam prosty markdown co reszta ofert (`markdownLite`), więc wydruk
- * i podgląd się nie zmieniają — pasek tylko wstawia znaczniki za użytkownika,
- * żeby nie musiał ich pamiętać. Skróty: Ctrl+B / Ctrl+I.
+ * Magazynem zostaje ten sam prosty markdown (`markdownLite`) co w reszcie ofert,
+ * więc wydruk, link publiczny i baza się nie zmieniają. `mdToHtml` zamienia treść
+ * na HTML przy wczytaniu, a `domToMd` składa ją z powrotem po każdej zmianie.
  *
- * Przyciski przechwytują `mousedown`, żeby pole nie traciło fokusu — inaczej
- * `onBlur` (zapis oferty) odpalałby się przy każdym kliknięciu w pasek.
+ * Pole nie jest przepisywane, gdy ma fokus (kursor by uciekał) — treść z zewnątrz
+ * podmieniamy tylko wtedy, gdy różni się od tego, co sami ostatnio wyemitowaliśmy.
+ * Przyciski paska przechwytują `mousedown`, żeby pole nie traciło fokusu (inaczej
+ * `onBlur`, czyli zapis oferty, odpalałby się przy każdym kliknięciu).
+ * Skróty Ctrl+B / Ctrl+I działają natywnie w polu edytowalnym.
  */
-import { useRef, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Bold, Heading2, Italic, List, ListOrdered } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Textarea } from "@/components/ui/textarea";
 import { tip } from "@/components/ui/tooltip";
+import { cn } from "@/lib/utils";
+import { mdToHtml } from "@/lib/markdownLite";
+import { MD_PREVIEW_CLASS } from "./TextEditor";
 
 interface MdFieldProps {
   id?: string;
@@ -20,97 +27,159 @@ interface MdFieldProps {
   onChange: (next: string) => void;
   onBlur?: () => void;
   disabled?: boolean;
+  /** Minimalna wysokość pola w wierszach (orientacyjnie). */
   rows?: number;
   placeholder?: string;
   ariaLabel?: string;
 }
 
-type ActionKind = "bold" | "italic" | "h" | "ul" | "ol";
+const BLOCK_TAGS = new Set(["P", "DIV", "H1", "H2", "H3", "H4", "H5", "H6", "UL", "OL", "BLOCKQUOTE"]);
+const nbsp = (s: string) => s.split(String.fromCharCode(160)).join(" ");
 
-const ACTIONS: { kind: ActionKind; label: string; icon: ReactNode }[] = [
-  { kind: "bold", label: "Pogrubienie (Ctrl+B)", icon: <Bold className="h-4 w-4" /> },
-  { kind: "italic", label: "Kursywa (Ctrl+I)", icon: <Italic className="h-4 w-4" /> },
-  { kind: "h", label: "Nagłówek", icon: <Heading2 className="h-4 w-4" /> },
-  { kind: "ul", label: "Lista punktowana", icon: <List className="h-4 w-4" /> },
-  { kind: "ol", label: "Lista numerowana", icon: <ListOrdered className="h-4 w-4" /> },
+/** Znacznik wokół tekstu BEZ spacji z brzegów (`**a **` nie jest pogrubieniem); per linia. */
+function mark(text: string, marker: string): string {
+  return text
+    .split("\n")
+    .map((line) => {
+      const m = /^(\s*)([\s\S]*?)(\s*)$/.exec(line) as RegExpExecArray;
+      return m[2] === "" ? line : m[1] + marker + m[2] + marker + m[3];
+    })
+    .join("\n");
+}
+
+function inlineMd(node: Node): string {
+  if (node.nodeType === Node.TEXT_NODE) return nbsp(node.textContent ?? "");
+  if (node.nodeType !== Node.ELEMENT_NODE) return "";
+  const el = node as HTMLElement;
+  if (el.tagName === "BR") return "\n";
+  const inner = Array.from(el.childNodes).map(inlineMd).join("");
+  const weight = el.style?.fontWeight;
+  const bold = el.tagName === "B" || el.tagName === "STRONG" || weight === "bold" || Number(weight) >= 600;
+  const italic = el.tagName === "I" || el.tagName === "EM" || el.style?.fontStyle === "italic";
+  let out = inner;
+  if (italic) out = mark(out, "*");
+  if (bold) out = mark(out, "**");
+  return out;
+}
+
+/** Zawartość pola edytowalnego → markdown (ten sam podzbiór co `mdToHtml`). */
+function domToMd(root: HTMLElement): string {
+  const parts: string[] = [];
+  let run: Node[] = [];
+  const flushRun = () => {
+    const text = run.map(inlineMd).join("").replace(/^\n+|\n+$/g, "").trim();
+    if (text) parts.push(text);
+    run = [];
+  };
+  const hasBlock = (el: Element) => Array.from(el.children).some((c) => BLOCK_TAGS.has(c.tagName));
+  const walk = (parent: Node) => {
+    for (const child of Array.from(parent.childNodes)) {
+      if (child.nodeType !== Node.ELEMENT_NODE || !BLOCK_TAGS.has((child as Element).tagName)) {
+        run.push(child);
+        continue;
+      }
+      flushRun();
+      const el = child as HTMLElement;
+      if (el.tagName === "UL" || el.tagName === "OL") {
+        const ordered = el.tagName === "OL";
+        const items = Array.from(el.children)
+          .filter((li) => li.tagName === "LI")
+          .map((li, i) => {
+            const t = Array.from(li.childNodes).map(inlineMd).join("").replace(/\n+/g, " ").trim();
+            return t ? (ordered ? `${i + 1}. ` : "- ") + t : "";
+          })
+          .filter(Boolean);
+        if (items.length) parts.push(items.join("\n"));
+      } else if (/^H[1-6]$/.test(el.tagName)) {
+        const t = Array.from(el.childNodes).map(inlineMd).join("").replace(/\n+/g, " ").trim();
+        if (t) parts.push("## " + t);
+      } else if (hasBlock(el)) {
+        walk(el);
+        flushRun();
+      } else {
+        const t = Array.from(el.childNodes).map(inlineMd).join("").replace(/^\n+|\n+$/g, "").trim();
+        if (t) parts.push(t);
+      }
+    }
+  };
+  walk(root);
+  flushRun();
+  return parts.join("\n\n");
+}
+
+type State = { bold: boolean; italic: boolean; ul: boolean; ol: boolean; h: boolean };
+const NO_STATE: State = { bold: false, italic: false, ul: false, ol: false, h: false };
+
+const ACTIONS: { key: keyof State; label: string; icon: ReactNode }[] = [
+  { key: "bold", label: "Pogrubienie (Ctrl+B)", icon: <Bold className="h-4 w-4" /> },
+  { key: "italic", label: "Kursywa (Ctrl+I)", icon: <Italic className="h-4 w-4" /> },
+  { key: "h", label: "Nagłówek", icon: <Heading2 className="h-4 w-4" /> },
+  { key: "ul", label: "Lista punktowana", icon: <List className="h-4 w-4" /> },
+  { key: "ol", label: "Lista numerowana", icon: <ListOrdered className="h-4 w-4" /> },
 ];
 
-const RE_UL = /^[-*]\s+/;
-const RE_OL = /^\d+\.\s+/;
-const RE_H = /^##\s+/;
-
 export function MdField({ id, value, onChange, onBlur, disabled, rows = 5, placeholder, ariaLabel }: MdFieldProps) {
-  const ref = useRef<HTMLTextAreaElement>(null);
+  const ref = useRef<HTMLDivElement>(null);
+  /** Ostatni markdown, który pole samo wyemitowało albo wczytało. */
+  const lastMd = useRef<string | null>(null);
+  const [state, setState] = useState<State>(NO_STATE);
+  // Placeholder wynika z wartości kontrolowanej — bez własnego stanu.
+  const empty = !value.trim();
 
-  /** Ustawia nową treść i zaznaczenie PO renderze (pole jest kontrolowane). */
-  const apply = (next: string, selStart: number, selEnd: number) => {
-    onChange(next);
-    requestAnimationFrame(() => {
+  // Wczytanie / podmiana treści z zewnątrz. Przy fokusie nie ruszamy pola.
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || lastMd.current === value) return;
+    if (document.activeElement === el && lastMd.current !== null) return;
+    el.innerHTML = mdToHtml(value);
+    lastMd.current = value;
+  }, [value]);
+
+  // Paragrafy zamiast <div> przy Enter — mniej szumu w strukturze.
+  useEffect(() => {
+    try {
+      document.execCommand("defaultParagraphSeparator", false, "p");
+    } catch {
+      /* przeglądarka bez tej komendy — domToMd radzi sobie z <div> */
+    }
+  }, []);
+
+  // Podświetlanie aktywnych przycisków wg miejsca kursora.
+  useEffect(() => {
+    const onSel = () => {
       const el = ref.current;
-      if (!el) return;
-      el.focus();
-      el.setSelectionRange(selStart, selEnd);
-    });
+      const sel = document.getSelection();
+      if (!el || !sel || !sel.anchorNode || !el.contains(sel.anchorNode)) return;
+      setState({
+        bold: document.queryCommandState("bold"),
+        italic: document.queryCommandState("italic"),
+        ul: document.queryCommandState("insertUnorderedList"),
+        ol: document.queryCommandState("insertOrderedList"),
+        h: /^h[1-6]$/i.test(document.queryCommandValue("formatBlock")),
+      });
+    };
+    document.addEventListener("selectionchange", onSel);
+    return () => document.removeEventListener("selectionchange", onSel);
+  }, []);
+
+  const emit = () => {
+    const el = ref.current;
+    if (!el) return;
+    const md = domToMd(el);
+    lastMd.current = md;
+    onChange(md);
   };
 
-  /** `**…**` / `*…*` wokół zaznaczenia; drugi klik zdejmuje znacznik. */
-  const wrap = (marker: string) => {
+  const run = (key: keyof State) => {
     const el = ref.current;
     if (!el || disabled) return;
-    const { selectionStart: a, selectionEnd: b } = el;
-    const m = marker.length;
-    const sel = value.slice(a, b);
-    // Zaznaczenie obejmuje kilka linii: markdown formatuje w obrębie linii, więc
-    // znacznik dostaje każda niepusta linia osobno (jedna para na całość by się nie zadziałała).
-    if (sel.includes("\n")) {
-      const lines = sel.split("\n");
-      const all = lines.every((l) => l.trim() === "" || (l.startsWith(marker) && l.endsWith(marker) && l.length >= 2 * m && !(marker === "*" && l.startsWith("**"))));
-      const text = lines
-        .map((l) => (l.trim() === "" ? l : all ? l.slice(m, -m) : marker + l + marker))
-        .join("\n");
-      apply(value.slice(0, a) + text + value.slice(b), a, a + text.length);
-      return;
-    }
-    const around = value.slice(a - m, a) === marker && value.slice(b, b + m) === marker;
-    // Dla kursywy (`*`) para `**` wokół to pogrubienie, nie kursywa — nie zdejmujemy.
-    const boldNeighbour = marker === "*" && value[a - 2] === "*" && value[b + 1] === "*";
-    if (around && !boldNeighbour) {
-      apply(value.slice(0, a - m) + sel + value.slice(b + m), a - m, b - m);
-    } else if (sel.startsWith(marker) && sel.endsWith(marker) && sel.length >= 2 * m && marker !== "*") {
-      apply(value.slice(0, a) + sel.slice(m, -m) + value.slice(b), a, b - 2 * m);
-    } else {
-      apply(value.slice(0, a) + marker + sel + marker + value.slice(b), a + m, b + m);
-    }
-  };
-
-  /** Prefiks na początku każdej zaznaczonej linii; jeśli wszystkie go mają — zdejmuje. */
-  const prefixLines = (kind: "ul" | "ol" | "h") => {
-    const el = ref.current;
-    if (!el || disabled) return;
-    const { selectionStart: a, selectionEnd: b } = el;
-    const start = value.lastIndexOf("\n", a - 1) + 1;
-    const endIdx = value.indexOf("\n", b);
-    const end = endIdx === -1 ? value.length : endIdx;
-    const lines = value.slice(start, end).split("\n");
-    const re = kind === "ul" ? RE_UL : kind === "ol" ? RE_OL : RE_H;
-    const strip = (l: string) => l.replace(RE_UL, "").replace(RE_OL, "").replace(RE_H, "");
-    const all = lines.every((l) => l.trim() === "" || re.test(l));
-    let n = 0;
-    const out = lines.map((l) => {
-      if (l.trim() === "") return l;
-      if (all) return l.replace(re, "");
-      n += 1;
-      const base = strip(l);
-      return (kind === "ul" ? "- " : kind === "ol" ? `${n}. ` : "## ") + base;
-    });
-    const text = out.join("\n");
-    apply(value.slice(0, start) + text + value.slice(end), start, start + text.length);
-  };
-
-  const run = (kind: ActionKind) => {
-    if (kind === "bold") wrap("**");
-    else if (kind === "italic") wrap("*");
-    else prefixLines(kind);
+    el.focus();
+    if (key === "bold") document.execCommand("bold");
+    else if (key === "italic") document.execCommand("italic");
+    else if (key === "ul") document.execCommand("insertUnorderedList");
+    else if (key === "ol") document.execCommand("insertOrderedList");
+    else document.execCommand("formatBlock", false, document.queryCommandValue("formatBlock").toLowerCase() === "h3" ? "p" : "h3");
+    emit();
   };
 
   return (
@@ -118,38 +187,47 @@ export function MdField({ id, value, onChange, onBlur, disabled, rows = 5, place
       <div className="flex items-center gap-0.5 rounded-md border bg-muted/30 p-0.5" role="toolbar" aria-label="Formatowanie">
         {ACTIONS.map((a) => (
           <Button
-            key={a.label}
+            key={a.key}
             type="button"
             variant="ghost"
             size="sm"
-            className="h-7 w-7 p-0"
+            className={cn("h-7 w-7 p-0", state[a.key] && "bg-accent text-accent-foreground")}
             disabled={disabled}
             aria-label={a.label}
+            aria-pressed={state[a.key]}
             onMouseDown={(e) => e.preventDefault()}
-            onClick={() => run(a.kind)}
+            onClick={() => run(a.key)}
             {...tip(a.label)}
           >
             {a.icon}
           </Button>
         ))}
       </div>
-      <Textarea
+      <div
         ref={ref}
         id={id}
-        rows={rows}
+        role="textbox"
+        aria-multiline="true"
         aria-label={ariaLabel}
-        placeholder={placeholder}
-        value={value}
-        disabled={disabled}
-        onChange={(e) => onChange(e.target.value)}
+        contentEditable={!disabled}
+        suppressContentEditableWarning
+        spellCheck
+        data-placeholder={placeholder}
+        data-empty={empty}
+        style={{ minHeight: `${rows * 1.5}rem` }}
+        className={cn(
+          MD_PREVIEW_CLASS,
+          "w-full rounded-md border border-input bg-background px-3 py-2 text-sm shadow-sm outline-none",
+          "focus-visible:ring-1 focus-visible:ring-ring",
+          "data-[empty=true]:before:pointer-events-none data-[empty=true]:before:text-muted-foreground data-[empty=true]:before:content-[attr(data-placeholder)]",
+          disabled && "cursor-not-allowed opacity-60"
+        )}
+        onInput={emit}
         onBlur={onBlur}
-        onKeyDown={(e) => {
-          if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
-          const k = e.key.toLowerCase();
-          if (k === "b" || k === "i") {
-            e.preventDefault();
-            wrap(k === "b" ? "**" : "*");
-          }
+        onPaste={(e) => {
+          // Wklejka z Worda/maila wnosi obce style i znaczniki — wstawiamy sam tekst.
+          e.preventDefault();
+          document.execCommand("insertText", false, e.clipboardData.getData("text/plain"));
         }}
       />
     </div>
