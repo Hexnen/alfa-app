@@ -2536,7 +2536,10 @@ export const offers = sqliteTable(
       { onDelete: "set null" }
     ),
 
+    /** Uwagi WEWNĘTRZNE — nigdy nie trafiają na wersję dla klienta ani na link publiczny. */
     notes: text("notes"),
+    /** Uwagi DLA KLIENTA — drukowane na ofercie (podzbiór markdownu: `markdownLite`). */
+    clientNotes: text("client_notes"),
 
     /**
      * Token linku dla klienta (`/oferta/<token>`). NULL = oferta nieudostępniona.

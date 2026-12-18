@@ -97,6 +97,7 @@ function draftFromDefaults(d: LeadOfferDefaults, kind: OfferKind = "montaz"): Of
       acceptBlocker: null,
       warehouseDocId: null,
       notes: null,
+      clientNotes: null,
       shareToken: null,
       createdBy: null,
       createdAt: now,

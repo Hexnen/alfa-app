@@ -70,6 +70,7 @@ import { isIntegerUnit } from "@/components/warehouse/warehouseShared";
 import { OfferSectionCard } from "./OfferSectionCard";
 import { OfferPreviewDialog } from "./OfferPreviewDialog";
 import { RepriceDialog } from "./RepriceDialog";
+import { MdPreview } from "./TextEditor";
 import { Section } from "./offersUi";
 import {
   OFFER_CATEGORY_META,
@@ -245,6 +246,7 @@ export function OfferEditor({
     leaseAnnualRate: o.leaseAnnualRate,
     leaseIncludeLabour: o.leaseIncludeLabour,
     notes: o.notes ?? "",
+    clientNotes: o.clientNotes ?? "",
   });
 
   const [form, setForm] = useState({
@@ -266,6 +268,7 @@ export function OfferEditor({
     leaseAnnualRate: offer.leaseAnnualRate,
     leaseIncludeLabour: offer.leaseIncludeLabour,
     notes: offer.notes ?? "",
+    clientNotes: offer.clientNotes ?? "",
   });
   const [busy, setBusy] = useState(false);
   /**
@@ -306,6 +309,7 @@ export function OfferEditor({
     // Uwagi zostają rozwinięte, gdy coś w nich stoi — to treść dla klienta,
     // nie ustawienie, i chowanie jej pod chevron kosztowałoby więcej, niż daje.
     notes: !!(offer.notes ?? "").trim(),
+    clientNotes: !!(offer.clientNotes ?? "").trim(),
     // H14 (bughunt 2026-11): opisy ZWINIĘTE zawsze — pierwszy zapis dokłada domyślne
     // bloki, a trzy długie pola pod pozycjami zajmowały kilka ekranów telefonu, choć
     // handlowiec ich zwykle nie rusza. Licznik bloków widać w nagłówku sekcji.
@@ -1443,8 +1447,8 @@ onChange={(e) => {
           <Section
             id="of-notes-sec"
             icon={StickyNote}
-            title="Uwagi na ofercie"
-            summary={form.notes.trim() ? form.notes.trim().slice(0, 80) : "brak"}
+            title="Uwagi wewnętrzne"
+            summary={form.notes.trim() ? form.notes.trim().slice(0, 80) : "brak — nie widzi ich klient"}
             open={openHead.notes}
             onToggle={() => setOpenHead((p) => ({ ...p, notes: !p.notes }))}
           >
@@ -1456,6 +1460,42 @@ onChange={(e) => {
             onChange={(e) => setForm((p) => ({ ...p, notes: e.target.value }))}
             onBlur={() => form.notes !== (offer.notes ?? "") && save({ notes: form.notes })}
           />
+          </Section>
+        </CardContent>
+      </Card>
+
+      {/* --- Uwagi dla klienta --- drukowane na ofercie nad opisami. */}
+      <Card>
+        <CardContent className="p-3">
+          <Section
+            id="of-client-notes-sec"
+            icon={StickyNote}
+            title="Uwagi dla klienta"
+            summary={form.clientNotes.trim() ? form.clientNotes.trim().slice(0, 80) : "brak — widoczne na ofercie"}
+            open={openHead.clientNotes}
+            onToggle={() => setOpenHead((p) => ({ ...p, clientNotes: !p.clientNotes }))}
+          >
+            <Textarea
+              id="of-client-notes"
+              rows={5}
+              className="font-mono text-sm"
+              aria-label="Uwagi dla klienta"
+              placeholder="Widoczne na ofercie. Proste formatowanie: **pogrubienie**, *kursywa*, - lista, 1. lista numerowana, ## nagłówek"
+              value={form.clientNotes}
+              disabled={!canEdit}
+              onChange={(e) => setForm((p) => ({ ...p, clientNotes: e.target.value }))}
+              onBlur={() =>
+                form.clientNotes !== (offer.clientNotes ?? "") && save({ clientNotes: form.clientNotes })
+              }
+            />
+            {form.clientNotes.trim() && (
+              <div className="mt-2 rounded-md border bg-muted/30 p-2">
+                <div className="mb-1 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                  Podgląd na ofercie
+                </div>
+                <MdPreview body={form.clientNotes} />
+              </div>
+            )}
           </Section>
         </CardContent>
       </Card>

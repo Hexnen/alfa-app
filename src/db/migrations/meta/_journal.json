@@ -918,6 +918,13 @@
       "when": 1789300037000,
       "tag": "0130_lead_attachments",
       "breakpoints": true
+    },
+    {
+      "idx": 131,
+      "version": "6",
+      "when": 1789300038000,
+      "tag": "0131_offer_client_notes",
+      "breakpoints": true
     }
   ]
 }

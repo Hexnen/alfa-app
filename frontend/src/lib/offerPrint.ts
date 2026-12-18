@@ -74,6 +74,8 @@ export interface OfferDocInput {
     preparedBy?: string | null;
     /** Wewnętrzne — na wersji dla klienta pomijane. */
     notes?: string | null;
+    /** Dla klienta — drukowane zawsze, nad opisami (prosty markdown). */
+    clientNotes?: string | null;
   };
   sections: {
     id: number;
@@ -900,6 +902,7 @@ export function buildOfferHtml(detail: OfferDocInput, opts: OfferDocOptions = {}
   }
 
   ${!isClient && offer.notes ? `<div class="notes">${esc(offer.notes)}</div>` : ""}
+  ${textBlocksHtml(offer.clientNotes?.trim() ? [{ title: "Uwagi", body: offer.clientNotes }] : [])}
   ${textBlocksHtml(detail.texts ?? [])}
   ${isClient ? acceptHtml() : ""}
   ${footer ? `<div class="footer">${footer}</div>` : ""}

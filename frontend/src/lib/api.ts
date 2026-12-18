@@ -3636,7 +3636,10 @@ export interface Offer {
    */
   acceptBlocker?: string | null;
   warehouseDocId: number | null;
+  /** Uwagi wewnętrzne — nie wychodzą do klienta. */
   notes: string | null;
+  /** Uwagi dla klienta — drukowane na ofercie (prosty markdown). */
+  clientNotes: string | null;
   /** Token linku dla klienta; null = oferta nieudostępniona. */
   shareToken: string | null;
   createdBy: string | null;
@@ -3851,6 +3854,7 @@ export interface PublicOfferDetail {
     leaseMode: OfferLeaseMode;
     leaseMonthsEffective: number | null;
     preparedBy: string | null;
+    clientNotes?: string | null;
   };
   company: {
     name: string;
@@ -3932,6 +3936,7 @@ export interface OfferInput {
   /** Powiązanie z szansą sprzedaży; null odpina. */
   leadId?: number | null;
   notes?: string;
+  clientNotes?: string;
 }
 
 export interface OfferPackageParam {

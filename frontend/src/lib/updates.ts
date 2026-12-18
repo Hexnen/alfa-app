@@ -63,6 +63,22 @@ export interface VersionUpdate {
  */
 export const UPDATES_CURRENT: VersionUpdate[] = [
   {
+    version: "1.31.0",
+    date: "2026-12-18",
+    entries: [
+      {
+        text: "Oferta ma osobne pole „Uwagi dla klienta”: widać je na wydruku i w linku dla klienta, a w treści można używać pogrubienia i list",
+        type: "feat",
+        module: "techniczny",
+      },
+      {
+        text: "Dotychczasowe uwagi w ofercie nazywają się teraz „Uwagi wewnętrzne” i, jak dotąd, nie trafiają do klienta",
+        type: "tweak",
+        module: "techniczny",
+      },
+    ],
+  },
+  {
     version: "1.29.0–1.30.0",
     date: "2026-12-07",
     title: "Kalendarz: tablica wg technika i Twoje wydarzenia",

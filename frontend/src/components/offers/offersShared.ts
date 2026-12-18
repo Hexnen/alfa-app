@@ -307,6 +307,7 @@ export function blankOfferDetail(date: string, kind: OfferKind = "montaz"): Offe
       acceptBlocker: null,
       warehouseDocId: null,
       notes: null,
+      clientNotes: null,
       shareToken: null,
       createdBy: null,
       createdAt: now,

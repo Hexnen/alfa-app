@@ -2201,6 +2201,7 @@ function parseOfferHead(
     leaseAnnualRate,
     leaseIncludeLabour: keep("leaseIncludeLabour", () => Boolean(body.leaseIncludeLabour), current?.leaseIncludeLabour ?? false),
     notes: keep("notes", () => str(body.notes) || null, current?.notes ?? null),
+    clientNotes: keep("clientNotes", () => str(body.clientNotes) || null, current?.clientNotes ?? null),
   };
 }
 
@@ -2647,7 +2648,7 @@ function isAbandonedNewOfferSync(tx: Tx, offer: Offer, userId: number): boolean 
   if (offer.leadId != null || offer.monitoringProjectId != null || offer.orderId != null || offer.warehouseDocId != null)
     return false;
   if (offer.contractorId != null || offer.objectId != null) return false;
-  for (const v of [offer.clientName, offer.clientNip, offer.site, offer.address, offer.notes])
+  for (const v of [offer.clientName, offer.clientNip, offer.site, offer.address, offer.notes, offer.clientNotes])
     if ((v ?? "").trim() !== "") return false;
   if ((offer.discountPct ?? 0) !== 0) return false;
   const created = tx
@@ -4999,6 +5000,8 @@ export interface PublicOfferDetail {
     leaseMonthsEffective: number | null;
     /** Kto wykonał ofertę — handlowiec prowadzący, a bez niego autor dokumentu. */
     preparedBy: string | null;
+    /** Uwagi dla klienta (markdown) — celowo wystawione; `notes` (wewnętrzne) NIGDY. */
+    clientNotes: string | null;
   };
   company: {
     name: string;
@@ -5130,6 +5133,7 @@ offersPublicRoutes.get("/public-offer/:token", (c) => {
       leaseMode: offer.leaseMode,
       leaseMonthsEffective: offer.leaseMonthsEffective,
       preparedBy: offer.preparedByPublic,
+      clientNotes: offer.clientNotes,
     },
     company: company
       ? {
