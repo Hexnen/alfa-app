@@ -63,7 +63,7 @@ export interface VersionUpdate {
  */
 export const UPDATES_CURRENT: VersionUpdate[] = [
   {
-    version: "1.31.0",
+    version: "1.31.0–1.31.1",
     date: "2026-12-18",
     entries: [
       {
@@ -73,6 +73,11 @@ export const UPDATES_CURRENT: VersionUpdate[] = [
       },
       {
         text: "Dotychczasowe uwagi w ofercie nazywają się teraz „Uwagi wewnętrzne” i, jak dotąd, nie trafiają do klienta",
+        type: "tweak",
+        module: "techniczny",
+      },
+      {
+        text: "Uwagi dla klienta mają pasek formatowania (pogrubienie, kursywa, nagłówek, listy) i skróty Ctrl+B oraz Ctrl+I, zamiast wpisywania znaczników z palca",
         type: "tweak",
         module: "techniczny",
       },

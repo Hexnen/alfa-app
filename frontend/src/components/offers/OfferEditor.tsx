@@ -70,6 +70,7 @@ import { isIntegerUnit } from "@/components/warehouse/warehouseShared";
 import { OfferSectionCard } from "./OfferSectionCard";
 import { OfferPreviewDialog } from "./OfferPreviewDialog";
 import { RepriceDialog } from "./RepriceDialog";
+import { MdField } from "./MdField";
 import { MdPreview } from "./TextEditor";
 import { Section } from "./offersUi";
 import {
@@ -1475,15 +1476,14 @@ onChange={(e) => {
             open={openHead.clientNotes}
             onToggle={() => setOpenHead((p) => ({ ...p, clientNotes: !p.clientNotes }))}
           >
-            <Textarea
+            <MdField
               id="of-client-notes"
               rows={5}
-              className="font-mono text-sm"
-              aria-label="Uwagi dla klienta"
-              placeholder="Widoczne na ofercie. Proste formatowanie: **pogrubienie**, *kursywa*, - lista, 1. lista numerowana, ## nagłówek"
+              ariaLabel="Uwagi dla klienta"
+              placeholder="Widoczne na ofercie. Zaznacz tekst i użyj przycisków powyżej."
               value={form.clientNotes}
               disabled={!canEdit}
-              onChange={(e) => setForm((p) => ({ ...p, clientNotes: e.target.value }))}
+              onChange={(v) => setForm((p) => ({ ...p, clientNotes: v }))}
               onBlur={() =>
                 form.clientNotes !== (offer.clientNotes ?? "") && save({ clientNotes: form.clientNotes })
               }
